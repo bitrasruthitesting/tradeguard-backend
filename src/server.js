@@ -50,7 +50,7 @@ async function poll() {
     const jobs = [
       ['positions', Number(process.env.POLL_POSITIONS_MS || 5000), refreshPositions],
       ['orders', Number(process.env.POLL_ORDERS_MS || 3000), refreshOrders],
-      ['quotes', Number(process.env.POLL_QUOTES_MS || 2500), refreshQuotes]
+      ['quotes', Number(process.env.POLL_QUOTES_MS || 5000), refreshQuotes]
     ];
     for (const [name, interval, job] of jobs) {
       if (now - cache.times[name] < interval) continue;

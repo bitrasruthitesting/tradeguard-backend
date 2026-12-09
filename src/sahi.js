@@ -8,10 +8,12 @@ function keyType() {
   return type;
 }
 let tokenCache = { value: null, expiresAt: 0 };
-const quoteMinIntervalMs = Math.max(1200, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 1500));
+const quoteMinIntervalMs = Math.max(2000, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 2000));
+const quoteCacheTtlMs = Math.max(1000, Number(env.SAHI_QUOTE_CACHE_MS || 1800));
 let quoteNextAt = 0;
 let quoteBackoffUntil = 0;
 let quoteQueue = Promise.resolve();
+const quoteCache = new Map();
 
 function currentTotp(secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -88,19 +90,27 @@ const sahi = {
   async orders() { return (await get('/orders')).orders || []; },
   async quotes(instrumentIds) {
     if (!instrumentIds.length) return {};
+    const ids = [...new Set(instrumentIds.map(Number).filter(Number.isInteger))].slice(0, 100);
+    const cacheKey = [...ids].sort((a, b) => a - b).join(',');
+    const cached = quoteCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < quoteCacheTtlMs) return cached.data;
     const request = quoteQueue.then(async () => {
+      const queuedCache = quoteCache.get(cacheKey);
+      if (queuedCache && Date.now() - queuedCache.at < quoteCacheTtlMs) return queuedCache.data;
       const waitUntil = Math.max(quoteNextAt, quoteBackoffUntil);
       const waitMs = waitUntil - Date.now();
       if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
       const params = new URLSearchParams();
-      for (const id of instrumentIds.slice(0, 100)) params.append('i', String(id));
+      for (const id of ids) params.append('i', String(id));
       try {
         const data = (await get(`/marketdata/quotes?${params}`)).data || {};
         quoteNextAt = Date.now() + quoteMinIntervalMs;
+        quoteCache.set(cacheKey, { at: Date.now(), data });
+        if (quoteCache.size > 50) quoteCache.delete(quoteCache.keys().next().value);
         return data;
       } catch (error) {
         if (error.status === 429) {
-          const retryMs = Math.max(error.retryAfterMs || 0, 2000);
+          const retryMs = Math.max(error.retryAfterMs || 0, 5000);
           quoteBackoffUntil = Date.now() + retryMs;
           quoteNextAt = quoteBackoffUntil;
           error.message = `SAHI quotes rate-limited; pausing for ${Math.ceil(retryMs / 1000)} seconds.`;
