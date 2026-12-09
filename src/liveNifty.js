@@ -2,7 +2,6 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const guardian = require('./guardian');
-const liveDataControl = require('./liveDataControl');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
@@ -44,7 +43,6 @@ function keyMatches(candidate) {
 }
 
 async function arm(input, key) {
-  if (!liveDataControl.isEnabled()) throw new Error('Resume live data from the app header before arming a live NIFTY plan.');
   if (process.env.LIVE_ORDERS_ENABLED !== 'true') throw new Error('Live order placement is disabled on the backend. Set LIVE_ORDERS_ENABLED=true after reviewing the live-order settings.');
   if (!process.env.LIVE_ORDER_ARM_KEY) throw new Error('Set a private LIVE_ORDER_ARM_KEY on the backend before arming a live plan.');
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
@@ -57,7 +55,6 @@ async function arm(input, key) {
   if (!Number.isFinite(pair.tickSize) || pair.tickSize <= 0) throw new Error('SAHI scrip master did not provide a valid option tick size.');
   if (levels.lotSize !== pair.lotSize) throw new Error(`Lot size must match today’s SAHI contract master (${pair.lotSize}).`);
   const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
-  if (!liveDataControl.isEnabled()) throw new Error('Live data was paused while validating the plan. Resume it and try again.');
   const sameContractPosition = positions.find(position => [pair.ce.symbol, pair.pe.symbol].includes(String(position.symbol || '').toUpperCase()) && Number(position.net_qty || 0) !== 0);
   if (sameContractPosition) throw new Error('There is already an open position in this CE/PE contract. Resolve it in SAHI before arming this strategy.');
   const outstanding = orders.find(order => [pair.ce.symbol, pair.pe.symbol].includes(String(order.symbol || '').toUpperCase()) && activeOrder(order));
@@ -253,7 +250,7 @@ async function manageCompletedBars(candles, orders) {
 }
 
 async function tick() {
-  if (!liveDataControl.isEnabled() || !plan || plan.paused || busy || process.env.LIVE_ORDERS_ENABLED !== 'true') return;
+  if (!plan || plan.paused || busy || process.env.LIVE_ORDERS_ENABLED !== 'true') return;
   busy = true;
   try {
     const today = isoToday();

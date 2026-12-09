@@ -16,8 +16,6 @@ An armed plan watches full-range 5-minute CE/PE breaks (candle high below Low), 
 
 ## API
 
-- `GET /api/live-data` — reports whether SAHI live polling is enabled.
-- `POST /api/live-data` — enables/disables polling; requires `{ "enabled": boolean }` and `X-Live-Order-Key`. Pausing is refused while a live NIFTY plan is armed, positions cannot be freshly verified, or any position remains open. The setting persists across backend restarts in `data/live-data-state.json`.
 - `GET /api/health`
 - `GET /api/dashboard`
 - `GET /api/orders`

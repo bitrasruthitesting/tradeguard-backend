@@ -6,7 +6,6 @@ const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
 const liveNifty = require('./liveNifty');
-const liveDataControl = require('./liveDataControl');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -45,7 +44,7 @@ async function refreshQuotes() {
   cache.quotes = { ...cache.quotes, ...await sahi.quotes(ids) };
 }
 async function poll() {
-  if (!liveDataControl.isEnabled() || !sahi.configured() || cache.polling) return;
+  if (!sahi.configured() || cache.polling) return;
   cache.polling = true;
   try {
     const now = Date.now();
@@ -70,31 +69,11 @@ function snapshot() {
   const relevantTimes = [cache.times.positions, cache.times.orders, ...(cache.positions.some(p => Number(p.net_qty)) ? [cache.times.quotes] : [])];
   const stale = relevantTimes.some(t => !t || Date.now() - t > staleMs);
   const error = Object.entries(cache.errors).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join(' · ') || null;
-  const liveDataEnabled = liveDataControl.isEnabled();
-  const status = { connected: liveDataEnabled && Boolean(relevantTimes.every(Boolean) && !error), configured: sahi.configured(), liveDataEnabled, fetchedAt: Math.min(...relevantTimes.filter(Boolean)) || null, errors: cache.errors, error, stale };
+  const status = { connected: Boolean(relevantTimes.every(Boolean) && !error), configured: sahi.configured(), fetchedAt: Math.min(...relevantTimes.filter(Boolean)) || null, errors: cache.errors, error, stale };
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
   return { status, config, orders: cache.orders, ...result };
 }
-app.get('/api/live-data', (_req, res) => res.json({ enabled: liveDataControl.isEnabled() }));
-app.post('/api/live-data', async (req, res) => {
-  if (!liveNifty.keyMatches(req.get('X-Live-Order-Key'))) return res.status(401).json({ error: 'The private live-data control key is missing or incorrect.' });
-  if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'Send enabled: true or false.' });
-  if (!req.body.enabled) {
-    if (liveNifty.status().armed) return res.status(409).json({ error: 'Live data cannot be paused while a NIFTY plan is armed. Disarm it safely after confirming any open position and stop in SAHI.' });
-    await poll();
-    const positionsFreshMs = Number(process.env.STALE_DATA_MS || 10000);
-    if (cache.polling || !sahi.configured() || cache.errors.positions || !cache.times.positions || Date.now() - cache.times.positions > positionsFreshMs) {
-      return res.status(409).json({ error: 'Cannot verify your latest SAHI positions, so live data stays on. Resolve the SAHI connection/rate-limit error and retry.' });
-    }
-    if (cache.positions.some(position => Number(position.net_qty || 0) !== 0)) return res.status(409).json({ error: 'Live data cannot be paused while any SAHI position is open. Close or protect it and confirm the position is flat first.' });
-  }
-  try {
-    const state = liveDataControl.setEnabled(req.body.enabled);
-    if (state.enabled) await poll();
-    res.json(state);
-  } catch (error) { res.status(500).json({ error: `Could not save live-data state: ${error.message}` }); }
-});
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled, liveDataEnabled: liveDataControl.isEnabled() }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled }));
 app.get('/api/dashboard', async (_req, res) => { await poll(); res.json(snapshot()); });
 app.get('/api/orders', async (_req, res) => { await poll(); res.json({ orders: cache.orders, status: snapshot().status }); });
 app.get('/api/engines', (_req, res) => res.json([
@@ -158,7 +137,6 @@ app.post('/api/paper/backtest', async (req, res) => {
 });
 app.post('/api/nifty/live-monitor', async (req, res) => {
   try {
-    if (!liveDataControl.isEnabled()) return res.status(503).json({ error: 'Live data is paused. Resume it from the header to use the live NIFTY monitor.' });
     if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI read-only market-data credentials before starting the live monitor.' });
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const input = paperTrading.validate({ ...(req.body || {}), date: today });
@@ -210,7 +188,6 @@ app.post('/api/nifty/live-monitor', async (req, res) => {
 app.get('/api/nifty/live-plan', (_req, res) => res.json(liveNifty.status()));
 app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
-    if (!liveDataControl.isEnabled()) return res.status(409).json({ error: 'Resume live data from the header before arming a NIFTY plan.' });
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
     res.json(result);
   } catch (error) { res.status(400).json({ error: error.message, livePlan: liveNifty.status() }); }
