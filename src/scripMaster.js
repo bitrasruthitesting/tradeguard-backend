@@ -1,4 +1,7 @@
+const fs = require('node:fs');
+const path = require('node:path');
 const INSTRUMENTS_URL = 'https://assets.sahi.com/external/instruments.csv';
+const ARCHIVE_DIR = path.join(__dirname, '..', 'data', 'scrip-master-archive');
 let cache = { day: null, multipliers: new Map(), instruments: [], retryAt: 0, loading: null, error: null };
 
 function tradingDayIST() {
@@ -25,6 +28,44 @@ function parseCsv(text) {
   return rows;
 }
 
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || '')) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+function parseInstrumentCsv(text) {
+  const rows = parseCsv(text);
+  const headers = rows.shift()?.map(value => value.trim()) || [];
+  const indexes = Object.fromEntries(['id', 'price_multiplier', 'symbol', 'underlying_symbol', 'segment', 'instrument_type', 'option_type', 'expiry_date', 'strike_price', 'lot_size', 'tick_size'].map(name => [name, headers.indexOf(name)]));
+  if (indexes.id < 0 || indexes.price_multiplier < 0 || indexes.symbol < 0) throw new Error('The CSV is not a valid SAHI scrip master.');
+  const multipliers = new Map();
+  const instruments = [];
+  for (const row of rows) {
+    const id = Number(row[indexes.id]);
+    const multiplier = Number(row[indexes.price_multiplier]);
+    if (Number.isInteger(id) && id > 0 && Number.isFinite(multiplier) && multiplier > 0) multipliers.set(id, multiplier);
+    if (!Number.isInteger(id) || id <= 0) continue;
+    const get = name => indexes[name] < 0 ? '' : String(row[indexes[name]] || '').trim();
+    instruments.push({ id, symbol: get('symbol'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')) });
+  }
+  if (!instruments.some(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX')) throw new Error('The CSV contains no NIFTY option contracts.');
+  return { multipliers, instruments };
+}
+
+function archivePath(date) {
+  if (!validDate(date)) throw new Error('Provide the trading date in YYYY-MM-DD format.');
+  return path.join(ARCHIVE_DIR, `${date}.csv`);
+}
+
+function archiveScripMaster(date, csvText) {
+  if (!validDate(date) || date > tradingDayIST()) throw new Error('Only a valid current or past trading date can be archived.');
+  const parsed = parseInstrumentCsv(csvText);
+  fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+  fs.writeFileSync(archivePath(date), csvText, 'utf8');
+  return { date, niftyOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX').length };
+}
+
 async function loadForToday() {
   const today = tradingDayIST();
   if (cache.day === today && cache.multipliers.size) return;
@@ -34,24 +75,12 @@ async function loadForToday() {
     try {
       const response = await fetch(INSTRUMENTS_URL, { signal: AbortSignal.timeout(20000) });
       if (!response.ok) throw new Error(`SAHI scrip master returned HTTP ${response.status}`);
-      const rows = parseCsv(await response.text());
-      const headers = rows.shift()?.map(value => value.trim()) || [];
-      const idIndex = headers.indexOf('id');
-      const multiplierIndex = headers.indexOf('price_multiplier');
-      const indexes = Object.fromEntries(['symbol', 'underlying_symbol', 'segment', 'instrument_type', 'option_type', 'expiry_date', 'strike_price', 'lot_size', 'tick_size'].map(name => [name, headers.indexOf(name)]));
-      if (idIndex < 0 || multiplierIndex < 0) throw new Error('SAHI scrip master is missing id or price_multiplier.');
-      const multipliers = new Map();
-      const instruments = [];
-      for (const row of rows) {
-        const id = Number(row[idIndex]);
-        const multiplier = Number(row[multiplierIndex]);
-        if (Number.isInteger(id) && id > 0 && Number.isFinite(multiplier) && multiplier > 0) multipliers.set(id, multiplier);
-        if (Number.isInteger(id) && id > 0 && indexes.symbol >= 0) {
-          const get = name => indexes[name] < 0 ? '' : String(row[indexes[name]] || '').trim();
-          instruments.push({ id, symbol: get('symbol'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')) });
-        }
-      }
+      const csvText = await response.text();
+      const { multipliers, instruments } = parseInstrumentCsv(csvText);
       if (!multipliers.size) throw new Error('SAHI scrip master contained no instrument multipliers.');
+      fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
+      const todayArchive = archivePath(today);
+      if (!fs.existsSync(todayArchive)) fs.writeFileSync(todayArchive, csvText, 'utf8');
       cache = { day: today, multipliers, instruments, retryAt: 0, loading: null, error: null };
     } catch (error) {
       cache.day = today;
@@ -84,21 +113,20 @@ function toIsoDate(value) {
   return match ? `${match[3]}-${match[2]}-${match[1]}` : value;
 }
 
-async function niftyOptionPair(strike, expiry) {
-  await loadForToday();
-  if (!cache.instruments.length) throw new Error(cache.error || 'SAHI scrip master has no instrument records.');
-  const matches = cache.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX' && item.strike === Number(strike) && toIsoDate(item.expiryRaw) === expiry);
-  const ce = matches.find(item => item.optionType === 'CE');
-  const pe = matches.find(item => item.optionType === 'PE');
-  if (!ce || !pe) throw new Error('Could not find both NIFTY CE and PE contracts for that strike and expiry in today’s SAHI scrip master.');
-  if (ce.lotSize !== pe.lotSize) throw new Error('The CE and PE contracts have different lot sizes in the scrip master.');
-  return { ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize };
+async function instrumentsForDate(date) {
+  const today = tradingDayIST();
+  if (!date || date === today) {
+    await loadForToday();
+    return { instruments: cache.instruments, catalogDate: cache.day, archived: cache.instruments.length > 0, error: cache.error };
+  }
+  const filePath = archivePath(date);
+  if (!fs.existsSync(filePath)) return { instruments: [], catalogDate: null, archived: false, error: 'No SAHI scrip-master snapshot is archived for this date. Import the saved SAHI instruments CSV for that trading date to list its expired contracts.' };
+  const { instruments } = parseInstrumentCsv(fs.readFileSync(filePath, 'utf8'));
+  return { instruments, catalogDate: date, archived: true, error: null };
 }
 
-async function niftyOptionPairs() {
-  await loadForToday();
-  if (!cache.instruments.length) throw new Error(cache.error || 'SAHI scrip master has no instrument records.');
-  const rows = cache.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX');
+function pairRows(instruments) {
+  const rows = instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX');
   const grouped = new Map();
   for (const item of rows) {
     const expiry = toIsoDate(item.expiryRaw);
@@ -111,4 +139,21 @@ async function niftyOptionPairs() {
   return [...grouped.values()].filter(pair => pair.ce && pair.pe && Number.isFinite(pair.strike)).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
 }
 
-module.exports = { forPositions, niftyOptionPair, niftyOptionPairs };
+async function niftyOptionPairForDate(strike, expiry, date) {
+  const catalog = await instrumentsForDate(date);
+  if (!catalog.archived) throw new Error(catalog.error);
+  const pair = pairRows(catalog.instruments).find(item => item.strike === Number(strike) && item.expiry === expiry);
+  const ce = pair && catalog.instruments.find(item => item.id === pair.ce.id);
+  const pe = pair && catalog.instruments.find(item => item.id === pair.pe.id);
+  if (!ce || !pe) throw new Error('Could not find both NIFTY CE and PE contracts for that strike and expiry in the selected date’s SAHI scrip master.');
+  if (ce.lotSize !== pe.lotSize) throw new Error('The CE and PE contracts have different lot sizes in the scrip master.');
+  return { ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize };
+}
+
+async function niftyOptionPairs(date = tradingDayIST()) {
+  const catalog = await instrumentsForDate(date);
+  if (!catalog.archived) return { pairs: [], catalogDate: null, archived: false, error: catalog.error };
+  return { pairs: pairRows(catalog.instruments), catalogDate: catalog.catalogDate, archived: true, error: catalog.error };
+}
+
+module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, archiveScripMaster };

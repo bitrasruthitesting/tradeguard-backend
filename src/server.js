@@ -19,7 +19,7 @@ app.use(cors({
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key']
 }));
 app.use(express.json({ limit: '32kb' }));
 const config = {
@@ -86,10 +86,18 @@ app.get('/api/engines', (_req, res) => res.json([
 ]));
 app.get('/api/paper/contracts', async (req, res) => {
   try {
-    const contracts = await scripMaster.niftyOptionPairs();
+    const catalog = await scripMaster.niftyOptionPairs(String(req.query.date || ''));
     const expiry = String(req.query.expiry || '');
-    res.json({ contracts: expiry ? contracts.filter(item => item.expiry === expiry) : contracts, expiries: [...new Set(contracts.map(item => item.expiry))] });
+    const contracts = expiry ? catalog.pairs.filter(item => item.expiry === expiry) : catalog.pairs;
+    res.json({ contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error });
   } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 'text/plain'], limit: '20mb' }), (req, res) => {
+  const archiveKey = process.env.PAPER_ARCHIVE_IMPORT_KEY;
+  if (!archiveKey) return res.status(503).json({ error: 'Historical import is disabled. Set PAPER_ARCHIVE_IMPORT_KEY in the backend environment first.' });
+  if (req.get('X-Paper-Archive-Key') !== archiveKey) return res.status(401).json({ error: 'The archive import key is missing or incorrect.' });
+  try { res.json({ archive: scripMaster.archiveScripMaster(req.params.date, req.body || '') }); }
+  catch (error) { res.status(400).json({ error: error.message }); }
 });
 app.get('/api/paper/runs', (_req, res) => res.json({ runs: paperTrading.recentRuns() }));
 app.post('/api/paper/backtest', async (req, res) => {
@@ -99,7 +107,7 @@ app.post('/api/paper/backtest', async (req, res) => {
     if (!input.expiry) throw new Error('Choose the option contract expiry.');
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     if (input.date > today) throw new Error('A backtest date cannot be in the future.');
-    const pair = await scripMaster.niftyOptionPair(input.strike, input.expiry);
+    const pair = await scripMaster.niftyOptionPair(input.strike, input.expiry, input.date);
     const from = paperTrading.istTimestamp(input.date, '09:15:00');
     const to = paperTrading.istTimestamp(input.date, '15:30:00');
     const [ceCandles, peCandles] = await Promise.all([
