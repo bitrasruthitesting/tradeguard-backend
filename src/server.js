@@ -5,7 +5,20 @@ const sahi = require('./sahi');
 const guardian = require('./guardian');
 
 const app = express();
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173' }));
+const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
+  .split(',')
+  .map(value => {
+    try { return new URL(value.trim()).origin; } catch { return null; }
+  })
+  .filter(Boolean);
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(null, false);
+  },
+  methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
+}));
 app.use(express.json({ limit: '32kb' }));
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 1000),
