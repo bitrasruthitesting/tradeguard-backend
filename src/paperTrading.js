@@ -44,17 +44,18 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
     const ceBar = ce.get(t); const peBar = pe.get(t);
-    const ceBreak = ceBar.volume > 0 && ceBar.close < levels.low;
-    const peBreak = peBar.volume > 0 && peBar.close < levels.low;
+    // Require the candle body to sit fully below Low; a wick or close-only pierce is not a signal.
+    const ceBreak = ceBar.volume > 0 && ceBar.open < levels.low && ceBar.close < levels.low;
+    const peBreak = peBar.volume > 0 && peBar.open < levels.low && peBar.close < levels.low;
     if (ceBreak && peBreak) {
       result.status = 'AMBIGUOUS_SIGNAL';
-      events.push({ timestamp: t, type: 'SKIP', message: 'Both CE and PE closed below Low in the same 5-minute candle; direction is ambiguous.' });
+      events.push({ timestamp: t, type: 'SKIP', message: 'Both CE and PE candle bodies opened and closed below Low in the same 5-minute candle; direction is ambiguous.' });
       return result;
     }
     if (ceBreak || peBreak) { breakSide = ceBreak ? 'CE' : 'PE'; signalIndex = i; break; }
   }
   if (!breakSide) {
-    events.push({ type: 'INFO', message: 'No completed CE or PE candle closed below Low.' });
+    events.push({ type: 'INFO', message: 'No completed CE or PE candle body opened and closed below Low.' });
     return result;
   }
 
@@ -63,17 +64,17 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
   const instrument = entrySide === 'CE' ? instruments.ce : instruments.pe;
   const signalTime = times[signalIndex];
   const signalClose = entrySeries.get(signalTime);
-  const hadCrossed = times.slice(0, signalIndex + 1).some(t => entrySeries.get(t).high >= levels.high);
+  const alreadyAboveHigh = signalClose.close > levels.high;
   let entryIndex = signalIndex;
   let manageFromIndex = signalIndex + 1;
   let entryPrice = null;
   let lateEntry = false;
-  if (hadCrossed) {
+  if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + 5);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} closed below Low. ${entrySide} had already crossed High; simulated late entry at signal-close LTP + 5.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} candle body closed fully below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + 5.` });
   } else {
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} closed below Low. Waiting for ${entrySide} to cross High.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} candle body closed fully below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
@@ -131,7 +132,8 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
         realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `T5 reached; closed all remaining lots.` });
         remainingLots = 0; result.exit = { timestamp, price: target, reason: 'T5' }; closed = true; break;
       }
-      stop = targetIndex === 0 ? entryPrice : levels.targets[targetIndex - 1];
+      // Ratchet to the target just reached so a reversal can exit at that profit level.
+      stop = target;
       events.push({ timestamp, type: 'STOP_MOVE', stop, message: `After T${targetIndex + 1}, stop moved to ₹${stop.toFixed(2)}.` });
     }
     if (!closed && remainingLots > 0 && bar.low <= stop) {
