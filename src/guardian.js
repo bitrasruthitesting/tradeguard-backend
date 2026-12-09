@@ -20,9 +20,9 @@ function sameSegment(positionSegment, orderSegment) {
 }
 function isStopOrder(order) {
   const type = normalizeText(order.order_type || order.orderType);
-  return new Set(['SL-LMT', 'SL-MKT', 'STOP-LIMIT', 'STOP-MARKET', 'STOP-LOSS-LIMIT', 'STOP-LOSS-MARKET', 'STOPLOSS-LIMIT', 'STOPLOSS-MARKET']).has(type) || Number(order.trigger_price || 0) > 0;
+  return new Set(['SL', 'SL-L', 'SL-M', 'SL-LMT', 'SL-MKT', 'STOP', 'STOP-LOSS', 'STOPLOSS', 'STOP-LIMIT', 'STOP-MARKET', 'STOP-LOSS-LIMIT', 'STOP-LOSS-MARKET', 'STOPLOSS-LIMIT', 'STOPLOSS-MARKET']).has(type) || Number(order.trigger_price ?? order.triggerPrice ?? 0) > 0;
 }
-function isActiveOrder(order) { return ['OPEN', 'OPENPARTIAL'].includes(normalizeText(order.status || order.order_status)); }
+function isActiveOrder(order) { return ['OPEN', 'OPENPARTIAL'].includes(normalizeText(order.status || order.order_status).replace(/-/g, '')); }
 function closesPosition(order, position) {
   const side = normalizeText(order.txn_type || order.transaction_type);
   const net = Number(position.net_qty || 0);
@@ -32,11 +32,9 @@ function closesPosition(order, position) {
 function matchesPosition(order, position) {
   const symbol = String(order.symbol || order.trading_symbol || '').trim().toUpperCase();
   const positionSymbol = String(position.symbol || position.trading_symbol || '').trim().toUpperCase();
-  if (symbol && positionSymbol) {
-    if (symbol !== positionSymbol) return false;
-  } else if (order.instrument_id != null && position.instrument_id != null) {
+  if (order.instrument_id != null && position.instrument_id != null) {
     if (Number(order.instrument_id) !== Number(position.instrument_id)) return false;
-  } else return false;
+  } else if (!symbol || !positionSymbol || symbol.replace(/\s+/g, '') !== positionSymbol.replace(/\s+/g, '')) return false;
   if (!sameSegment(position.exchange_segment, order.exchange_segment)) return false;
   const pProduct = normalizeText(position.product);
   const oProduct = normalizeText(order.product);
@@ -99,11 +97,17 @@ function evaluate({ positions, orders, quotes, multipliers, status, config }) {
     const activeStops = matchingOrders.filter(order => isStopOrder(order) && isActiveOrder(order));
     const openQty = Math.abs(Number(p.net_qty || 0));
     const knownCoverage = activeStops.reduce((sum, order) => {
-      const qty = Number(order.qty);
+      const qty = Number(order.qty ?? order.quantity);
       if (!Number.isFinite(qty) || qty <= 0) return sum;
-      const filled = Math.max(0, Number(order.filled_qty || 0));
+      const filled = Math.max(0, Number(order.filled_qty ?? order.filledQty ?? 0));
       return sum + Math.max(0, qty - filled);
     }, 0);
+    p.brokerStops = activeStops.map(order => ({
+      orderId: order.order_id || order.orderId || null,
+      stopLoss: Number(order.trigger_price ?? order.triggerPrice ?? 0) > 0 ? Number(order.trigger_price ?? order.triggerPrice) / 100 : null,
+      remainingQty: Number(order.qty ?? order.quantity) > 0 ? Math.max(0, Number(order.qty ?? order.quantity) - Number(order.filled_qty ?? order.filledQty ?? 0)) : null,
+      status: order.status || order.order_status || null
+    }));
     if (ordersReliable && activeStops.length) {
       resolveAlert(p.positionKey, 'Protective order not confirmed');
       resolveAlert(p.positionKey, 'Protective order rejected');
