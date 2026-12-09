@@ -134,6 +134,56 @@ app.post('/api/paper/backtest', async (req, res) => {
     res.json({ run, contract: { ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize }, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
+app.post('/api/nifty/live-monitor', async (req, res) => {
+  try {
+    if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI read-only market-data credentials before starting the live monitor.' });
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const input = paperTrading.validate({ ...(req.body || {}), date: today });
+    const pair = await scripMaster.niftyOptionPair(input.strike, input.expiry, today);
+    const from = paperTrading.istTimestamp(today, '09:15:00');
+    const to = Date.now();
+    let [ceCandles, peCandles, quoteData] = await Promise.all([
+      sahi.candles(pair.ce.id, '5m', from, to),
+      sahi.candles(pair.pe.id, '5m', from, to),
+      sahi.quotes([pair.ce.id, pair.pe.id])
+    ]);
+    const monitorSince = Number(req.body?.monitorSince);
+    if (Number.isFinite(monitorSince) && monitorSince > 0) {
+      ceCandles = ceCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
+      peCandles = peCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
+    }
+    const ceTimes = new Set(ceCandles.map(candle => candle[0]));
+    const hasAlignedBars = peCandles.some(candle => ceTimes.has(candle[0]));
+    if (!hasAlignedBars) {
+      return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: quoteData[String(pair.ce.id)] || null, pe: quoteData[String(pair.pe.id)] || null }, recommendation: { state: 'WAITING_FOR_FIRST_CLOSE', breakSide: null, entrySide: null, nextStep: 'Waiting for the first aligned, completed 5-minute CE and PE candles. No order has been placed.' }, run: { status: 'NO_TRADE', events: [] } });
+    }
+    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, lotSize: input.lotSize || pair.lotSize }, instruments: pair, finalize: false });
+    const signal = run.events.find(event => event.type === 'SIGNAL');
+    const breakSide = signal?.message.startsWith('CE ') ? 'CE' : signal?.message.startsWith('PE ') ? 'PE' : null;
+    const entrySide = breakSide ? (breakSide === 'CE' ? 'PE' : 'CE') : null;
+    const ceQuote = quoteData[String(pair.ce.id)] || null;
+    const peQuote = quoteData[String(pair.pe.id)] || null;
+    const entryQuote = entrySide === 'CE' ? ceQuote : entrySide === 'PE' ? peQuote : null;
+    const entryLtp = entryQuote?.last_trade_price != null ? entryQuote.last_trade_price / 100 : null;
+    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: run.entry?.price ?? null, simulatedExit: run.exit?.price ?? null, simulatedStop: run.entry ? (run.events.filter(event => event.type === 'STOP_MOVE').at(-1)?.stop ?? run.entry.initialStop) : input.low, nextStep: 'Monitor only · this page does not place or modify SAHI orders.' };
+    if (run.entry && run.exit) {
+      recommendation.state = 'EXIT_REVIEW';
+      recommendation.nextStep = `Completed-candle replay signals an exit near ₹${run.exit.price.toFixed(2)} (${run.exit.reason.replaceAll('_', ' ')}). Verify your actual SAHI position and decide manually.`;
+    } else if (run.entry && !run.exit) {
+      recommendation.state = 'SIMULATED_POSITION_OPEN';
+      recommendation.unrealizedPnl = entryLtp == null ? null : Math.round((entryLtp - run.entry.price) * run.remainingLots * input.lotSize * pair.ce.priceMultiplier * 100) / 100;
+      recommendation.nextStep = 'Compare this simulated position and stop with SAHI; manage any real order manually.';
+    } else if (!run.entry && signal && entryLtp != null && entryLtp >= input.high) {
+      recommendation.state = 'ENTRY_REVIEW';
+      recommendation.suggestedEntry = entryLtp > input.high ? Math.round((entryLtp + 5) * 100) / 100 : input.high;
+      recommendation.nextStep = 'Entry level is reached. Review the live quote and place any real order yourself in SAHI.';
+    } else if (signal && !run.entry) {
+      recommendation.state = 'WAITING_FOR_ENTRY';
+      recommendation.nextStep = `Signal confirmed; monitor ${entrySide} until it reaches ₹${input.high.toFixed(2)}.`;
+    }
+    res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
 app.put('/api/protections/:key', async (req, res) => {
   await poll();
   try { res.json({ protection: guardian.saveProtection(decodeURIComponent(req.params.key), req.body, cache.positions) }); }

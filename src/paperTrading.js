@@ -31,7 +31,7 @@ function validate(input) {
   return { date, expiry, strike, lots, lotSize, high, low, targets };
 }
 
-function simulate({ ceCandles, peCandles, levels, instruments }) {
+function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -149,7 +149,7 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
       events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to ${stopLabel} ₹${stop.toFixed(2)} for subsequent candles.` });
     }
   }
-  if (!closed && remainingLots > 0) {
+  if (finalize && !closed && remainingLots > 0) {
     const lastTime = times[times.length - 1]; const lastBar = entrySeries.get(lastTime);
     const fill = lastBar.close;
     const pnl = money((fill - entryPrice) * remainingLots * qty);

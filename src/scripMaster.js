@@ -47,7 +47,7 @@ function parseInstrumentCsv(text) {
     if (Number.isInteger(id) && id > 0 && Number.isFinite(multiplier) && multiplier > 0) multipliers.set(id, multiplier);
     if (!Number.isInteger(id) || id <= 0) continue;
     const get = name => indexes[name] < 0 ? '' : String(row[indexes[name]] || '').trim();
-    instruments.push({ id, symbol: get('symbol'), companyName: get('company_name'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')) });
+    instruments.push({ id, symbol: get('symbol'), companyName: get('company_name'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')), priceMultiplier: multiplier });
   }
   if (!instruments.some(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX')) throw new Error('The CSV contains no NIFTY option contracts.');
   return { multipliers, instruments };

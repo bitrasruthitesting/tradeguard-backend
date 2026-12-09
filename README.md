@@ -20,6 +20,7 @@ The documented hosts are prefilled in `.env.example`. The default bind is localh
 - `GET /api/paper/contracts?date=YYYY-MM-DD` — contracts from that date's archived scrip master.
 - `PUT /api/paper/contracts/archive/:date` — imports a saved SAHI instruments CSV for an older date (content type `text/csv`).
 - `POST /api/paper/backtest` — fetches 5-minute candles and stores a local paper backtest; never sends orders.
+- `POST /api/nifty/live-monitor` — reads today's CE/PE quotes and completed candles, returns rule-based entry/exit guidance; never sends orders.
 - `GET /api/paper/runs` — recent saved local backtests.
 - `PUT /api/protections/:key` — saves alert thresholds locally; does not create broker orders.
 - `POST /api/alerts/:id/acknowledge`
