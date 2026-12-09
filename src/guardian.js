@@ -10,6 +10,51 @@ function save() {
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 }
 const keyOf = p => `${p.exchange_segment}:${p.symbol}:${p.product}`;
+const normalizeText = value => String(value || '').trim().toUpperCase().replace(/[\s_]+/g, '-');
+function sameSegment(positionSegment, orderSegment) {
+  const position = normalizeText(positionSegment);
+  const order = normalizeText(orderSegment);
+  if (!position || !order || position === order) return true;
+  const commoditySegments = new Set(['MCX', 'NCOM', 'COMMODITY']);
+  return commoditySegments.has(position) && commoditySegments.has(order);
+}
+function isStopOrder(order) {
+  const type = normalizeText(order.order_type || order.orderType);
+  return new Set(['SL-LMT', 'SL-MKT', 'STOP-LIMIT', 'STOP-MARKET', 'STOP-LOSS-LIMIT', 'STOP-LOSS-MARKET', 'STOPLOSS-LIMIT', 'STOPLOSS-MARKET']).has(type) || Number(order.trigger_price || 0) > 0;
+}
+function isActiveOrder(order) { return ['OPEN', 'OPENPARTIAL'].includes(normalizeText(order.status || order.order_status)); }
+function closesPosition(order, position) {
+  const side = normalizeText(order.txn_type || order.transaction_type);
+  const net = Number(position.net_qty || 0);
+  if (!side) return true;
+  return net > 0 ? ['S', 'SELL'].includes(side) : ['B', 'BUY'].includes(side);
+}
+function matchesPosition(order, position) {
+  const symbol = String(order.symbol || order.trading_symbol || '').trim().toUpperCase();
+  const positionSymbol = String(position.symbol || position.trading_symbol || '').trim().toUpperCase();
+  if (symbol && positionSymbol) {
+    if (symbol !== positionSymbol) return false;
+  } else if (order.instrument_id != null && position.instrument_id != null) {
+    if (Number(order.instrument_id) !== Number(position.instrument_id)) return false;
+  } else return false;
+  if (!sameSegment(position.exchange_segment, order.exchange_segment)) return false;
+  const pProduct = normalizeText(position.product);
+  const oProduct = normalizeText(order.product);
+  return !pProduct || !oProduct || pProduct === oProduct;
+}
+function resolveAlert(positionKey, title) {
+  const now = Date.now();
+  let changed = false;
+  for (const alert of state.alerts) {
+    if (alert.positionKey === positionKey && alert.title === title && !alert.acknowledged) {
+      alert.acknowledged = true;
+      alert.resolvedAt = now;
+      alert.updatedAt = now;
+      changed = true;
+    }
+  }
+  return changed;
+}
 const pushAlert = (alert) => {
   const key = `${alert.type}:${alert.positionKey || ''}:${alert.title}`;
   const existing = state.alerts.find(a => a.key === key && Date.now() - a.createdAt < 15 * 60_000 && !a.acknowledged);
@@ -31,7 +76,7 @@ function evaluate({ positions, orders, quotes, multipliers, status, config }) {
     return { ...p, positionKey, ltp: ltpPaise == null ? null : ltpPaise / 100, entryPrice: avgPaise / 100, priceMultiplier, pnl, quoteTime: quote?.last_trade_time || null, quote, protection };
   });
 
-  const pendingStops = orders.filter(o => ['SL-LMT', 'SL-MKT'].includes(o.order_type) && ['Open', 'OpenPartial'].includes(o.status));
+  const ordersReliable = Boolean(status?.connected && !status?.stale && !status?.errors?.orders && Array.isArray(orders));
   for (const p of active) {
     if (p.ltp == null) {
       pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'Live price unavailable', message: `${p.symbol}: do not assume the position is protected. Verify your broker directly.`, positionKey: p.positionKey, action: 'Use your broker to confirm current price and any protective order.' });
@@ -50,12 +95,27 @@ function evaluate({ positions, orders, quotes, multipliers, status, config }) {
       if (breached) pushAlert({ type: 'CRITICAL', priority: 'P0', title: 'Your defined stop level was reached', message: `${p.symbol}: last price ₹${p.ltp.toFixed(2)} crossed your saved stop level ₹${p.protection.stopLoss.toFixed(2)}.`, positionKey: p.positionKey, action: 'Check the broker for executable price and order status; this alert does not place an exit.' });
       if (p.protection.target != null && (Number(p.net_qty) > 0 ? p.ltp >= p.protection.target : p.ltp <= p.protection.target)) pushAlert({ type: 'PROFIT', priority: 'P2', title: 'Target level reached', message: `${p.symbol}: price reached your saved target ₹${p.protection.target.toFixed(2)}.`, positionKey: p.positionKey, action: 'Review your plan and broker position. No order is placed automatically.' });
     }
-    const sameInstrumentOrders = orders.filter(o => o.symbol === p.symbol && o.exchange_segment === p.exchange_segment);
-    const rejectedStop = sameInstrumentOrders.find(o => ['SL-LMT', 'SL-MKT'].includes(o.order_type) && o.status === 'Rejected');
-    if (rejectedStop) pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'Protective order rejected', message: `${p.symbol}: SAHI reports a rejected stop order${rejectedStop.rejection_reason ? ` (${rejectedStop.rejection_reason})` : ''}.`, positionKey: p.positionKey, action: 'Check the position and protection in your broker immediately. This app cannot submit a replacement.' });
-    else {
-      const stop = pendingStops.find(o => o.symbol === p.symbol && o.exchange_segment === p.exchange_segment);
-      if (!stop) pushAlert({ type: 'SYSTEM', priority: 'P1', title: 'Protective order not confirmed', message: `${p.symbol}: no open stop order was found in the current SAHI order snapshot.`, positionKey: p.positionKey, action: 'Verify protection directly in SAHI; this read-only app cannot place or amend a stop.' });
+    const matchingOrders = orders.filter(order => matchesPosition(order, p) && closesPosition(order, p));
+    const activeStops = matchingOrders.filter(order => isStopOrder(order) && isActiveOrder(order));
+    const openQty = Math.abs(Number(p.net_qty || 0));
+    const knownCoverage = activeStops.reduce((sum, order) => {
+      const qty = Number(order.qty);
+      if (!Number.isFinite(qty) || qty <= 0) return sum;
+      const filled = Math.max(0, Number(order.filled_qty || 0));
+      return sum + Math.max(0, qty - filled);
+    }, 0);
+    if (ordersReliable && activeStops.length) {
+      resolveAlert(p.positionKey, 'Protective order not confirmed');
+      resolveAlert(p.positionKey, 'Protective order rejected');
+      if (knownCoverage > 0 && knownCoverage < openQty) {
+        pushAlert({ type: 'SYSTEM', priority: 'P1', title: 'Protective stop covers only part of the position', message: `${p.symbol}: active stop orders cover ${knownCoverage} of ${openQty} open units.`, positionKey: p.positionKey, action: 'Check SAHI and confirm the remaining open quantity is protected.' });
+      } else {
+        resolveAlert(p.positionKey, 'Protective stop covers only part of the position');
+      }
+    } else if (ordersReliable) {
+      const rejectedStop = matchingOrders.find(order => isStopOrder(order) && normalizeText(order.status || order.order_status) === 'REJECTED');
+      if (rejectedStop) pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'Protective order rejected', message: `${p.symbol}: SAHI reports a rejected stop order${rejectedStop.rejection_reason ? ` (${rejectedStop.rejection_reason})` : ''}.`, positionKey: p.positionKey, action: 'Check the position and protection in your broker immediately. This read-only app cannot submit a replacement.' });
+      else pushAlert({ type: 'SYSTEM', priority: 'P1', title: 'Protective order not confirmed', message: `${p.symbol}: no active stop order matched this position in the latest SAHI order snapshot.`, positionKey: p.positionKey, action: 'Verify the stop is open in SAHI for the same contract, product and exit side.' });
     }
   }
 
