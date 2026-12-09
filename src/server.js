@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const sahi = require('./sahi');
+const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 
 const app = express();
@@ -27,9 +28,14 @@ const config = {
   maxLotsGold: Number(process.env.MAX_LOTS_GOLD || 1),
   lotSizes: (() => { try { return JSON.parse(process.env.LOT_SIZE_MAP_JSON || '{}'); } catch { return {}; } })()
 };
-const cache = { positions: [], orders: [], quotes: {}, times: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
+const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
 
-async function refreshPositions() { cache.positions = await sahi.positions(); }
+async function refreshPositions() {
+  cache.positions = await sahi.positions();
+  const result = await scripMaster.forPositions(cache.positions);
+  cache.multipliers = result.multipliers;
+  cache.errors.scripMaster = result.error;
+}
 async function refreshOrders() { cache.orders = await sahi.orders(); }
 async function refreshQuotes() {
   const ids = [...new Set(cache.positions.filter(p => Number(p.net_qty)).map(p => Number(p.instrument_id)).filter(Number.isInteger))];
@@ -62,7 +68,7 @@ function snapshot() {
   const stale = relevantTimes.some(t => !t || Date.now() - t > staleMs);
   const error = Object.entries(cache.errors).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join(' · ') || null;
   const status = { connected: Boolean(relevantTimes.every(Boolean) && !error), configured: sahi.configured(), fetchedAt: Math.min(...relevantTimes.filter(Boolean)) || null, errors: cache.errors, error, stale };
-  const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, status, config });
+  const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
   return { status, config, orders: cache.orders, ...result };
 }
 app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only' }));

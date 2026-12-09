@@ -22,4 +22,6 @@ The documented hosts are prefilled in `.env.example`. The default bind is localh
 
 Current market quotes use batched REST polling within the documented SAHI rate limit. SAHI's tick stream is protobuf and is not implemented here. Advanced option Greeks, underlying structure, and automatic FOMO/revenge detection are marked as limited until instrument mapping and streaming support are added. See [SAHI API docs](https://docs.sahi.com/api/v1/reference/).
 
+Unrealized P&L uses each instrument's `price_multiplier` from SAHI's daily scrip master (including commodity multipliers such as GOLDM). If the master is unavailable and a multiplier is unknown, the app withholds P&L and raises a critical alert rather than displaying an unscaled value.
+
 SAHI's current positions and orders schemas list NSE, NFO, BSE and BFO; the scrip master includes MCX instruments for quotes. Confirm API availability before relying on live Gold position tracking.

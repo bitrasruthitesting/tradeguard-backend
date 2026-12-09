@@ -18,16 +18,17 @@ const pushAlert = (alert) => {
   state.alerts = state.alerts.slice(0, 100);
 };
 
-function evaluate({ positions, orders, quotes, status, config }) {
+function evaluate({ positions, orders, quotes, multipliers, status, config }) {
   const active = positions.filter(p => Number(p.net_qty) !== 0).map(p => {
     const quote = quotes[String(p.instrument_id)];
     const ltpPaise = quote?.last_trade_price ?? null;
     const avgPaise = Number(p.net_avg_price || 0);
     const qty = Number(p.net_qty || 0);
-    const pnl = ltpPaise == null ? null : ((ltpPaise - avgPaise) * qty) / 100;
+    const priceMultiplier = multipliers[String(p.instrument_id)] ?? null;
+    const pnl = ltpPaise == null || priceMultiplier == null ? null : ((ltpPaise - avgPaise) * qty * priceMultiplier) / 100;
     const positionKey = keyOf(p);
     const protection = state.protections[positionKey] || null;
-    return { ...p, positionKey, ltp: ltpPaise == null ? null : ltpPaise / 100, entryPrice: avgPaise / 100, pnl, quoteTime: quote?.last_trade_time || null, quote, protection };
+    return { ...p, positionKey, ltp: ltpPaise == null ? null : ltpPaise / 100, entryPrice: avgPaise / 100, priceMultiplier, pnl, quoteTime: quote?.last_trade_time || null, quote, protection };
   });
 
   const pendingStops = orders.filter(o => ['SL-LMT', 'SL-MKT'].includes(o.order_type) && ['Open', 'OpenPartial'].includes(o.status));
@@ -35,6 +36,9 @@ function evaluate({ positions, orders, quotes, status, config }) {
     if (p.ltp == null) {
       pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'Live price unavailable', message: `${p.symbol}: do not assume the position is protected. Verify your broker directly.`, positionKey: p.positionKey, action: 'Use your broker to confirm current price and any protective order.' });
       continue;
+    }
+    if (p.priceMultiplier == null) {
+      pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'Contract multiplier unavailable', message: `${p.symbol}: P&L is withheld because SAHI's current scrip-master multiplier could not be loaded.`, positionKey: p.positionKey, action: 'Verify P&L in your broker; do not rely on a calculated value until instrument data is available.' });
     }
     const lotSize = Number(config.lotSizes[p.symbol]);
     const maxLots = /NIFTY/i.test(p.symbol) ? config.maxLotsNifty : /GOLD/i.test(p.symbol) ? config.maxLotsGold : null;
@@ -55,10 +59,10 @@ function evaluate({ positions, orders, quotes, status, config }) {
     }
   }
 
-  const openPnl = active.reduce((sum, p) => sum + (p.pnl ?? 0), 0);
+  const openPnl = active.some(p => p.pnl == null) ? null : active.reduce((sum, p) => sum + p.pnl, 0);
   const realizedPnl = positions.reduce((sum, p) => sum + Number(p.realised_pnl || 0) / 100, 0);
-  const dailyPnl = openPnl + realizedPnl;
-  if (dailyPnl <= -Number(config.maxDailyLossInr)) pushAlert({ type: 'EMOTIONAL', priority: 'P0', title: 'Daily loss limit reached', message: `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}. Your configured daily limit is ₹${config.maxDailyLossInr}.`, action: 'Stop opening new trades and take a break. Trading lock is a reminder only; SAHI order entry remains manual.' });
+  const dailyPnl = openPnl == null ? null : openPnl + realizedPnl;
+  if (dailyPnl != null && dailyPnl <= -Number(config.maxDailyLossInr)) pushAlert({ type: 'EMOTIONAL', priority: 'P0', title: 'Daily loss limit reached', message: `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}. Your configured daily limit is ₹${config.maxDailyLossInr}.`, action: 'Stop opening new trades and take a break. Trading lock is a reminder only; SAHI order entry remains manual.' });
   if ((!status.connected || status.stale) && sahiConfigured()) pushAlert({ type: 'SYSTEM', priority: 'P0', title: status.stale ? 'SAHI data is stale' : 'SAHI data connection unavailable', message: status.error || 'Live account data is unavailable or older than the freshness limit.', action: 'Check your broker directly. Do not rely on stale prices or protection status.' });
   save();
   return { positions: active, alerts: state.alerts, dailyOpenPnl: openPnl, dailyPnl, protectionCount: Object.keys(state.protections).length };
