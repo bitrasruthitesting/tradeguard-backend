@@ -159,7 +159,8 @@ async function niftyOptionPairs(date = tradingDayIST()) {
 async function niftyIndexForDate(date = tradingDayIST()) {
   const catalog = await instrumentsForDate(date);
   if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
-  const index = catalog.instruments.find(item => item.segment === 'NSE' && item.instrumentType === 'INDEX' && /nifty\s*50/i.test(item.companyName));
+  // The scrip-master CSV encodes the NIFTY 50 index as `IDX` (not `INDEX`).
+  const index = catalog.instruments.find(item => item.segment === 'NSE' && ['IDX', 'INDEX'].includes(item.instrumentType.toUpperCase()) && /nifty\s*50/i.test(item.companyName));
   return { instrumentId: index?.id || null, archived: true, error: index ? null : 'NIFTY 50 index instrument is missing from this date’s SAHI scrip master.' };
 }
 
