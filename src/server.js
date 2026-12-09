@@ -86,10 +86,25 @@ app.get('/api/engines', (_req, res) => res.json([
 ]));
 app.get('/api/paper/contracts', async (req, res) => {
   try {
-    const catalog = await scripMaster.niftyOptionPairs(String(req.query.date || ''));
+    const date = String(req.query.date || '');
+    const catalog = await scripMaster.niftyOptionPairs(date);
     const expiry = String(req.query.expiry || '');
     const contracts = expiry ? catalog.pairs.filter(item => item.expiry === expiry) : catalog.pairs;
-    res.json({ contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error });
+    let spotReference = null;
+    let spotMessage = null;
+    if (catalog.archived && sahi.configured()) {
+      try {
+        const index = await scripMaster.niftyIndexForDate(date);
+        if (!index.instrumentId) throw new Error(index.error || 'NIFTY 50 index is unavailable in this date’s scrip master.');
+        const from = new Date(`${date}T09:15:00+05:30`).getTime();
+        const to = new Date(`${date}T09:20:00+05:30`).getTime();
+        const candles = await sahi.candles(index.instrumentId, '5m', from, to);
+        const first = candles.find(candle => candle[5] > 0);
+        if (!first) throw new Error('No opening NIFTY 5-minute spot candle was returned for this date.');
+        spotReference = { price: first[4] / 100, timestamp: first[0] + 5 * 60_000 };
+      } catch (error) { spotMessage = error.message; }
+    } else if (catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s NIFTY spot candle.';
+    res.json({ contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error, spotReference, spotMessage });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 'text/plain'], limit: '20mb' }), (req, res) => {

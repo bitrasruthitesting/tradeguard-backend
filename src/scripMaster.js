@@ -37,7 +37,7 @@ function validDate(value) {
 function parseInstrumentCsv(text) {
   const rows = parseCsv(text);
   const headers = rows.shift()?.map(value => value.trim()) || [];
-  const indexes = Object.fromEntries(['id', 'price_multiplier', 'symbol', 'underlying_symbol', 'segment', 'instrument_type', 'option_type', 'expiry_date', 'strike_price', 'lot_size', 'tick_size'].map(name => [name, headers.indexOf(name)]));
+  const indexes = Object.fromEntries(['id', 'price_multiplier', 'symbol', 'company_name', 'underlying_symbol', 'segment', 'instrument_type', 'option_type', 'expiry_date', 'strike_price', 'lot_size', 'tick_size'].map(name => [name, headers.indexOf(name)]));
   if (indexes.id < 0 || indexes.price_multiplier < 0 || indexes.symbol < 0) throw new Error('The CSV is not a valid SAHI scrip master.');
   const multipliers = new Map();
   const instruments = [];
@@ -47,7 +47,7 @@ function parseInstrumentCsv(text) {
     if (Number.isInteger(id) && id > 0 && Number.isFinite(multiplier) && multiplier > 0) multipliers.set(id, multiplier);
     if (!Number.isInteger(id) || id <= 0) continue;
     const get = name => indexes[name] < 0 ? '' : String(row[indexes[name]] || '').trim();
-    instruments.push({ id, symbol: get('symbol'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')) });
+    instruments.push({ id, symbol: get('symbol'), companyName: get('company_name'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')) });
   }
   if (!instruments.some(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX')) throw new Error('The CSV contains no NIFTY option contracts.');
   return { multipliers, instruments };
@@ -156,4 +156,11 @@ async function niftyOptionPairs(date = tradingDayIST()) {
   return { pairs: pairRows(catalog.instruments), catalogDate: catalog.catalogDate, archived: true, error: catalog.error };
 }
 
-module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, archiveScripMaster };
+async function niftyIndexForDate(date = tradingDayIST()) {
+  const catalog = await instrumentsForDate(date);
+  if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
+  const index = catalog.instruments.find(item => item.segment === 'NSE' && item.instrumentType === 'INDEX' && /nifty\s*50/i.test(item.companyName));
+  return { instrumentId: index?.id || null, archived: true, error: index ? null : 'NIFTY 50 index instrument is missing from this date’s SAHI scrip master.' };
+}
+
+module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, niftyIndexForDate, archiveScripMaster };
