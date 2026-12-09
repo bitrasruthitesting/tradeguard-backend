@@ -8,7 +8,7 @@ function keyType() {
   return type;
 }
 let tokenCache = { value: null, expiresAt: 0 };
-const quoteMinIntervalMs = Math.max(2000, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 2000));
+const quoteMinIntervalMs = Math.max(4000, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 4000));
 const quoteCacheTtlMs = Math.max(1000, Number(env.SAHI_QUOTE_CACHE_MS || 1800));
 let quoteNextAt = 0;
 let quoteBackoffUntil = 0;
@@ -110,7 +110,7 @@ const sahi = {
         return data;
       } catch (error) {
         if (error.status === 429) {
-          const retryMs = Math.max(error.retryAfterMs || 0, 5000);
+          const retryMs = Math.max(error.retryAfterMs || 0, 10000);
           quoteBackoffUntil = Date.now() + retryMs;
           quoteNextAt = quoteBackoffUntil;
           error.message = `SAHI quotes rate-limited; pausing for ${Math.ceil(retryMs / 1000)} seconds.`;
