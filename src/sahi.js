@@ -8,6 +8,10 @@ function keyType() {
   return type;
 }
 let tokenCache = { value: null, expiresAt: 0 };
+const quoteMinIntervalMs = Math.max(1200, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 1500));
+let quoteNextAt = 0;
+let quoteBackoffUntil = 0;
+let quoteQueue = Promise.resolve();
 
 function currentTotp(secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -35,6 +39,11 @@ async function jsonRequest(url, options = {}) {
     const error = new Error(body?.message || `SAHI returned HTTP ${response.status}`);
     error.status = response.status;
     error.code = body?.code;
+    const retryAfter = response.headers.get('retry-after');
+    if (retryAfter) {
+      const seconds = Number(retryAfter);
+      error.retryAfterMs = Number.isFinite(seconds) ? Math.max(0, seconds * 1000) : Math.max(0, Date.parse(retryAfter) - Date.now());
+    }
     throw error;
   }
   return body;
@@ -79,9 +88,28 @@ const sahi = {
   async orders() { return (await get('/orders')).orders || []; },
   async quotes(instrumentIds) {
     if (!instrumentIds.length) return {};
-    const params = new URLSearchParams();
-    for (const id of instrumentIds.slice(0, 100)) params.append('i', String(id));
-    return (await get(`/marketdata/quotes?${params}`)).data || {};
+    const request = quoteQueue.then(async () => {
+      const waitUntil = Math.max(quoteNextAt, quoteBackoffUntil);
+      const waitMs = waitUntil - Date.now();
+      if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+      const params = new URLSearchParams();
+      for (const id of instrumentIds.slice(0, 100)) params.append('i', String(id));
+      try {
+        const data = (await get(`/marketdata/quotes?${params}`)).data || {};
+        quoteNextAt = Date.now() + quoteMinIntervalMs;
+        return data;
+      } catch (error) {
+        if (error.status === 429) {
+          const retryMs = Math.max(error.retryAfterMs || 0, 2000);
+          quoteBackoffUntil = Date.now() + retryMs;
+          quoteNextAt = quoteBackoffUntil;
+          error.message = `SAHI quotes rate-limited; pausing for ${Math.ceil(retryMs / 1000)} seconds.`;
+        }
+        throw error;
+      }
+    });
+    quoteQueue = request.catch(() => {});
+    return request;
   },
   async candles(instrumentId, size, from, to) {
     const params = new URLSearchParams({ instrument_id: String(instrumentId), size, from: String(from), to: String(to), include_partial: 'false' });
