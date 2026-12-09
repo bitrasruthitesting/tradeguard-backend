@@ -44,18 +44,18 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
     const ceBar = ce.get(t); const peBar = pe.get(t);
-    // Require the candle body to sit fully below Low; a wick or close-only pierce is not a signal.
-    const ceBreak = ceBar.volume > 0 && ceBar.open < levels.low && ceBar.close < levels.low;
-    const peBreak = peBar.volume > 0 && peBar.open < levels.low && peBar.close < levels.low;
+    // Require the entire candle range, including its wick, to sit below Low.
+    const ceBreak = ceBar.volume > 0 && ceBar.high < levels.low;
+    const peBreak = peBar.volume > 0 && peBar.high < levels.low;
     if (ceBreak && peBreak) {
       result.status = 'AMBIGUOUS_SIGNAL';
-      events.push({ timestamp: t, type: 'SKIP', message: 'Both CE and PE candle bodies opened and closed below Low in the same 5-minute candle; direction is ambiguous.' });
+      events.push({ timestamp: t, type: 'SKIP', message: 'Both CE and PE full candle ranges were below Low in the same 5-minute candle; direction is ambiguous.' });
       return result;
     }
     if (ceBreak || peBreak) { breakSide = ceBreak ? 'CE' : 'PE'; signalIndex = i; break; }
   }
   if (!breakSide) {
-    events.push({ type: 'INFO', message: 'No completed CE or PE candle body opened and closed below Low.' });
+    events.push({ type: 'INFO', message: 'No completed CE or PE candle had its entire high-to-low range below Low.' });
     return result;
   }
 
@@ -72,9 +72,9 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
   if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + 5);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} candle body closed fully below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + 5.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + 5.` });
   } else {
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} candle body closed fully below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
@@ -142,10 +142,11 @@ function simulate({ ceCandles, peCandles, levels, instruments }) {
         realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
         remainingLots = 0; result.exit = { timestamp, price: target, reason: 'T5' }; closed = true; break;
       }
-      // A target only advances the trail after the candle closes at or above it.
-      // The new stop is evaluated starting with the next completed candle.
-      stop = target;
-      events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to ₹${stop.toFixed(2)} for subsequent candles.` });
+      // Confirmed T1 moves the stop only to breakeven; later targets lock the prior target.
+      // This gives the runner room while preserving progressively more confirmed profit.
+      stop = targetIndex === 0 ? entryPrice : levels.targets[targetIndex - 1];
+      const stopLabel = targetIndex === 0 ? 'breakeven' : `T${targetIndex}`;
+      events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to ${stopLabel} ₹${stop.toFixed(2)} for subsequent candles.` });
     }
   }
   if (!closed && remainingLots > 0) {
