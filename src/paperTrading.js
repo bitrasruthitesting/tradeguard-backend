@@ -109,14 +109,14 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   for (let i = manageFromIndex; i < times.length && !closed; i += 1) {
     const timestamp = times[i]; const bar = entrySeries.get(timestamp);
     if (bar.volume <= 0) continue;
-    // The original protective level remains an intrabar stop. After target progress,
-    // trail exits are confirmed by the completed candle close to avoid wick-only stops.
-    const stopHit = highestTarget === 0 ? bar.open <= stop || bar.low <= stop : bar.close <= stop;
+    // A newly reached target only moves the stop after this candle closes above it.
+    // That stop is active from the next candle, where a real resting stop could trigger intrabar.
+    const stopHit = bar.open <= stop || bar.low <= stop;
     if (stopHit) {
-      const fill = money(highestTarget === 0 ? (bar.open < stop ? bar.open : stop) : bar.close);
+      const fill = money(bar.open < stop ? bar.open : stop);
       const pnl = money((fill - entryPrice) * remainingLots * qty);
       realized += pnl;
-      events.push({ timestamp, type: highestTarget === 0 ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: highestTarget === 0 ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Completed candle closed at ₹${fill.toFixed(2)}, below confirmed trailing stop ₹${stop.toFixed(2)}; exited at candle close.` });
+      events.push({ timestamp, type: highestTarget === 0 ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: highestTarget === 0 ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Previously confirmed trailing stop ₹${stop.toFixed(2)} was hit; simulated exit at ₹${fill.toFixed(2)}.` });
       remainingLots = 0; result.exit = { timestamp, price: fill, reason: highestTarget === 0 ? 'INITIAL_STOP' : 'TRAILING_STOP' }; closed = true; break;
     }
     for (let targetIndex = highestTarget; targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
@@ -142,11 +142,10 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
         realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
         remainingLots = 0; result.exit = { timestamp, price: target, reason: 'T5' }; closed = true; break;
       }
-      // Confirmed T1 moves the stop only to breakeven; later targets lock the prior target.
-      // This gives the runner room while preserving progressively more confirmed profit.
-      stop = targetIndex === 0 ? entryPrice : levels.targets[targetIndex - 1];
-      const stopLabel = targetIndex === 0 ? 'breakeven' : `T${targetIndex}`;
-      events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to ${stopLabel} ₹${stop.toFixed(2)} for subsequent candles.` });
+      // Lock the target just confirmed. This stop becomes active only on the next candle,
+      // never retroactively inside the candle that confirmed the target.
+      stop = target;
+      events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to T${targetIndex + 1} ₹${stop.toFixed(2)} for subsequent candles.` });
     }
   }
   if (finalize && !closed && remainingLots > 0) {
