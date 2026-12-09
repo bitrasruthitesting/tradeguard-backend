@@ -1,14 +1,18 @@
 # SAHI Trade Guardian backend
 
-Read-only Node.js API for SAHI positions, orders and batched market quotes. It evaluates configured risk boundaries and serves alerts to the React client. Its Nifty backtest route fetches historical candles and simulates trades locally; it contains no order placement, modification or cancellation routes.
+Node.js API for SAHI positions, orders, quotes, paper replay, and an opt-in NIFTY live strategy. Live order writes are locked unless enabled on the VPS and a user arms a daily plan in the app.
 
 ## Local setup
 
-1. Copy `.env.example` to `.env` and add a fresh SAHI API key and secret. Rotate any credentials shared in a chat. The key must grant `orders.read`, `positions.read` and `marketdata.read`; the backend narrows its token to those scopes.
+1. Copy `.env.example` to `.env` and add a SAHI key and secret. Rotate any credentials shared in a chat. The key must grant `orders.read`, `positions.read`, `marketdata.read`, and `orders.write` for live execution. Read calls still use a separate read-only token; write calls request the `orders.write` scope.
 2. Set `MAX_DAILY_LOSS_INR` and `MAX_TRADE_RISK_INR` to your own written limits. For lot warnings, add exact symbol sizes from the daily SAHI scrip master in `LOT_SIZE_MAP_JSON`.
 3. Run `npm install`, then `npm run dev`.
 
 The documented hosts are prefilled in `.env.example`. The default bind is localhost. Set `SAHI_KEY_TYPE=totp` for a TOTP key and put the Base32 setup seed (the key shown with the QR code) in `SAHI_TOTP_SECRET`; the backend generates and sends the six-digit `totp` value when minting the daily token. Do not paste the rotating six-digit code into `SAHI_TOTP_SECRET`. Regular keys use `SAHI_KEY_TYPE=regular` and need daily approval in SAHI. `GET /api/health` reports key type and whether the seed is configured without returning secrets.
+
+Live trading is NIFTY/NFO only. Keep `LIVE_ORDERS_ENABLED=false` during setup. To unlock app arming on the VPS, set `LIVE_ORDERS_ENABLED=true`, set a long random `LIVE_ORDER_ARM_KEY`, confirm SAHI's key grants `orders.write`, and confirm the VPS public egress IP is registered with SAHI. The app requires this private arm key and a separate daily confirmation before it arms. Never put the SAHI secret or TOTP seed in the frontend. Default product is `I` (intraday); set `SAHI_NIFTY_PRODUCT=M` only if you want carry-forward F&O. Entry size is limited by `MAX_LOTS_NIFTY`; account daily loss and estimated stop risk are checked before entry.
+
+An armed plan watches full-range 5-minute CE/PE breaks (candle high below Low), buys the opposite option when the live quote reaches High, and uses a marketable limit at live LTP + ₹5 when High has already been crossed. It uses the daily SAHI scrip master symbol and tick size, sends an IOC entry, places an `SL-MKT` protective stop after fill confirmation, and moves that stop only after a completed candle closes at/above a target. A target wick that fails to close above its level triggers a market exit attempt. The plan exits before the intraday stop expires. Monitoring uses REST polling every 10 seconds; this is not a tick-by-tick websocket strategy. If the process encounters an order/API ambiguity it pauses rather than retrying; reconcile manually in SAHI. Plans are held in memory and do not survive a backend restart. Disarming cancels a still-open entry order where possible but does not close a filled position or cancel its protective stop. Always verify actual fills, stop status, and P&L in SAHI.
 
 ## API
 
@@ -21,6 +25,9 @@ The documented hosts are prefilled in `.env.example`. The default bind is localh
 - `PUT /api/paper/contracts/archive/:date` — imports a saved SAHI instruments CSV for an older date (content type `text/csv`).
 - `POST /api/paper/backtest` — fetches 5-minute candles and stores a local paper backtest; never sends orders.
 - `POST /api/nifty/live-monitor` — reads today's CE/PE quotes and completed candles, returns rule-based entry/exit guidance; never sends orders.
+- `GET /api/nifty/live-plan` — returns live-execution lock/plan status.
+- `POST /api/nifty/live-plan/arm` — arms the confirmed daily NIFTY strategy plan; requires `X-Live-Order-Key`.
+- `POST /api/nifty/live-plan/disarm` — stops new automation; requires `X-Live-Order-Key`.
 - `GET /api/paper/runs` — recent saved local backtests.
 - `PUT /api/protections/:key` — saves alert thresholds locally; does not create broker orders.
 - `POST /api/alerts/:id/acknowledge`

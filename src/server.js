@@ -5,6 +5,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
+const liveNifty = require('./liveNifty');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -19,7 +20,7 @@ app.use(cors({
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key']
 }));
 app.use(express.json({ limit: '32kb' }));
 const config = {
@@ -72,7 +73,7 @@ function snapshot() {
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
   return { status, config, orders: cache.orders, ...result };
 }
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only-plus-local-paper-simulation', sahiAuth: sahi.authStatus() }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled }));
 app.get('/api/dashboard', async (_req, res) => { await poll(); res.json(snapshot()); });
 app.get('/api/orders', async (_req, res) => { await poll(); res.json({ orders: cache.orders, status: snapshot().status }); });
 app.get('/api/engines', (_req, res) => res.json([
@@ -81,7 +82,7 @@ app.get('/api/engines', (_req, res) => res.json([
   { name: 'Options, IV and Greeks', state: 'limited', note: 'Scrip and underlying mapping needed for option-chain enrichment.' },
   { name: 'OI and market structure', state: 'limited', note: 'Price, OI and depth fields are read when supplied by SAHI quotes.' },
   { name: 'Emotion and discipline', state: cache.times.positions ? 'limited' : 'waiting', note: 'Daily loss is monitored automatically; FOMO and revenge reminders use manual check-ins.' },
-  { name: 'Order execution', state: 'paper-only', note: 'Backtests simulate fills locally; no broker order writes are enabled.' },
+  { name: 'Order execution', state: liveNifty.status().enabled ? (liveNifty.status().armed ? 'armed' : 'available') : 'locked', note: 'NIFTY live execution requires the backend live-order flag and a daily plan arm key.' },
   { name: 'One-lot rule', state: Object.keys(config.lotSizes).length ? 'active' : 'needs-setup', note: 'Provide current scrip-master units per lot for each tracked symbol.' }
 ]));
 app.get('/api/paper/contracts', async (req, res) => {
@@ -183,6 +184,17 @@ app.post('/api/nifty/live-monitor', async (req, res) => {
     }
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
+});
+app.get('/api/nifty/live-plan', (_req, res) => res.json(liveNifty.status()));
+app.post('/api/nifty/live-plan/arm', async (req, res) => {
+  try {
+    const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
+    res.json(result);
+  } catch (error) { res.status(400).json({ error: error.message, livePlan: liveNifty.status() }); }
+});
+app.post('/api/nifty/live-plan/disarm', async (req, res) => {
+  try { res.json(await liveNifty.disarm(req.get('X-Live-Order-Key'))); }
+  catch (error) { res.status(400).json({ error: error.message }); }
 });
 app.put('/api/protections/:key', async (req, res) => {
   await poll();

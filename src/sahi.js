@@ -7,7 +7,7 @@ function keyType() {
   if (!['regular', 'totp'].includes(type)) throw new Error('SAHI_KEY_TYPE must be either regular or totp.');
   return type;
 }
-let tokenCache = { value: null, expiresAt: 0 };
+const tokenCache = new Map();
 const quoteMinIntervalMs = Math.max(4000, Number(env.SAHI_QUOTE_MIN_INTERVAL_MS || 4000));
 const quoteCacheTtlMs = Math.max(1000, Number(env.SAHI_QUOTE_CACHE_MS || 1800));
 let quoteNextAt = 0;
@@ -51,10 +51,13 @@ async function jsonRequest(url, options = {}) {
   return body;
 }
 
-async function accessToken() {
+async function accessToken({ write = false } = {}) {
   if (!configured()) throw new Error('SAHI credentials or API base URLs are not configured.');
-  if (tokenCache.value && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.value;
-  const body = { key_id: env.SAHI_KEY_ID, secret: env.SAHI_API_SECRET, scopes: ['orders.read', 'positions.read', 'marketdata.read'] };
+  const scopes = ['orders.read', 'positions.read', 'marketdata.read', ...(write ? ['orders.write'] : [])];
+  const cacheKey = scopes.join(' ');
+  const cached = tokenCache.get(cacheKey);
+  if (cached?.value && Date.now() < cached.expiresAt - 60000) return cached.value;
+  const body = { key_id: env.SAHI_KEY_ID, secret: env.SAHI_API_SECRET, scopes };
   const type = keyType();
   if (type === 'totp') {
     if (!env.SAHI_TOTP_SECRET) throw new Error('SAHI_KEY_TYPE is totp but SAHI_TOTP_SECRET is empty. Set the Base32 setup seed from SAHI in the backend environment.');
@@ -66,18 +69,26 @@ async function accessToken() {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
     });
   } catch (error) { error.authError = true; throw error; }
-  tokenCache = { value: minted.access_token, expiresAt: minted.expires_at ? Date.parse(minted.expires_at) : Date.now() + minted.expires_in * 1000 };
-  return tokenCache.value;
+  tokenCache.set(cacheKey, { value: minted.access_token, expiresAt: minted.expires_at ? Date.parse(minted.expires_at) : Date.now() + minted.expires_in * 1000 });
+  return minted.access_token;
 }
 
-async function get(path) {
+async function request(method, path, payload = null, { write = false } = {}) {
   const call = async () => {
-    const token = await accessToken();
-    return jsonRequest(`${env.SAHI_API_BASE_URL.replace(/\/$/, '')}/v1${path}`, { headers: { authorization: `Bearer ${token}` } });
+    const token = await accessToken({ write });
+    const headers = { authorization: `Bearer ${token}` };
+    if (payload != null) headers['content-type'] = 'application/json';
+    return jsonRequest(`${env.SAHI_API_BASE_URL.replace(/\/$/, '')}/v1${path}`, { method, headers, ...(payload == null ? {} : { body: JSON.stringify(payload) }) });
   };
   try { return await call(); }
-  catch (error) { if (error.status !== 401 || error.authError) throw error; tokenCache = { value: null, expiresAt: 0 }; return call(); }
+  catch (error) {
+    if (error.status !== 401 || error.authError) throw error;
+    tokenCache.delete(['orders.read', 'positions.read', 'marketdata.read', ...(write ? ['orders.write'] : [])].join(' '));
+    return call();
+  }
 }
+
+const get = path => request('GET', path);
 
 const sahi = {
   configured,
@@ -88,6 +99,9 @@ const sahi = {
   },
   async positions() { return (await get('/positions')).positions || []; },
   async orders() { return (await get('/orders')).orders || []; },
+  async placeOrder(order) { return request('POST', '/orders', order, { write: true }); },
+  async modifyOrder(orderId, changes) { return request('PUT', `/orders/${encodeURIComponent(orderId)}`, changes, { write: true }); },
+  async cancelOrder(orderId) { return request('DELETE', `/orders/${encodeURIComponent(orderId)}`, null, { write: true }); },
   async quotes(instrumentIds) {
     if (!instrumentIds.length) return {};
     const ids = [...new Set(instrumentIds.map(Number).filter(Number.isInteger))].slice(0, 100);
