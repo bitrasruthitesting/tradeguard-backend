@@ -1,6 +1,6 @@
 # SAHI Trade Guardian backend
 
-Read-only Node.js API for SAHI positions, orders and batched market quotes. It evaluates configured risk boundaries and serves alerts to the React client. It contains no order placement, modification or cancellation routes.
+Read-only Node.js API for SAHI positions, orders and batched market quotes. It evaluates configured risk boundaries and serves alerts to the React client. Its Nifty backtest route fetches historical candles and simulates trades locally; it contains no order placement, modification or cancellation routes.
 
 ## Local setup
 
@@ -16,11 +16,16 @@ The documented hosts are prefilled in `.env.example`. The default bind is localh
 - `GET /api/dashboard`
 - `GET /api/orders`
 - `GET /api/engines`
+- `GET /api/paper/contracts` — current Nifty CE/PE contracts from SAHI's daily scrip master.
+- `POST /api/paper/backtest` — fetches 5-minute candles and stores a local paper backtest; never sends orders.
+- `GET /api/paper/runs` — recent saved local backtests.
 - `PUT /api/protections/:key` — saves alert thresholds locally; does not create broker orders.
 - `POST /api/alerts/:id/acknowledge`
 - `POST /api/discipline/event`
 
 Current market quotes use batched REST polling within the documented SAHI rate limit. SAHI's tick stream is protobuf and is not implemented here. Advanced option Greeks, underlying structure, and automatic FOMO/revenge detection are marked as limited until instrument mapping and streaming support are added. See [SAHI API docs](https://docs.sahi.com/api/v1/reference/).
+
+The paper backtest uses SAHI's daily scrip master to resolve the selected NIFTY strike and expiry, then reads the selected CE/PE legs' completed 5-minute historical candles. It applies one trade per session: first CE or PE close below Low arms a buy of the opposite leg. If that leg had already crossed High by signal time, simulated entry is signal-close + 5; otherwise it fills at High when crossed (or open + 5 after a gap above High). Initial stop is Low. T1 moves the stop to entry; T2–T5 move it to the previous target, with T5 closing the remainder. When more than one lot remains, one lot is booked at each of T1–T4. With one lot, exits remain whole-lot and profits are protected by the trailing stop. Ambiguous same-candle stop/target sequences use stop-first handling. P&L is gross, before charges and slippage. Runs are saved under `data/paper-backtests.json`.
 
 Unrealized P&L uses each instrument's `price_multiplier` from SAHI's daily scrip master (including commodity multipliers such as GOLDM). If the master is unavailable and a multiplier is unknown, the app withholds P&L and raises a critical alert rather than displaying an unscaled value.
 

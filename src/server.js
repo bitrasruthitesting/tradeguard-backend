@@ -4,6 +4,7 @@ const cors = require('cors');
 const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
+const paperTrading = require('./paperTrading');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -71,7 +72,7 @@ function snapshot() {
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
   return { status, config, orders: cache.orders, ...result };
 }
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only' }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only-plus-local-paper-simulation' }));
 app.get('/api/dashboard', async (_req, res) => { await poll(); res.json(snapshot()); });
 app.get('/api/orders', async (_req, res) => { await poll(); res.json({ orders: cache.orders, status: snapshot().status }); });
 app.get('/api/engines', (_req, res) => res.json([
@@ -80,9 +81,36 @@ app.get('/api/engines', (_req, res) => res.json([
   { name: 'Options, IV and Greeks', state: 'limited', note: 'Scrip and underlying mapping needed for option-chain enrichment.' },
   { name: 'OI and market structure', state: 'limited', note: 'Price, OI and depth fields are read when supplied by SAHI quotes.' },
   { name: 'Emotion and discipline', state: cache.times.positions ? 'limited' : 'waiting', note: 'Daily loss is monitored automatically; FOMO and revenge reminders use manual check-ins.' },
-  { name: 'Order execution', state: 'read-only', note: 'Orders are observed; no writes are enabled.' },
+  { name: 'Order execution', state: 'paper-only', note: 'Backtests simulate fills locally; no broker order writes are enabled.' },
   { name: 'One-lot rule', state: Object.keys(config.lotSizes).length ? 'active' : 'needs-setup', note: 'Provide current scrip-master units per lot for each tracked symbol.' }
 ]));
+app.get('/api/paper/contracts', async (req, res) => {
+  try {
+    const contracts = await scripMaster.niftyOptionPairs();
+    const expiry = String(req.query.expiry || '');
+    res.json({ contracts: expiry ? contracts.filter(item => item.expiry === expiry) : contracts, expiries: [...new Set(contracts.map(item => item.expiry))] });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.get('/api/paper/runs', (_req, res) => res.json({ runs: paperTrading.recentRuns() }));
+app.post('/api/paper/backtest', async (req, res) => {
+  try {
+    if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI market-data credentials in the backend before requesting historical candles.' });
+    const input = paperTrading.validate(req.body || {});
+    if (!input.expiry) throw new Error('Choose the option contract expiry.');
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    if (input.date > today) throw new Error('A backtest date cannot be in the future.');
+    const pair = await scripMaster.niftyOptionPair(input.strike, input.expiry);
+    const from = paperTrading.istTimestamp(input.date, '09:15:00');
+    const to = paperTrading.istTimestamp(input.date, '15:30:00');
+    const [ceCandles, peCandles] = await Promise.all([
+      sahi.candles(pair.ce.id, '5m', from, to),
+      sahi.candles(pair.pe.id, '5m', from, to)
+    ]);
+    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize }, instruments: pair });
+    paperTrading.saveRun(run);
+    res.json({ run, contract: { ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize }, dataSource: 'SAHI historical 5-minute candles' });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
 app.put('/api/protections/:key', async (req, res) => {
   await poll();
   try { res.json({ protection: guardian.saveProtection(decodeURIComponent(req.params.key), req.body, cache.positions) }); }

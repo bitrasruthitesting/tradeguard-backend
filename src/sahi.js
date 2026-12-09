@@ -64,6 +64,10 @@ const sahi = {
     const params = new URLSearchParams();
     for (const id of instrumentIds.slice(0, 100)) params.append('i', String(id));
     return (await get(`/marketdata/quotes?${params}`)).data || {};
+  },
+  async candles(instrumentId, size, from, to) {
+    const params = new URLSearchParams({ instrument_id: String(instrumentId), size, from: String(from), to: String(to), include_partial: 'false' });
+    return (await get(`/marketdata/candles?${params}`)).candles || [];
   }
 };
 
