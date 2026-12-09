@@ -2,11 +2,17 @@ const env = process.env;
 const crypto = require('node:crypto');
 
 const configured = () => Boolean(env.SAHI_KEY_ID && env.SAHI_API_SECRET && env.SAHI_API_BASE_URL && env.SAHI_AUTH_BASE_URL);
+function keyType() {
+  const type = String(env.SAHI_KEY_TYPE || (env.SAHI_TOTP_SECRET ? 'totp' : 'regular')).trim().toLowerCase();
+  if (!['regular', 'totp'].includes(type)) throw new Error('SAHI_KEY_TYPE must be either regular or totp.');
+  return type;
+}
 let tokenCache = { value: null, expiresAt: 0 };
 
 function currentTotp(secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-  const normalized = secret.toUpperCase().replace(/=+$/, '');
+  const normalized = String(secret || '').replace(/\s+/g, '').toUpperCase().replace(/=+$/, '');
+  if (!normalized || !/^[A-Z2-7]+$/.test(normalized)) throw new Error('SAHI_TOTP_SECRET must be the Base32 setup seed from SAHI, not a six-digit code or password.');
   let bits = '';
   for (const char of normalized) {
     const value = alphabet.indexOf(char);
@@ -38,10 +44,17 @@ async function accessToken() {
   if (!configured()) throw new Error('SAHI credentials or API base URLs are not configured.');
   if (tokenCache.value && Date.now() < tokenCache.expiresAt - 60000) return tokenCache.value;
   const body = { key_id: env.SAHI_KEY_ID, secret: env.SAHI_API_SECRET, scopes: ['orders.read', 'positions.read', 'marketdata.read'] };
-  if (env.SAHI_TOTP_SECRET) body.totp = currentTotp(env.SAHI_TOTP_SECRET);
-  const minted = await jsonRequest(`${env.SAHI_AUTH_BASE_URL.replace(/\/$/, '')}/api/v1/apikeys/token`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
-  });
+  const type = keyType();
+  if (type === 'totp') {
+    if (!env.SAHI_TOTP_SECRET) throw new Error('SAHI_KEY_TYPE is totp but SAHI_TOTP_SECRET is empty. Set the Base32 setup seed from SAHI in the backend environment.');
+    body.totp = currentTotp(env.SAHI_TOTP_SECRET);
+  }
+  let minted;
+  try {
+    minted = await jsonRequest(`${env.SAHI_AUTH_BASE_URL.replace(/\/$/, '')}/api/v1/apikeys/token`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+    });
+  } catch (error) { error.authError = true; throw error; }
   tokenCache = { value: minted.access_token, expiresAt: minted.expires_at ? Date.parse(minted.expires_at) : Date.now() + minted.expires_in * 1000 };
   return tokenCache.value;
 }
@@ -52,11 +65,16 @@ async function get(path) {
     return jsonRequest(`${env.SAHI_API_BASE_URL.replace(/\/$/, '')}/v1${path}`, { headers: { authorization: `Bearer ${token}` } });
   };
   try { return await call(); }
-  catch (error) { if (error.status !== 401) throw error; tokenCache = { value: null, expiresAt: 0 }; return call(); }
+  catch (error) { if (error.status !== 401 || error.authError) throw error; tokenCache = { value: null, expiresAt: 0 }; return call(); }
 }
 
 const sahi = {
   configured,
+  authStatus() {
+    let type = 'invalid';
+    try { type = keyType(); } catch {}
+    return { configured: configured(), keyType: type, totpSecretConfigured: Boolean(env.SAHI_TOTP_SECRET) };
+  },
   async positions() { return (await get('/positions')).positions || []; },
   async orders() { return (await get('/orders')).orders || []; },
   async quotes(instrumentIds) {

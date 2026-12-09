@@ -8,7 +8,7 @@ Read-only Node.js API for SAHI positions, orders and batched market quotes. It e
 2. Set `MAX_DAILY_LOSS_INR` and `MAX_TRADE_RISK_INR` to your own written limits. For lot warnings, add exact symbol sizes from the daily SAHI scrip master in `LOT_SIZE_MAP_JSON`.
 3. Run `npm install`, then `npm run dev`.
 
-The documented hosts are prefilled in `.env.example`. The default bind is localhost. A TOTP setup secret is read only by this backend and used to generate codes when a new daily token is minted. Regular API keys need daily approval in SAHI.
+The documented hosts are prefilled in `.env.example`. The default bind is localhost. Set `SAHI_KEY_TYPE=totp` for a TOTP key and put the Base32 setup seed (the key shown with the QR code) in `SAHI_TOTP_SECRET`; the backend generates and sends the six-digit `totp` value when minting the daily token. Do not paste the rotating six-digit code into `SAHI_TOTP_SECRET`. Regular keys use `SAHI_KEY_TYPE=regular` and need daily approval in SAHI. `GET /api/health` reports key type and whether the seed is configured without returning secrets.
 
 ## API
 

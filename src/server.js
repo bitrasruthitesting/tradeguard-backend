@@ -72,7 +72,7 @@ function snapshot() {
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
   return { status, config, orders: cache.orders, ...result };
 }
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only-plus-local-paper-simulation' }));
+app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'read-only-plus-local-paper-simulation', sahiAuth: sahi.authStatus() }));
 app.get('/api/dashboard', async (_req, res) => { await poll(); res.json(snapshot()); });
 app.get('/api/orders', async (_req, res) => { await poll(); res.json({ orders: cache.orders, status: snapshot().status }); });
 app.get('/api/engines', (_req, res) => res.json([
