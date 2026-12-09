@@ -17,6 +17,8 @@ const money = value => Math.round(value * 100) / 100;
 function validate(input) {
   const date = String(input.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) throw new Error('Choose a valid backtest date.');
+  const expiry = String(input.expiry || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || Number.isNaN(Date.parse(`${expiry}T00:00:00Z`))) throw new Error('Choose the option contract expiry.');
   const strike = Number(input.strike);
   const lots = Number(input.lots);
   const lotSize = Number(input.lotSize);
@@ -26,7 +28,7 @@ function validate(input) {
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
   if (targets.length !== 5 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter five rising target premiums, each above High.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
-  return { date, strike, lots, lotSize, high, low, targets };
+  return { date, expiry, strike, lots, lotSize, high, low, targets };
 }
 
 function simulate({ ceCandles, peCandles, levels, instruments }) {
