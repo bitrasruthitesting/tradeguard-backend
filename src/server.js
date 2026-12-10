@@ -261,7 +261,8 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     const pendingFreshEntry = Boolean(signalAfterExit && (!activeEntry || Number(activeEntry.timestamp) <= Number(signal.timestamp)));
     const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
     const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK'].includes(event.type));
-    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: activeEntry?.price ?? null, simulatedExit: activeExit?.price ?? null, simulatedStop: activeEntry ? (run.events.filter(event => event.type === 'STOP_MOVE').at(-1)?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
+    const activeStopMove = activeEntry ? run.events.filter(event => event.type === 'STOP_MOVE' && Number(event.timestamp || 0) >= Number(activeEntry.timestamp || 0)).at(-1) : null;
+    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: pendingFreshEntry ? null : (activeEntry?.price ?? null), simulatedExit: activeExit?.price ?? null, simulatedStop: pendingFreshEntry ? input.low : activeEntry ? (activeStopMove?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
     if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
       recommendation.state = 'RISK_BLOCKED';
       recommendation.nextStep = `${riskBlock.message} No order was placed by this monitor.`;
