@@ -6,6 +6,8 @@ const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
 const liveNifty = require('./liveNifty');
+const liveGoldm = require('./liveGoldm');
+const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -55,7 +57,7 @@ async function poll() {
       // shorter VPS settings so an always-on process cannot exhaust that quota.
       ['positions', Math.max(15000, Number(process.env.POLL_POSITIONS_MS || 15000)), refreshPositions],
       ['orders', Math.max(15000, Number(process.env.POLL_ORDERS_MS || 15000)), refreshOrders],
-      ['quotes', Number(process.env.POLL_QUOTES_MS || 10000), refreshQuotes]
+      ['quotes', Math.max(15000, Number(process.env.POLL_QUOTES_MS || 15000)), refreshQuotes]
     ];
     for (const [name, interval, job] of jobs) {
       if (now - cache.attempted[name] < interval) continue;
@@ -76,21 +78,21 @@ function snapshot() {
   const error = Object.entries(cache.errors).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join(' · ') || null;
   const status = { connected: Boolean(relevantTimes.every(Boolean) && !error), configured: sahi.configured(), fetchedAt: Math.min(...relevantTimes.filter(Boolean)) || null, errors: cache.errors, error, stale };
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
-  return { status, config, orders: cache.orders, readPause: { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed }, ...result };
+  return { status, config, orders: cache.orders, readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, ...result };
 }
 app.get('/api/health', (_req, res) => {
-  const readPause = { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed };
+  const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled, readPause });
+  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY/GOLDM live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled || liveGoldm.status().enabled, readPause });
 });
 app.post('/api/control/read-pause', (req, res) => {
   const paused = Boolean(req.body?.paused);
-  if (paused && liveNifty.status().armed) {
-    return res.status(409).json({ error: 'Pause is unavailable while a NIFTY live plan is armed. Reconcile the live plan and disarm it first.' });
+  if (paused && anyLivePlanArmed()) {
+    return res.status(409).json({ error: 'Pause is unavailable while a live plan is armed. Reconcile the live plan and disarm it first.' });
   }
   const state = sahi.setReadCallsPaused(paused);
   if (!paused) for (const name of Object.keys(cache.attempted)) cache.attempted[name] = 0;
-  res.json({ ...state, livePlanArmed: liveNifty.status().armed });
+  res.json({ ...state, livePlanArmed: anyLivePlanArmed() });
 });
 app.get('/api/dashboard', async (_req, res) => {
   await poll();
@@ -105,7 +107,7 @@ app.get('/api/engines', (_req, res) => res.json([
   { name: 'Options, IV and Greeks', state: 'limited', note: 'Scrip and underlying mapping needed for option-chain enrichment.' },
   { name: 'OI and market structure', state: 'limited', note: 'Price, OI and depth fields are read when supplied by SAHI quotes.' },
   { name: 'Emotion and discipline', state: cache.times.positions ? 'limited' : 'waiting', note: 'Daily loss is monitored automatically; FOMO and revenge reminders use manual check-ins.' },
-  { name: 'Order execution', state: liveNifty.status().enabled ? (liveNifty.status().armed ? 'armed' : 'available') : 'locked', note: 'NIFTY live execution requires the backend live-order flag and a daily plan arm key.' },
+  { name: 'Order execution', state: anyLivePlanArmed() ? 'armed' : (liveNifty.status().enabled || liveGoldm.status().enabled ? 'available' : 'locked'), note: 'Live execution requires backend safety flags, SAHI API permissions, the registered static IP, and a daily plan arm key.' },
   { name: 'One-lot rule', state: Object.keys(config.lotSizes).length ? 'active' : 'needs-setup', note: 'Provide current scrip-master units per lot for each tracked symbol.' }
 ]));
 app.get('/api/paper/contracts', async (req, res) => {
@@ -223,18 +225,90 @@ app.post('/api/nifty/live-monitor', async (req, res) => {
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
+app.post('/api/goldm/live-monitor', async (req, res) => {
+  try {
+    if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI read-only market-data credentials before starting the GOLDM monitor.' });
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const input = paperTrading.validate({ ...(req.body || {}), underlying: 'GOLDM', date: today });
+    const pair = await scripMaster.optionPair('GOLDM', input.strike, input.expiry, today);
+    const from = paperTrading.istTimestamp(today, '09:00:00');
+    let [ceCandles, peCandles, quoteData] = await Promise.all([
+      sahi.candles(pair.ce.id, '5m', from, Date.now()),
+      sahi.candles(pair.pe.id, '5m', from, Date.now()),
+      sahi.quotes([pair.ce.id, pair.pe.id])
+    ]);
+    const monitorSince = Number(req.body?.monitorSince);
+    if (Number.isFinite(monitorSince) && monitorSince > 0) {
+      ceCandles = ceCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
+      peCandles = peCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
+    }
+    const ceTimes = new Set(ceCandles.map(candle => candle[0]));
+    if (!peCandles.some(candle => ceTimes.has(candle[0]))) {
+      return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: quoteData[String(pair.ce.id)] || null, pe: quoteData[String(pair.pe.id)] || null }, recommendation: { state: 'WAITING_FOR_FIRST_CLOSE', breakSide: null, entrySide: null, nextStep: 'Waiting for aligned completed 5-minute GOLDM CE and PE candles. No order has been placed.' }, run: { status: 'NO_TRADE', events: [] } });
+    }
+    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair, finalize: false });
+    const signal = run.events.find(event => event.type === 'SIGNAL');
+    const breakSide = signal?.message.startsWith('CE ') ? 'CE' : signal?.message.startsWith('PE ') ? 'PE' : null;
+    const entrySide = breakSide ? (breakSide === 'CE' ? 'PE' : 'CE') : null;
+    const ceQuote = quoteData[String(pair.ce.id)] || null; const peQuote = quoteData[String(pair.pe.id)] || null;
+    const entryQuote = entrySide === 'CE' ? ceQuote : entrySide === 'PE' ? peQuote : null;
+    const entryLtp = entryQuote?.last_trade_price != null ? entryQuote.last_trade_price / 100 : null;
+    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: run.entry?.price ?? null, simulatedExit: run.exit?.price ?? null, simulatedStop: run.entry ? (run.events.filter(event => event.type === 'STOP_MOVE').at(-1)?.stop ?? run.entry.initialStop) : input.low, nextStep: 'Monitor only · this preview does not place or modify SAHI orders.' };
+    if (run.entry && run.exit) {
+      recommendation.state = 'EXIT_REVIEW';
+      recommendation.nextStep = `Completed-candle replay indicates an exit near ₹${run.exit.price.toFixed(2)} (${run.exit.reason.replaceAll('_', ' ')}). Verify the actual position and decide manually.`;
+    } else if (run.entry && !run.exit) {
+      recommendation.state = 'SIMULATED_POSITION_OPEN';
+      recommendation.unrealizedPnl = entryLtp == null ? null : Math.round((entryLtp - run.entry.price) * run.remainingLots * input.lotSize * pair.priceMultiplier * 100) / 100;
+      recommendation.nextStep = 'Compare this simulated position and stop with SAHI; manage any real order manually.';
+    } else if (!run.entry && signal && entryLtp != null && entryLtp >= input.high) {
+      recommendation.state = 'ENTRY_REVIEW';
+      recommendation.suggestedEntry = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : input.high;
+      recommendation.nextStep = 'Entry level is reached. Review the live quote and order status in SAHI.';
+    } else if (signal && !run.entry) {
+      recommendation.state = 'WAITING_FOR_ENTRY';
+      recommendation.nextStep = `Signal confirmed; monitor ${entrySide} until it reaches ₹${input.high.toFixed(2)}.`;
+    }
+    res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
 app.get('/api/nifty/live-plan', (_req, res) => res.json(liveNifty.status()));
 app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
+    if (liveGoldm.status().armed) return res.status(409).json({ error: 'A GOLDM live plan is already armed. Disarm it before arming NIFTY.' });
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
     res.json(result);
   } catch (error) {
     const rateLimited = error.status === 429;
     const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
     if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
-    const readPause = { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed };
+    const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
     const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
     res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause, livePlan: liveNifty.status() });
+  }
+});
+app.get('/api/goldm/live-plan', (_req, res) => res.json(liveGoldm.status()));
+app.post('/api/goldm/live-plan/arm', async (req, res) => {
+  try {
+    if (liveNifty.status().armed) return res.status(409).json({ error: 'A NIFTY live plan is already armed. Disarm it before arming GOLDM.' });
+    const result = await liveGoldm.arm({ ...(req.body || {}), underlying: 'GOLDM' }, req.get('X-Live-Order-Key'));
+    res.json(result);
+  } catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveGoldm.status() });
+  }
+});
+app.post('/api/goldm/live-plan/disarm', async (req, res) => {
+  try { res.json(await liveGoldm.disarm(req.get('X-Live-Order-Key'))); }
+  catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) });
   }
 });
 app.post('/api/nifty/live-plan/disarm', async (req, res) => {

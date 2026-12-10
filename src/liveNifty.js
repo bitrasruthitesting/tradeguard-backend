@@ -317,6 +317,7 @@ async function tick() {
   } finally { busy = false; }
 }
 
-setInterval(tick, Math.max(10000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 10000)));
+setTimeout(tick, 7000);
+setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
 
 module.exports = { status, arm, disarm, keyMatches };
