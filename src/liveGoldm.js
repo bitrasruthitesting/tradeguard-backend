@@ -80,7 +80,7 @@ async function arm(input, key) {
   plan = {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, qty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: null, stopSubmitStarted: false, signal: null,
-    entrySide: null, entrySymbol: null, entryInstrumentId: null, entryPrice: null,
+    entrySide: null, entrySymbol: null, entryInstrumentId: null, reversalInstrumentId: null, reversalExitTriggered: false, entryPrice: null,
     entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
@@ -122,6 +122,14 @@ async function findEntryOrder(orders) { return orders.find(order => plan.entryOr
 function finishOrContinueAfterExit(reason, exitAverage) {
   plan.exitPending = false;
   plan.exitOrderIds = [];
+  if (plan.reversalExitTriggered) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    plan.entryOrderIds = [];
+    plan.stopOrderId = null;
+    setState('POSITION_CLOSED', `${reason}; reversal guard closed the trade. No continuation entry will be attempted.`);
+    return;
+  }
   const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
   const bounded = plan.continuationEntries < plan.public.targets.length - 1;
   if (exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
@@ -143,9 +151,19 @@ function finishOrContinueAfterExit(reason, exitAverage) {
   setState('POSITION_CLOSED', `${reason}; no new entry will be sent because the confirmed exit did not leave a profitable, risk-eligible continuation setup. Plan remains armed until manual disarm or market close.`);
 }
 
-async function placeEntry(quote) {
+async function placeEntry(quote, reversalQuote) {
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
+  const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
+  if (plan.reversalInstrumentId && (!Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0)) {
+    setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the opposite signal leg before entry. No trigger order was submitted.');
+    return;
+  }
+  if (plan.reversalInstrumentId && paiseToRupees(reversalLtpPaise) >= plan.public.low) {
+    plan.noMoreEntries = true;
+    setState('SIGNAL_INVALIDATED', `The opposite signal leg recovered to Low ₹${plan.public.low.toFixed(2)} before entry. No order was placed.`);
+    return;
+  }
   const ltp = paiseToRupees(ltpPaise);
   const lateEntry = ltp > plan.entryTrigger;
   const lateLimit = lateEntry ? ltp + 20 : null;
@@ -209,7 +227,7 @@ async function placeEntry(quote) {
   setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit } });
 }
 
-async function syncEntry(orders, quote, minuteOfDay) {
+async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   const entry = await findEntryOrder(orders);
   if (!entry) { setState('ENTRY_RECONCILIATION', 'Entry order is not visible in the latest SAHI order book. No duplicate order will be sent; check SAHI directly.'); return false; }
   let filled = Math.max(0, Number(entry.filled_qty || 0));
@@ -229,9 +247,14 @@ async function syncEntry(orders, quote, minuteOfDay) {
   }
   if (filled === 0 && activeOrder(entry)) {
     const ltp = paiseToRupees(Number(quote?.last_trade_price || 0));
+    const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
+    const reversalDataMissing = !Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0;
+    const reversalLtp = reversalDataMissing ? null : paiseToRupees(reversalLtpPaise);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= GOLDM_CLOSE_MINUTES - 5;
-    if (atCloseCutoff || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
+    const reversalInvalidated = reversalLtp != null && reversalLtp >= plan.public.low;
+    const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
+    if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
       try {
         await sahi.cancelOrder(entry.order_id);
         const afterCancel = await sahi.orders();
@@ -250,7 +273,10 @@ async function syncEntry(orders, quote, minuteOfDay) {
         return false;
       }
       plan.entryOrderIds = [];
-      if (atCloseCutoff) {
+      if (cancelForReversalSafety) {
+        plan.noMoreEntries = true;
+        setState('SIGNAL_INVALIDATED', reversalInvalidated ? 'Opposite signal leg recovered to Low before the trigger filled. Pending entry cancelled; no retry will be sent.' : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
+      } else if (atCloseCutoff) {
         plan.noMoreEntries = true;
         setState('SESSION_CLOSING', 'Pending GOLDM trigger order cancelled before the 11:00 pm market close; no new entry will be sent.');
       } else {
@@ -302,7 +328,7 @@ async function syncEntry(orders, quote, minuteOfDay) {
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
       const stopFillAverage = paiseToRupees(Number(stop.avg_price || 0));
-      if (plan.continuationEntries < plan.public.targets.length - 1 && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && stopFillAverage > plan.entryPrice) {
+      if (!plan.reversalExitTriggered && plan.continuationEntries < plan.public.targets.length - 1 && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && stopFillAverage > plan.entryPrice) {
         plan.awaitingContinuation = true;
         plan.continuationMinTargetIndex = plan.nextTargetIndex;
         plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0; plan.entryPrice = null;
@@ -452,6 +478,16 @@ async function manageCompletedBars(candles, orders) {
   }
 }
 
+async function checkOppositeLegReversal(quote, orders) {
+  if (plan.reversalExitTriggered || !plan.reversalInstrumentId) return false;
+  const ltpPaise = Number(quote?.last_trade_price || 0);
+  if (!(ltpPaise > 0) || paiseToRupees(ltpPaise) < plan.public.low) return false;
+  plan.reversalExitTriggered = true;
+  setState('REVERSAL_EXIT_TRIGGERED', `The opposite signal leg recovered to the Low level ₹${plan.public.low.toFixed(2)}. Exiting the open GOLDM ${plan.entrySide} position with a limit order now.`);
+  await closePosition('Opposite-leg reversal reached the Low level', orders);
+  return true;
+}
+
 async function tick() {
   if (!plan || busy) return;
   busy = true;
@@ -513,7 +549,7 @@ async function tick() {
         plan.nextTargetIndex = crossed + 1;
         plan.signal = { type: 'CONTINUATION', time, entrySide: plan.entrySide };
         setState('CONTINUATION_CONFIRMED', `Completed 5-minute candle closed above T${crossed + 1}. Attempting one continuation entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}.`);
-        await placeEntry(quoteData[String(plan.entryInstrumentId)]);
+        await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
         return;
       }
       const observed = plan.lastContinuationCloseTargetIndex;
@@ -523,13 +559,14 @@ async function tick() {
       return;
     }
     if (plan.entryOrderIds.length) {
-      const keepGoing = await syncEntry(orders, quoteData[String(plan.entryInstrumentId)], minuteOfDay);
+      const keepGoing = await syncEntry(orders, quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], minuteOfDay);
       if (!keepGoing || !plan) return;
       if (plan.stopOrderId && plan.fillQty > 0) {
         const position = (await sahi.positions()).find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) > 0);
         if (!position) { setState('POSITION_RECONCILIATION', 'Entry/stop orders were submitted but the open position is not visible. Check SAHI order and position screens.'); return; }
         const stop = orders.find(order => String(order.order_id) === plan.stopOrderId);
         if (!stop || !activeOrder(stop)) { setState('PROTECTION_UNCONFIRMED', 'The position is open but SAHI has not confirmed an active protective stop. Check SAHI immediately.'); guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM stop is not confirmed', message: 'A live GOLDM position does not have a confirmed active stop in the latest order snapshot.', action: 'Check the broker position and place/confirm its stop directly in SAHI.' }); return; }
+        if (await checkOppositeLegReversal(quoteData[String(plan.reversalInstrumentId)], orders)) return;
         if (minuteOfDay >= GOLDM_CLOSE_MINUTES - 5) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
         else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       }
@@ -550,11 +587,12 @@ async function tick() {
         plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+        plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         setState('SIGNAL_CONFIRMED', `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
         break;
       }
     }
-    if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)]);
+    if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
   } catch (error) {
     if (plan) plan.paused = true;
     setState('EXECUTION_ERROR', `${error.message} No automatic retry is being made; reconcile current positions and orders in SAHI.`);

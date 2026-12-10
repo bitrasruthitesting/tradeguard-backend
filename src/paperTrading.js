@@ -65,6 +65,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
 
   const entrySide = breakSide === 'CE' ? 'PE' : 'CE';
   const entrySeries = entrySide === 'CE' ? ce : pe;
+  const reversalSeries = breakSide === 'CE' ? ce : pe;
   const instrument = entrySide === 'CE' ? instruments.ce : instruments.pe;
   const signalTime = times[signalIndex];
   const signalClose = entrySeries.get(signalTime);
@@ -75,6 +76,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let lateEntry = false;
   let startingStop = levels.low;
   let startingTargetIndex = 0;
+  let invalidationIndex = -1;
   if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
@@ -82,6 +84,8 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   } else {
     events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
+      const oppositeBar = reversalSeries.get(times[i]);
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
       entryIndex = i;
@@ -89,6 +93,11 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       entryPrice = money(bar.open > levels.high ? bar.open + result.lateEntryOffset : levels.high);
       lateEntry = bar.open > levels.high;
       break;
+    }
+    if (invalidationIndex >= 0) {
+      result.status = 'SIGNAL_INVALIDATED';
+      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)} before the entry trigger. No trade was opened.` });
+      return result;
     }
     if (entryPrice == null) {
       result.status = 'SIGNAL_NO_ENTRY';
@@ -100,6 +109,8 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   const pnlScale = qty * multiplier;
   const findContinuation = (fromIndex, minTargetIndex) => {
     for (let i = fromIndex; i < times.length; i += 1) {
+      const oppositeBar = reversalSeries.get(times[i]);
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) return null;
       const bar = entrySeries.get(times[i]);
       if (!bar || bar.volume <= 0) continue;
       let crossedTargetIndex = -1;
@@ -161,6 +172,14 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
         events.push({ timestamp, type: reason === 'INITIAL_STOP' ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: reason === 'INITIAL_STOP' ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Previously confirmed trailing stop ₹${stop.toFixed(2)} was hit; simulated exit at ₹${fill.toFixed(2)}.` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason }; exitIndex = i; closed = true; break;
       }
+      const reversalBar = reversalSeries.get(timestamp);
+      if (reversalBar?.volume > 0 && reversalBar.high >= levels.low) {
+        const fill = money(bar.close);
+        const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
+        realized += pnl;
+        events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)}; exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
+        remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'OPPOSITE_LEG_REVERSAL' }; exitIndex = i; closed = true; break;
+      }
       for (let targetIndex = highestTarget; targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
         const target = levels.targets[targetIndex];
         if (bar.close < target) {
@@ -212,7 +231,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     } else current = null;
   }
   result.grossPnl = money(cumulativePnl);
-  if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
+  if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : ['TARGET_REJECTION', 'OPPOSITE_LEG_REVERSAL'].includes(result.exit?.reason) ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
   return result;
 }
