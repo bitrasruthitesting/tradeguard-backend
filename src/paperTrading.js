@@ -1,7 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const tradeRisk = require('./tradeRisk');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
@@ -181,20 +180,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   result.trades = [];
   while (current) {
     const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
-    const tradeRiskThreshold = Number(process.env.MAX_TRADE_RISK_INR || 1000);
     const dailyRiskBudget = dailyLossLimit + Number(realizedDailyPnl || 0) + cumulativePnl;
     if (dailyRiskBudget <= 0) {
       events.push({ timestamp: times[current.entryIndex], type: 'FRESH_SIGNAL_BLOCKED_DAILY_RISK', message: `Signal remains valid, but new entry paused: realized replay P&L ₹${money(Number(realizedDailyPnl || 0) + cumulativePnl).toFixed(2)} has used the ₹${dailyLossLimit.toFixed(2)} daily-loss threshold.` });
       break;
     }
-    const riskBudget = Math.min(tradeRiskThreshold, dailyRiskBudget);
-    const requestedStop = current.stop;
-    const riskPlan = tradeRisk.adjustStopToRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, riskBudget, tickSize: instruments.tickSize || 0.05 });
-    if (!riskPlan) {
-      events.push({ timestamp: times[current.entryIndex], type: 'RISK_BUDGET_TOO_SMALL', message: `Signal remains valid, but the available ₹${riskBudget.toFixed(2)} risk budget is too small to place the selected quantity with a valid stop at least one tick below entry ₹${current.entryPrice.toFixed(2)}. No simulated order was opened.` });
-      break;
-    }
-    current = { ...current, stop: riskPlan.stop, riskBudget };
     let remainingLots = levels.lots;
     let stop = current.stop;
     let highestTarget = current.targetIndex - 1;
@@ -212,10 +202,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       result.entry = { timestamp: times[current.entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry: current.lateEntry, initialStop: stop };
     }
     events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
-    const initialRisk = money((current.entryPrice - stop) * levels.lotSize * levels.lots * multiplier);
-    if (riskPlan.adjusted) {
-      events.push({ timestamp: times[current.entryIndex], type: 'RISK_STOP_TIGHTENED', price: current.entryPrice, originalStop: requestedStop, stop, risk: initialRisk, riskBudget, message: `Protective stop tightened from the strategy Low/reference ₹${requestedStop.toFixed(2)} to ₹${stop.toFixed(2)} so estimated initial risk fits the available ₹${riskBudget.toFixed(2)} budget. Opposite-leg invalidation still uses the original Low ₹${levels.low.toFixed(2)}.` });
-    }
+    const initialRisk = money(Math.max(0, (current.entryPrice - stop) * levels.lotSize * levels.lots * multiplier));
+    const perTradeReference = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeReference, message: `Entry is open. The initial protective stop remains at the planned level ₹${stop.toFixed(2)}. Estimated loss to that stop is ₹${initialRisk.toFixed(2)}${initialRisk > perTradeReference ? `, above the ₹${perTradeReference.toFixed(2)} per-trade reference` : ''}; the reference does not tighten or reject this trade.` });
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);
