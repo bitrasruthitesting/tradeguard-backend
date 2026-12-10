@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const tradeRisk = require('./tradeRisk');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
@@ -69,7 +70,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const events = [];
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
-  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; initial stop is intrabar and stop-first on ambiguous candles; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; contract price multiplier applied; no brokerage or taxes.' };
+  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; contract price multiplier applied; no brokerage or taxes.' };
 
   let breakSide = null;
   let signalIndex = -1;
@@ -186,6 +187,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       break;
     }
     let remainingLots = levels.lots;
+    const perTradeLimit = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+    const requestedStop = current.stop;
+    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: perTradeLimit, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
+    if (!riskPlan) {
+      events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid initial stop below it (planned stop ₹${requestedStop.toFixed(2)}). No simulated entry was opened.` });
+      break;
+    }
+    current = { ...current, stop: riskPlan.stop };
     let stop = current.stop;
     let highestTarget = current.targetIndex - 1;
     let highestConfirmedTarget = current.targetIndex - 1;
@@ -202,16 +211,15 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       result.entry = { timestamp: times[current.entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry: current.lateEntry, initialStop: stop };
     }
     events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
-    const initialRisk = money(Math.max(0, (current.entryPrice - stop) * levels.lotSize * levels.lots * multiplier));
-    const perTradeReference = Number(process.env.MAX_TRADE_RISK_INR || 1000);
-    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeReference, message: `Entry is open. The initial protective stop remains at the planned level ₹${stop.toFixed(2)}. Estimated loss to that stop is ₹${initialRisk.toFixed(2)}${initialRisk > perTradeReference ? `, above the ₹${perTradeReference.toFixed(2)} per-trade reference` : ''}; the reference does not tighten or reject this trade.` });
+    const initialRisk = money(riskPlan.estimatedRisk);
+    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop is ₹${stop.toFixed(2)}${riskPlan.adjusted ? `, tightened from planned level ₹${requestedStop.toFixed(2)}` : ''}. Estimated loss to the stop, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)}${riskPlan.thresholdMet ? ` within the ₹${perTradeLimit.toFixed(2)} per-trade maximum` : `; the ₹${perTradeLimit.toFixed(2)} cap is not achievable with this contract's minimum tick and stop-limit gap`}.` });
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);
       if (bar.volume <= 0) continue;
       const stopHit = structureTrail ? bar.close <= stop : bar.open <= stop || bar.low <= stop;
       if (stopHit) {
-        const fill = structureTrail ? money(bar.close) : money(bar.open < stop ? bar.open : stop);
+        const fill = structureTrail ? money(bar.close) : money(bar.open < stop ? bar.open : Math.max(0.01, stop - 0.5));
         const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
         realized += pnl;
         const reason = structureTrail ? 'STRUCTURE_TRAIL' : breakevenArmed ? 'BREAKEVEN_STOP' : 'INITIAL_STOP';
@@ -315,15 +323,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   return result;
 }
 
-// GOLDM can form several independent setups in one session. After each fully
+// Both markets can form multiple setups in one session. After each fully
 // closed trade, require a reset candle (neither leg's full range below Low)
-// before accepting a new full-range break. Keep NIFTY's historical replay
-// behavior unchanged.
+// before accepting a new full-range break. Every cycle gets a fresh per-trade
+// loss cap, while the shared daily loss limit still stops additional entries.
 function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }) {
-  if (String(levels.underlying || 'NIFTY').toUpperCase() !== 'GOLDM') {
-    return simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize });
-  }
-
   const ceByTime = new Map(ceCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const peByTime = new Map(peCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const times = [...ceByTime.keys()].filter(timestamp => peByTime.has(timestamp)).sort((a, b) => a - b);

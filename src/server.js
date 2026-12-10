@@ -276,7 +276,9 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       if (account.unprotected.length) return { error: 'RISK_RESERVATION_BLOCKED', message: `Open NIFTY/GOLDM position(s) lack confirmed stop coverage: ${account.unprotected.join(', ')}.` };
       const budget = account.remainingDailyRisk;
       if (!(budget > 0)) return { error: 'DAILY_RISK_LOCK', message: `Realized account P&L ₹${account.realizedPnl.toFixed(2)} plus reserved open/pending risk ₹${(account.reservedOpenRisk + account.pendingEntryRisk).toFixed(2)} has used the shared ₹${dailyLimit.toFixed(2)} daily budget.` };
-      return { budget, account };
+      const stopPlan = tradeRisk.limitStopAtRisk({ entryPrice, referenceStop: input.low, quantity: input.lotSize * input.lots, multiplier: pair.priceMultiplier, maxLoss: perTradeLimit, tickSize: pair.tickSize, exitBufferPrice: 0.5 });
+      if (!stopPlan) return { error: 'STOP_RISK_CALCULATION_FAILED', message: 'Could not calculate a valid protective stop below the proposed entry. Recheck the entry and Low before placing an order.' };
+      return { budget, account, stopPlan };
     };
     if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
       recommendation.state = 'RISK_BLOCKED';
@@ -298,9 +300,9 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
         recommendation.suggestedEntry = limit;
         recommendation.suggestedTrigger = trigger;
         recommendation.suggestedLimit = limit;
-        recommendation.suggestedStop = input.low;
+        recommendation.suggestedStop = risk.stopPlan.stop;
         recommendation.riskBudget = risk.budget;
-        recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap), with the initial protective stop at strategy Low ₹${input.low.toFixed(2)}. Do not move the stop to fit the per-trade reference. Once your entry fills, the monitor will show the estimated loss to Low. Verify the signal and enter these orders yourself in SAHI.`;
+        recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). After it fills, place/verify a protective SL-LMT near ₹${risk.stopPlan.stop.toFixed(2)}—the tighter of strategy Low ₹${input.low.toFixed(2)} and the configured ₹${perTradeLimit.toFixed(2)} max-loss stop. This is based on the proposed limit; recalculate from your actual average fill. Trade Guardian cannot place GOLDM orders. Check the fill and stop in SAHI.`;
       } else {
         recommendation.state = 'FRESH_SIGNAL_WAITING';
         recommendation.nextStep = `Fresh ${breakSide} full-range break confirmed after the reset. Watch GOLDM ${entrySide}; if its premium reaches High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger ₹${input.high.toFixed(2)} and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
@@ -308,9 +310,9 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     } else if (signalCycleAlreadyEntered) {
       recommendation.state = 'SIMULATED_POSITION_OPEN';
       recommendation.unrealizedPnl = entryLtp == null ? null : Math.round((entryLtp - activeEntry.price) * run.remainingLots * input.lotSize * pair.priceMultiplier * 100) / 100;
-      recommendation.estimatedRisk = Math.round(Math.max(0, (activeEntry.price - Number(activeEntry.initialStop ?? input.low)) * input.lotSize * input.lots * pair.priceMultiplier) * 100) / 100;
+      recommendation.estimatedRisk = Math.round(Math.max(0, (activeEntry.price - Number(activeEntry.initialStop ?? input.low) + 0.5) * input.lotSize * input.lots * pair.priceMultiplier) * 100) / 100;
       recommendation.suggestedStop = Number(activeEntry.initialStop ?? input.low);
-      recommendation.nextStep = `The model shows GOLDM ${entrySide} from ₹${activeEntry.price.toFixed(2)} with stop reference ₹${recommendation.simulatedStop.toFixed(2)}. Compare this with your actual SAHI fills. Monitor opposite-leg recovery, candle-confirmed target rejection and the next trail step; manage every real order manually.`;
+      recommendation.nextStep = `The model shows GOLDM ${entrySide} from ₹${activeEntry.price.toFixed(2)} with an initial loss-limited stop near ₹${recommendation.simulatedStop.toFixed(2)} and estimated loss ₹${recommendation.estimatedRisk.toFixed(2)}. Compare with your actual SAHI fill and place/verify the stop manually; this page sends no GOLDM orders. Monitor opposite-leg recovery and the next target/trail step.`;
     } else if (activeEntry && activeExit) {
       recommendation.state = 'EXIT_REVIEW';
       recommendation.nextStep = `The model indicates an exit near ₹${activeExit.price.toFixed(2)} (${activeExit.reason.replaceAll('_', ' ')}). Reconcile your actual position/orders in SAHI. If flat, wait for both option legs to reset and a fresh full-range break before considering another manual entry.`;
@@ -326,9 +328,9 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       recommendation.suggestedEntry = limit;
       recommendation.suggestedTrigger = Math.round((limit - 0.5) * 100) / 100;
       recommendation.suggestedLimit = limit;
-      recommendation.suggestedStop = input.low;
+      recommendation.suggestedStop = risk.stopPlan.stop;
       recommendation.riskBudget = risk.budget;
-      recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap), with the initial protective stop at strategy Low ₹${input.low.toFixed(2)}. Do not tighten it to fit the per-trade reference. After your entry fills, the monitor will show estimated loss to Low. Check the broker and place the orders manually.`;
+      recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). After it fills, place/verify a protective SL-LMT near ₹${risk.stopPlan.stop.toFixed(2)}—the tighter of strategy Low ₹${input.low.toFixed(2)} and the configured ₹${perTradeLimit.toFixed(2)} max-loss stop. This is based on the proposed limit; recalculate from your actual average fill. Trade Guardian cannot place GOLDM orders.`;
     } else if (signal && !activeEntry) {
       recommendation.state = 'WAITING_FOR_ENTRY';
       recommendation.nextStep = `Signal confirmed; monitor GOLDM ${entrySide}. At High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger at High and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;

@@ -83,4 +83,34 @@ function adjustStopToRisk({ entryPrice, referenceStop, quantity, multiplier = 1,
   return { stop, estimatedRisk, adjusted: stop > original + 0.001 };
 }
 
-module.exports = { accountRiskBudget, adjustStopToRisk };
+// Apply a hard per-entry loss limit after the entry has filled. The returned
+// stop is rounded upward for a long position and reserves room for the SL-LMT
+// limit gap. If one tick plus the gap alone exceeds the budget, use the nearest
+// valid protective tick and report that the requested cap is not achievable.
+function limitStopAtRisk({ entryPrice, referenceStop, quantity, multiplier = 1, maxLoss, tickSize = 0.05, exitBufferPrice = 0.5 }) {
+  const entry = Number(entryPrice);
+  const requestedStop = Number(referenceStop);
+  const units = Number(quantity) * Number(multiplier);
+  const budget = Number(maxLoss);
+  const tick = Number(tickSize);
+  const buffer = Math.max(0, Number(exitBufferPrice) || 0);
+  if (!(entry > 0 && requestedStop > 0 && units > 0 && budget > 0 && tick > 0) || requestedStop >= entry) return null;
+
+  const strategyStop = Number((Math.ceil((requestedStop / tick) - 1e-8) * tick).toFixed(2));
+  if (!(strategyStop < entry)) return null;
+  const existingRisk = Number(((entry - strategyStop + buffer) * units).toFixed(2));
+  if (existingRisk <= budget + 0.01) return { stop: strategyStop, estimatedRisk: existingRisk, adjusted: strategyStop > requestedStop + 0.001, thresholdMet: true };
+
+  const maxDistance = budget / units - buffer;
+  let candidate;
+  if (maxDistance > tick) {
+    candidate = Number((Math.ceil(((entry - maxDistance) / tick) - 1e-8) * tick).toFixed(2));
+  } else {
+    candidate = Number((Math.floor(((entry - 1e-8) / tick) + 1e-8) * tick).toFixed(2));
+  }
+  const stop = Math.min(entry - tick, Math.max(strategyStop, candidate));
+  const actualRisk = Number(((entry - stop + buffer) * units).toFixed(2));
+  return { stop, estimatedRisk: actualRisk, adjusted: stop > requestedStop + 0.001, thresholdMet: actualRisk <= budget + 0.01 };
+}
+
+module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk };
