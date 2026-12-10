@@ -20,7 +20,8 @@ app.use(cors({
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key']
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key'],
+  exposedHeaders: ['Retry-After']
 }));
 app.use(express.json({ limit: '32kb' }));
 const config = {
@@ -44,7 +45,8 @@ async function refreshQuotes() {
   cache.quotes = { ...cache.quotes, ...await sahi.quotes(ids) };
 }
 async function poll() {
-  if (!sahi.configured() || cache.polling) return;
+  const readPause = sahi.readPauseStatus();
+  if (!sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
   cache.polling = true;
   try {
     const now = Date.now();
@@ -64,7 +66,8 @@ async function poll() {
   }
   finally { cache.polling = false; }
 }
-setInterval(poll, 500);
+// Dashboard routes refresh snapshots on demand. The live NIFTY worker has its
+// own schedule, so an idle VPS should not spend the account's daily read quota.
 
 function snapshot() {
   const staleMs = Number(process.env.STALE_DATA_MS || 10000);
@@ -73,10 +76,28 @@ function snapshot() {
   const error = Object.entries(cache.errors).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join(' · ') || null;
   const status = { connected: Boolean(relevantTimes.every(Boolean) && !error), configured: sahi.configured(), fetchedAt: Math.min(...relevantTimes.filter(Boolean)) || null, errors: cache.errors, error, stale };
   const result = guardian.evaluate({ positions: cache.positions, orders: cache.orders, quotes: cache.quotes, multipliers: cache.multipliers, status, config });
-  return { status, config, orders: cache.orders, ...result };
+  return { status, config, orders: cache.orders, readPause: { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed }, ...result };
 }
-app.get('/api/health', (_req, res) => res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled }));
-app.get('/api/dashboard', async (_req, res) => { await poll(); res.json(snapshot()); });
+app.get('/api/health', (_req, res) => {
+  const readPause = { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed };
+  if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
+  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY live orders', sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled, readPause });
+});
+app.post('/api/control/read-pause', (req, res) => {
+  const paused = Boolean(req.body?.paused);
+  if (paused && liveNifty.status().armed) {
+    return res.status(409).json({ error: 'Pause is unavailable while a NIFTY live plan is armed. Reconcile the live plan and disarm it first.' });
+  }
+  const state = sahi.setReadCallsPaused(paused);
+  if (!paused) for (const name of Object.keys(cache.attempted)) cache.attempted[name] = 0;
+  res.json({ ...state, livePlanArmed: liveNifty.status().armed });
+});
+app.get('/api/dashboard', async (_req, res) => {
+  await poll();
+  const result = snapshot();
+  if (result.readPause.retryAfterSeconds) res.set('Retry-After', String(result.readPause.retryAfterSeconds));
+  res.json(result);
+});
 app.get('/api/orders', async (_req, res) => { await poll(); res.json({ orders: cache.orders, status: snapshot().status }); });
 app.get('/api/engines', (_req, res) => res.json([
   { name: 'Position and risk', state: cache.times.positions ? 'active' : 'waiting' },
@@ -207,11 +228,24 @@ app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
     res.json(result);
-  } catch (error) { res.status(400).json({ error: error.message, livePlan: liveNifty.status() }); }
+  } catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const readPause = { ...sahi.readPauseStatus(), livePlanArmed: liveNifty.status().armed };
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause, livePlan: liveNifty.status() });
+  }
 });
 app.post('/api/nifty/live-plan/disarm', async (req, res) => {
   try { res.json(await liveNifty.disarm(req.get('X-Live-Order-Key'))); }
-  catch (error) { res.status(400).json({ error: error.message }); }
+  catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) });
+  }
 });
 app.put('/api/protections/:key', async (req, res) => {
   await poll();
