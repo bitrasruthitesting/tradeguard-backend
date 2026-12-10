@@ -61,6 +61,8 @@ async function jsonRequest(url, options = {}) {
     }
     throw error;
   }
+  return body;
+}
 
 function rateLimitError(retryAfterMs) {
   const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
@@ -103,8 +105,6 @@ function scheduleRead(bucketName, operation) {
   });
   bucket.queue = run.catch(() => {});
   return run;
-}
-  return body;
 }
 
 async function accessToken({ write = false } = {}) {
