@@ -33,14 +33,8 @@ function validate(input) {
   return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
 }
 
-// Shared by paper replay and live managers so a swing trail has identical
-// candle confirmation, pivot, and volatility-buffer rules in every market.
-function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPrice = 0, existingStop = 0, tickSize = 0.05 } = {}) {
-  if (!Array.isArray(candles) || index < 2) return null;
-  const older = candles[index - 2];
-  const pivot = candles[index - 1];
-  const current = candles[index];
-  if (!older || !pivot || !current || pivot.time <= afterCandleTime || pivot.low > older.low || pivot.low > current.low) return null;
+function volatilityBuffer(candles, index, tickSize = 0.05) {
+  if (!Array.isArray(candles) || index < 0 || !candles[index]) return Math.max(Number(tickSize) * 2, 0.01);
   const lookback = Math.max(0, index - 14);
   let trTotal = 0; let trCount = 0;
   for (let j = lookback; j <= index; j += 1) {
@@ -50,7 +44,18 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
     trCount += 1;
   }
   const atr = trCount ? trTotal / trCount : 0;
-  const buffer = Math.max(Number(tickSize) * 2, atr * 0.2);
+  return Math.max(Number(tickSize) * 2, atr * 0.2);
+}
+
+// Shared by paper replay and live managers so a swing trail has identical
+// candle confirmation, pivot, and volatility-buffer rules in every market.
+function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPrice = 0, existingStop = 0, tickSize = 0.05 } = {}) {
+  if (!Array.isArray(candles) || index < 2) return null;
+  const older = candles[index - 2];
+  const pivot = candles[index - 1];
+  const current = candles[index];
+  if (!older || !pivot || !current || pivot.time <= afterCandleTime || pivot.low > older.low || pivot.low > current.low) return null;
+  const buffer = volatilityBuffer(candles, index, tickSize);
   const stop = money(pivot.low - buffer);
   const nextStop = Math.max(Number(existingStop) || 0, Number(entryPrice) || 0, stop);
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
@@ -130,7 +135,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   }
   const qty = levels.lotSize;
   const pnlScale = qty * multiplier;
-  const findContinuation = (fromIndex, minTargetIndex) => {
+  const findContinuation = (fromIndex, minTargetIndex, stopOverride = null) => {
     for (let i = fromIndex; i < times.length; i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) return null;
@@ -145,10 +150,11 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       // A projected fill that jumps the next target needs a fresh candle close
       // above that target; do not promote a price-only cross into a signal.
       if (crossedTargetIndex >= levels.targets.length - 1 || price >= levels.targets[crossedTargetIndex + 1]) continue;
-      const stop = crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1];
+      const stop = stopOverride == null ? (crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1]) : money(stopOverride);
       const risk = price - stop;
       const reward = levels.targets[crossedTargetIndex + 1] - price;
-      if (risk <= 0 || reward < risk) continue;
+      const riskAmount = risk * levels.lotSize * levels.lots * multiplier;
+      if (risk <= 0 || reward < risk || riskAmount > Number(process.env.MAX_TRADE_RISK_INR || 500)) continue;
       return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex };
     }
     return null;
@@ -169,6 +175,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   }
 
   let cumulativePnl = 0;
+  const rejectionReentries = new Map();
   let current = { entryIndex, manageFromIndex, entryPrice, stop: startingStop, targetIndex: startingTargetIndex, lateEntry, continuation: continuationEntries > 0 };
   let lastLeg = null;
   result.trades = [];
@@ -242,8 +249,9 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
         const fill = money(bar.close);
         const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
         realized += pnl;
+        const rejectedStop = money(bar.low - volatilityBuffer(times.map(time => entrySeries.get(time)), i, instruments.tickSize || 0.05));
         events.push({ timestamp, type: 'TARGET_REJECTION_EXIT', target: rejectedTargetIndex + 1, price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Price touched T${rejectedTargetIndex + 1} but the completed 5-minute candle closed below it; exited the remaining position at the candle close ₹${fill.toFixed(2)} instead of trailing on the wick.` });
-        remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION' }; exitIndex = i; closed = true;
+        remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION', targetIndex: rejectedTargetIndex, reentryStop: rejectedStop }; exitIndex = i; closed = true;
       }
       if (targetTouchedThisBar && !breakevenArmed && remainingLots > 0) {
         stop = Math.max(stop, current.entryPrice);
@@ -272,14 +280,24 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     lastLeg = { trade, remainingLots, highestTarget, stop, exitIndex };
     result.exit = trade.exit;
     result.remainingLots = remainingLots;
-    // One additional continuation is allowed only after a profitable confirmed
-    // structure-trail exit. It must reclaim a target and still offer at least 1:1.
-    if (continuationEntries === 0 && trade.exit?.reason === 'STRUCTURE_TRAIL' && trade.exit.price > current.entryPrice && lastLeg.highestTarget >= 0 && exitIndex >= 0) {
-      const reclaimTargetIndex = Math.max(0, highestConfirmedTarget);
-      const candidate = findContinuation(exitIndex + 1, reclaimTargetIndex);
+    // Target rejections may be re-entered once per target after a profitable
+    // close and a fresh candle reclaim; each candidate still needs room and 1:1.
+    const rejectedIndex = trade.exit?.reason === 'TARGET_REJECTION' ? trade.exit.targetIndex : null;
+    const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 1000);
+    const dailyRiskBlocked = cumulativePnl <= -dailyLossLimit;
+    if (dailyRiskBlocked && trade.exit?.reason === 'TARGET_REJECTION' && trade.grossPnl > 0) {
+      events.push({ timestamp: trade.exit.timestamp, type: 'REENTRY_BLOCKED_DAILY_RISK', message: `Target-reclaim entry skipped because replay P&L ₹${money(cumulativePnl).toFixed(2)} has reached the configured daily loss limit ₹${dailyLossLimit.toFixed(2)}.` });
+    }
+    const rejectionReentryAllowed = !dailyRiskBlocked && rejectedIndex != null && rejectedIndex < levels.targets.length - 1 && trade.grossPnl > 0 && (rejectionReentries.get(rejectedIndex) || 0) < 1 && exitIndex >= 0;
+    const structureReentryAllowed = continuationEntries === 0 && trade.exit?.reason === 'STRUCTURE_TRAIL' && trade.exit.price > current.entryPrice && lastLeg.highestTarget >= 0 && exitIndex >= 0;
+    if (rejectionReentryAllowed || structureReentryAllowed) {
+      const reclaimTargetIndex = rejectionReentryAllowed ? rejectedIndex : Math.max(0, highestConfirmedTarget);
+      const stopOverride = rejectionReentryAllowed ? trade.exit.reentryStop : null;
+      const candidate = findContinuation(exitIndex + 1, reclaimTargetIndex, stopOverride);
       if (candidate) {
-        continuationEntries += 1;
-        events.push({ timestamp: times[candidate.index], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `After a profitable structure-trail exit at ₹${trade.exit.price.toFixed(2)}, a fresh completed candle reclaimed T${candidate.crossedTargetIndex + 1}; re-entry passed the 1:1 minimum reward-to-risk check.` });
+        if (rejectionReentryAllowed) rejectionReentries.set(rejectedIndex, 1); else continuationEntries += 1;
+        const eventType = rejectionReentryAllowed ? 'TARGET_REENTRY_SIGNAL' : 'CONTINUATION_SIGNAL';
+        events.push({ timestamp: times[candidate.index], type: eventType, target: candidate.crossedTargetIndex + 1, price: candidate.price, stop: candidate.stop, message: `After a profitable ${rejectionReentryAllowed ? `T${rejectedIndex + 1} rejection exit` : 'structure-trail exit'}, a later completed candle reclaimed T${candidate.crossedTargetIndex + 1}; re-entry passed the room and 1:1 reward-to-risk checks with stop at ₹${candidate.stop.toFixed(2)}.` });
         current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true };
       } else current = null;
     } else current = null;
@@ -293,4 +311,4 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
 function saveRun(run) { runs.unshift(run); runs = runs.slice(0, 100); save(); return run; }
 function recentRuns() { return runs.slice(0, 25); }
 
-module.exports = { validate, simulate, istTimestamp, saveRun, recentRuns, structureTrailCandidate };
+module.exports = { validate, simulate, istTimestamp, saveRun, recentRuns, structureTrailCandidate, volatilityBuffer };

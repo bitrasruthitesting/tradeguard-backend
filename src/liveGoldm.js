@@ -84,7 +84,8 @@ async function arm(input, key) {
     entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     breakevenArmed: false, t2ConfirmedAt: null, trailingStop: null, structureTrailTriggered: false,
-    rejectedTargetExits: [], trailingExitAttempted: false, finalExitAttempted: false,
+    rejectedTargetExits: [], reentriesByTarget: {}, pendingReentry: null, reentryTargetIndex: null,
+    trailingExitAttempted: false, finalExitAttempted: false,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
   setState('ARMED_WAITING_SIGNAL', 'Armed. Watching completed 5-minute option candles; no order has been sent yet.');
@@ -130,6 +131,24 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     plan.entryOrderIds = [];
     plan.stopOrderId = null;
     setState('POSITION_CLOSED', `${reason}; reversal guard closed the trade. No continuation entry will be attempted.`);
+    return;
+  }
+  const rejectedTargetIndex = plan.pendingReentry?.targetIndex;
+  const targetReentryAllowed = rejectedTargetIndex != null
+    && rejectedTargetIndex < plan.public.targets.length - 1
+    && exitAverage > Number(plan.entryPrice || 0)
+    && Number(plan.reentriesByTarget[rejectedTargetIndex] || 0) < 1;
+  if (targetReentryAllowed) {
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = rejectedTargetIndex;
+    plan.reentryTargetIndex = rejectedTargetIndex;
+    plan.currentStop = plan.pendingReentry.stop;
+    plan.lastContinuationCloseTargetIndex = -1;
+    plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0;
+    plan.entryPrice = null; plan.entryTrigger = null;
+    plan.signal = { type: 'TARGET_REENTRY' };
+    plan.processedCandle = latestClosedCandleCursor();
+    setState('WAITING_FOR_TARGET_REENTRY', `${reason}; SAHI confirmed a profitable target-rejection exit. Waiting for a later completed close back above T${rejectedTargetIndex + 1}, then rechecking entry room and risk.`);
     return;
   }
   const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
@@ -200,7 +219,7 @@ async function placeEntry(quote, reversalQuote) {
     setState('WAITING_FOR_CONTINUATION', `Estimated GOLDM risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order sent; waiting for a fresh candle and safer entry window.`);
     return;
   }
-  if (plan.signal?.type === 'CONTINUATION' && nextTarget - limit < limit - plan.currentStop) {
+  if (['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type) && nextTarget - limit < limit - plan.currentStop) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
     plan.processedCandle = latestClosedCandleCursor();
@@ -229,6 +248,7 @@ async function placeEntry(quote, reversalQuote) {
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
   plan.entryOrderIds = ids;
   if (plan.signal?.type === 'CONTINUATION') plan.continuationEntries += 1;
+  if (plan.signal?.type === 'TARGET_REENTRY') plan.reentriesByTarget[plan.reentryTargetIndex] = Number(plan.reentriesByTarget[plan.reentryTargetIndex] || 0) + 1;
   plan.awaitingContinuation = false;
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
@@ -303,6 +323,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
     plan.stopSubmitStarted = true;
+    if (plan.signal?.type === 'TARGET_REENTRY') plan.pendingReentry = null;
     plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
     plan.rejectedTargetExits = []; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
     const trigger = roundToTick(plan.currentStop, plan.public.tickSize);
@@ -470,19 +491,24 @@ async function manageCompletedBars(candles, orders) {
       return;
     }
     let touchedTarget = false;
+    let rejectedTargetIndex = -1;
     for (let targetIndex = plan.nextTargetIndex; targetIndex < finalTargetIndex; targetIndex += 1) {
       if (bar.high < plan.public.targets[targetIndex]) continue;
       if (bar.close < plan.public.targets[targetIndex]) {
         if (!plan.rejectedTargetExits.includes(targetIndex)) {
-          plan.rejectedTargetExits.push(targetIndex);
-          plan.managedCandle = bar.time;
-          setState('TARGET_REJECTION_EXIT', `Price touched T${targetIndex + 1} but the completed candle closed below it at ₹${bar.close.toFixed(2)}. Sending a limit exit for the remaining position at the current market quote.`, { lastEvent: { type: 'TARGET_REJECTION_EXIT', at: Date.now(), target: targetIndex + 1, close: bar.close } });
-          await closePosition(`T${targetIndex + 1} rejection: completed candle closed below the target`, orders);
-          return;
+          rejectedTargetIndex = targetIndex;
         }
         continue;
       }
       touchedTarget = true;
+    }
+    if (rejectedTargetIndex >= 0) {
+      plan.rejectedTargetExits.push(rejectedTargetIndex);
+      plan.pendingReentry = { targetIndex: rejectedTargetIndex, stop: Number((bar.low - paperTrading.volatilityBuffer(candles5m, index, plan.public.tickSize)).toFixed(2)), rejectionCandle: bar.time };
+      plan.managedCandle = bar.time;
+      setState('TARGET_REJECTION_EXIT', `Price touched T${rejectedTargetIndex + 1} but the completed candle closed below it at ₹${bar.close.toFixed(2)}. Sending a limit exit for the remaining position; a profitable fill may qualify for one risk-checked reclaim entry at this target.`, { lastEvent: { type: 'TARGET_REJECTION_EXIT', at: Date.now(), target: rejectedTargetIndex + 1, close: bar.close } });
+      await closePosition(`T${rejectedTargetIndex + 1} rejection: completed candle closed below the target`, orders);
+      return;
     }
     if (touchedTarget && !plan.breakevenArmed) {
       const newStop = roundToTick(Math.max(plan.currentStop, Number(plan.entryPrice)), plan.public.tickSize, 'up');
@@ -578,11 +604,12 @@ async function tick() {
           return;
         }
         if (bar.close + offset >= plan.public.targets[crossed + 1]) continue;
-        plan.currentStop = crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1];
+        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : (crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1]);
         plan.entryTrigger = plan.public.targets[crossed];
         plan.nextTargetIndex = crossed + 1;
-        plan.signal = { type: 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState('CONTINUATION_CONFIRMED', `Completed 5-minute candle closed above T${crossed + 1}. Attempting one continuation entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}.`);
+        const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
+        plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed 5-minute candle reclaimed T${crossed + 1}. Attempting a limit-trigger entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}, subject to the risk and room checks.`);
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
         return;
       }
