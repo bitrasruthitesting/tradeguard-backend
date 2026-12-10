@@ -30,7 +30,7 @@ const config = {
   maxLotsGold: Number(process.env.MAX_LOTS_GOLD || 1),
   lotSizes: (() => { try { return JSON.parse(process.env.LOT_SIZE_MAP_JSON || '{}'); } catch { return {}; } })()
 };
-const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
+const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, attempted: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
 
 async function refreshPositions() {
   cache.positions = await sahi.positions();
@@ -56,9 +56,9 @@ async function poll() {
       ['quotes', Number(process.env.POLL_QUOTES_MS || 10000), refreshQuotes]
     ];
     for (const [name, interval, job] of jobs) {
-      if (now - cache.times[name] < interval) continue;
-      cache.times[name] = now;
-      try { await job(); cache.errors[name] = null; }
+      if (now - cache.attempted[name] < interval) continue;
+      cache.attempted[name] = now;
+      try { await job(); cache.times[name] = Date.now(); cache.errors[name] = null; }
       catch (error) { cache.errors[name] = error.message; }
     }
   }
