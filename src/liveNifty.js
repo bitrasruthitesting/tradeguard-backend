@@ -2,6 +2,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const guardian = require('./guardian');
+const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
@@ -190,7 +191,8 @@ async function syncEntry(orders) {
     try {
       // Only evaluate candles which began after the fill; never trail against pre-entry history.
       plan.managedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
-      const result = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: filled, order_type: 'SL-MKT', product: plan.public.product, validity: 'DAY', price: 0, trigger_price: rupeesToPaise(trigger), market_protection: -1 });
+      const stopLimit = sellStopLimitPrice({ price: trigger }, plan.public.tickSize);
+      const result = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: filled, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(trigger) });
       plan.stopOrderId = String(result.order_ids?.[0] || '');
       if (!plan.stopOrderId) throw new Error('SAHI returned no stop order ID.');
       setState('POSITION_PROTECTED', `Entry fill confirmed (${filled} units). Protective SAHI stop submitted at ₹${trigger.toFixed(2)}; verify it is active in the broker order book.`, { lastEvent: { type: 'STOP_SUBMITTED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger } });
@@ -232,25 +234,104 @@ async function syncEntry(orders) {
 }
 
 async function closePosition(reason, orders) {
-  const stop = orders.find(order => String(order.order_id) === plan.stopOrderId);
+  const latestOrders = await sahi.orders();
+  const stop = latestOrders.find(order => String(order.order_id) === plan.stopOrderId);
+  if (plan.stopOrderId && !stop) throw new Error('The tracked protective stop is missing from the latest SAHI order book; no exit was sent. Reconcile the position and stop in SAHI.');
   if (stop && activeOrder(stop)) {
     await sahi.cancelOrder(plan.stopOrderId);
     const afterCancel = await sahi.orders();
-    if (afterCancel.some(order => String(order.order_id) === plan.stopOrderId && activeOrder(order))) throw new Error('SAHI has not confirmed cancellation of the protective stop; no competing exit was sent. Check SAHI.');
+    const cancelledStop = afterCancel.find(order => String(order.order_id) === plan.stopOrderId);
+    if (!cancelledStop || activeOrder(cancelledStop)) throw new Error('SAHI has not confirmed cancellation of the protective stop; no competing exit was sent. Check SAHI.');
   }
-  const currentPosition = (await sahi.positions()).find(position => String(position.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(position.net_qty || 0) > 0);
+  let currentPosition;
+  try { currentPosition = (await sahi.positions()).find(position => String(position.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(position.net_qty || 0) > 0); }
+  catch (error) {
+    plan.paused = true;
+    setState('EXIT_RECONCILIATION', `The protective stop was cancelled, but SAHI could not confirm the position before the LMT exit (${error.message}). No exit was sent; protect the position in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY position needs immediate review', message: 'The app cancelled the stop but could not verify position quantity; it withheld the exit order.', action: 'Check position quantity, active orders, and protection directly in SAHI now.' });
+    return;
+  }
   if (!currentPosition) {
     setState('POSITION_CLOSED', 'SAHI shows no open long position after stop cancellation. Confirm the stop fill and final P&L in SAHI.');
     plan = null;
     return;
   }
   const exitQty = Number(currentPosition.net_qty);
-  const quotes = await sahi.quotes([plan.entryInstrumentId]);
-  const quote = quotes[String(plan.entryInstrumentId)];
-  if (!quote?.last_trade_price) throw new Error('Cannot confirm a fresh NIFTY price for the planned exit. Stop was cancelled; check SAHI immediately.');
-  const result = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: exitQty, order_type: 'MKT', product: plan.public.product, validity: 'IOC', price: 0, market_protection: -1 });
-  setState('EXIT_SUBMITTED', `${reason}; SAHI exit requested for ${exitQty} units. Verify the fill and position in SAHI.`, { lastEvent: { type: 'EXIT_SUBMITTED', at: Date.now(), orderIds: result.order_ids || [] } });
+  let result = null;
+  let submitError = null;
+  let orderAttempted = false;
+  try {
+    const quotes = await sahi.quotes([plan.entryInstrumentId]);
+    const quote = quotes[String(plan.entryInstrumentId)];
+    const limit = sellExitLimitPrice(quote, plan.public.tickSize);
+    orderAttempted = true;
+    result = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: exitQty, order_type: 'LMT', product: plan.public.product, validity: 'IOC', price: rupeesToPaise(limit) });
+  } catch (error) { submitError = error; }
+  if (orderAttempted && submitError && (!submitError.upstreamStatus || submitError.upstreamStatus >= 500)) {
+    plan.paused = true;
+    setState('EXIT_RECONCILIATION', `SAHI's response to the LMT exit is ambiguous (${submitError.message}). No retry or replacement stop was sent; check the order and position in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY limit exit response is ambiguous', message: 'The LMT exit request may have reached SAHI, but the app could not confirm its result.', action: 'Reconcile the NIFTY order book and position in SAHI immediately; do not submit a duplicate exit.' });
+    return;
+  }
   plan.exitPending = true;
+  plan.exitOrderIds = Array.isArray(result?.order_ids) ? result.order_ids.map(String) : [];
+  if (!submitError && !plan.exitOrderIds.length) {
+    plan.paused = true;
+    setState('EXIT_RECONCILIATION', 'SAHI accepted no identifiable LMT exit order ID. Check the order book and position in SAHI immediately; no retry was sent.');
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY limit exit needs reconciliation', message: 'The exit response did not include an order ID.', action: 'Check the NIFTY order book and position in SAHI immediately; do not submit a duplicate exit.' });
+    return;
+  }
+  if (plan.exitOrderIds.length) {
+    let exitOrders = await sahi.orders();
+    const exitOrder = exitOrders.find(order => plan.exitOrderIds.includes(String(order.order_id)));
+    if (!exitOrder) {
+      plan.paused = true;
+      setState('EXIT_RECONCILIATION', 'The LMT exit ID is missing from the current SAHI order book. Check SAHI before any further action.');
+      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY limit exit is not reconciled', message: 'The submitted exit order is missing from the latest broker order snapshot.', action: 'Check the NIFTY order book and position in SAHI immediately.' });
+      return;
+    }
+    if (activeOrder(exitOrder)) {
+      await sahi.cancelOrder(exitOrder.order_id);
+      exitOrders = await sahi.orders();
+      if (exitOrders.some(order => String(order.order_id) === String(exitOrder.order_id) && activeOrder(order))) {
+        plan.paused = true;
+        setState('EXIT_RECONCILIATION', 'The IOC LMT exit is still active in SAHI; no protective stop was re-added to avoid competing sell orders. Check SAHI immediately.');
+        guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY exit order is still active', message: 'SAHI did not confirm cancellation of the active LMT exit.', action: 'Reconcile the position and active orders in SAHI immediately.' });
+        return;
+      }
+    }
+  }
+  let remaining;
+  try {
+    remaining = (await sahi.positions()).find(position => String(position.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(position.net_qty || 0) > 0);
+  } catch (error) {
+    plan.paused = true;
+    setState('EXIT_RECONCILIATION', `The LMT exit ${submitError ? `could not be confirmed (${submitError.message})` : 'was submitted'}, and SAHI position reconciliation failed (${error.message}). Check the position and stop in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY limit exit needs reconciliation', message: 'Exit order status and remaining position could not be reconciled after cancelling the stop.', action: 'Check the NIFTY position and order book directly in SAHI immediately.' });
+    return;
+  }
+  if (!remaining) {
+    setState('POSITION_CLOSED', `${reason}; SAHI reports no remaining open position. Confirm the LMT exit fill and realized P&L in SAHI.`, { lastEvent: { type: 'EXIT_SUBMITTED', at: Date.now(), orderIds: plan.exitOrderIds } });
+    plan = null;
+    return;
+  }
+  try {
+    const remainingQty = Number(remaining.net_qty);
+    const stopLimit = sellStopLimitPrice({ price: plan.currentStop }, plan.public.tickSize);
+    const protectedOrder = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: remainingQty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(plan.currentStop) });
+    const stopId = String(protectedOrder.order_ids?.[0] || '');
+    if (!stopId) throw new Error('SAHI returned no replacement stop order ID.');
+    const confirmation = await sahi.orders();
+    const stop = confirmation.find(order => String(order.order_id) === stopId);
+    if (!stop || !activeOrder(stop)) throw new Error('SAHI did not confirm the replacement stop as active.');
+    plan.stopOrderId = stopId;
+    plan.fillQty = remainingQty;
+    setState('EXIT_PENDING', `${reason}; the LMT exit ${submitError ? `was not confirmed (${submitError.message})` : 'may have partially filled or remained unfilled'}. The remaining ${remainingQty} units are protected by a confirmed SL-LMT at ₹${plan.currentStop.toFixed(2)}. Check SAHI; no duplicate exit will be sent.`, { lastEvent: { type: 'EXIT_LIMIT_RECONCILED', at: Date.now(), orderIds: plan.exitOrderIds, stopOrderId: stopId } });
+  } catch (error) {
+    plan.paused = true;
+    setState('PROTECTION_FAILED', `The LMT exit left ${Number(remaining.net_qty)} units open, but replacement SL-LMT protection failed: ${error.message}. Protect or exit the position in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY position needs protection', message: `Limit exit left ${Number(remaining.net_qty)} units open and replacement stop failed: ${error.message}`, action: 'Check the open NIFTY position and place protection directly in SAHI immediately.' });
+  }
 }
 
 async function manageCompletedBars(candles, orders) {
@@ -271,7 +352,8 @@ async function manageCompletedBars(candles, orders) {
     if (confirmedTargetCount > plan.nextTargetIndex) {
       const newStop = roundToTick(plan.public.targets[confirmedTargetCount - 1], plan.public.tickSize);
       if (!plan.stopOrderId) throw new Error('Position has no broker stop ID while trailing.');
-      await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-MKT', price: 0, trigger_price: rupeesToPaise(newStop), market_protection: -1 });
+      const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
+      await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
       plan.nextTargetIndex = confirmedTargetCount;
       plan.currentStop = newStop;
       setState('STOP_TRAILED', `Completed 5-minute candle confirmed through T${plan.nextTargetIndex}. SAHI stop moved to ₹${newStop.toFixed(2)} for the next candle.`, { lastEvent: { type: 'STOP_TRAILED', at: Date.now(), target: plan.nextTargetIndex, stop: newStop } });
