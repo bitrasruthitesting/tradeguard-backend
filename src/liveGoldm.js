@@ -78,6 +78,7 @@ async function arm(input, key) {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, qty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: null, stopSubmitStarted: false, signal: null,
     entrySide: null, entrySymbol: null, entryInstrumentId: null, entryPrice: null,
+    entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationUsed: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
@@ -118,25 +119,37 @@ async function placeEntry(quote) {
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
   const ltp = paiseToRupees(ltpPaise);
-  if (ltp < plan.public.high) { setState('WAITING_FOR_ENTRY', `${plan.entrySide} is ₹${ltp.toFixed(2)}; waiting for the ₹${plan.public.high.toFixed(2)} entry level.`); return; }
-  const rawLimit = ltp > plan.public.high ? ltp + 20 : plan.public.high;
-  if (rawLimit >= plan.public.targets[0]) {
-    setState('SKIPPED_LATE_ENTRY', 'Entry is at or above T1 after the GOLDM +20 late-entry allowance. No order was sent.');
-    plan = null;
+  if (ltp < plan.entryTrigger) { setState('WAITING_FOR_ENTRY', `${plan.entrySide} is ₹${ltp.toFixed(2)}; waiting for the ₹${plan.entryTrigger.toFixed(2)} entry level.`); return; }
+  const rawLimit = ltp > plan.entryTrigger ? ltp + 20 : plan.entryTrigger;
+  const nextTarget = plan.public.targets[plan.nextTargetIndex];
+  if (nextTarget == null || rawLimit >= nextTarget) {
+    if (plan.signal?.type === 'CONTINUATION' || plan.nextTargetIndex > 0) {
+      plan.awaitingContinuation = true;
+      plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
+      plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+      setState('WAITING_FOR_CONTINUATION', 'GOLDM continuation entry would be at/above the next target after the +₹20 allowance. Waiting for a fresh close above a higher target.');
+      return;
+    }
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = 0;
+    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+    setState('WAITING_FOR_CONTINUATION', 'Initial GOLDM entry was already at/above T1. Waiting for a fresh completed 5-minute close above a target before attempting one continuation trade.');
     return;
   }
-  if (plan.public.low >= ltp) {
+  if (plan.currentStop >= ltp) {
     setState('SKIPPED_INVALID_RISK', 'Current price is at or below the stop level. No order was sent.');
     plan = null;
     return;
   }
   const limit = roundToTick(rawLimit, plan.public.tickSize, 'up');
-  if (limit >= plan.public.targets[0]) {
-    setState('SKIPPED_LATE_ENTRY', 'Tick-size rounding would put the entry at or above T1. No order was sent.');
-    plan = null;
+  if (limit >= nextTarget) {
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
+    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+    setState('WAITING_FOR_CONTINUATION', 'Tick-size rounding would put the entry at/above the next target. Waiting for a fresh completed close above a higher target.');
     return;
   }
-  const estimatedTradeRisk = (limit - plan.public.low) * plan.qty * Number(plan.pair.priceMultiplier || 1);
+  const estimatedTradeRisk = (limit - plan.currentStop) * plan.qty * Number(plan.pair.priceMultiplier || 1);
   if (estimatedTradeRisk > Number(process.env.MAX_TRADE_RISK_INR || 500)) {
     setState('SKIPPED_RISK_LIMIT', `Estimated stop risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order was sent.`);
     plan = null;
@@ -163,6 +176,9 @@ async function placeEntry(quote) {
   const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
   plan.entryOrderIds = ids;
+  if (plan.signal?.type === 'CONTINUATION') plan.continuationUsed = true;
+  plan.awaitingContinuation = false;
+  plan.continuationMinTargetIndex = 0;
   setState('ENTRY_SUBMITTED', `SAHI accepted the GOLDM ${plan.entrySide} entry request at a maximum ₹${limit.toFixed(2)}. Waiting for fill confirmation.`, { lastEvent: { type: 'ENTRY_SUBMITTED', at: Date.now(), orderIds: ids } });
 }
 
@@ -174,7 +190,7 @@ async function syncEntry(orders) {
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
     plan.stopSubmitStarted = true;
-    const trigger = roundToTick(plan.public.low, plan.public.tickSize);
+    const trigger = roundToTick(plan.currentStop, plan.public.tickSize);
     if (trigger >= plan.entryPrice) {
       setState('PROTECTION_FAILED', 'Entry filled, but configured stop is not below the confirmed average entry. Verify and exit/protect this position in SAHI immediately.');
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM live position needs protection', message: 'Entry filled but the stop level is not valid relative to fill price.', action: 'Check the GOLDM position and place or confirm protection directly in SAHI.' });
@@ -206,8 +222,18 @@ async function syncEntry(orders) {
       return false;
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
-      setState('STOP_FILLED', 'SAHI reports the protective stop filled. Confirm the final position and fill in SAHI.');
-      plan = null;
+      if (!plan.continuationUsed && plan.nextTargetIndex < plan.public.targets.length && plan.nextTargetIndex > 0 && plan.currentStop > plan.entryPrice) {
+        plan.awaitingContinuation = true;
+        plan.continuationUsed = true;
+        plan.continuationMinTargetIndex = plan.nextTargetIndex;
+        plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0; plan.entryPrice = null;
+        plan.entryTrigger = null;
+        plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+        setState('WAITING_FOR_CONTINUATION', `GOLDM stop filled at the profit-protecting ₹${plan.currentStop.toFixed(2)} level. Watching for one fresh 5-minute continuation close above the next target.`);
+      } else {
+        setState('STOP_FILLED', 'SAHI reports the protective stop filled. Confirm the final position and fill in SAHI.');
+        plan = null;
+      }
       return false;
     }
   }
@@ -256,6 +282,7 @@ async function manageCompletedBars(candles, orders) {
       if (!plan.stopOrderId) throw new Error('Position has no broker stop ID while trailing.');
       await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-MKT', price: 0, trigger_price: rupeesToPaise(newStop), market_protection: -1 });
       plan.nextTargetIndex = confirmedTargetCount;
+      plan.currentStop = newStop;
       setState('STOP_TRAILED', `Completed 5-minute candle confirmed through T${plan.nextTargetIndex}. SAHI stop moved to ₹${newStop.toFixed(2)} for the next candle.`, { lastEvent: { type: 'STOP_TRAILED', at: Date.now(), target: plan.nextTargetIndex, stop: newStop } });
     }
     plan.managedCandle = bar.time;
@@ -291,6 +318,35 @@ async function tick() {
       sahi.quotes([plan.pair.ce.id, plan.pair.pe.id]),
       sahi.orders()
     ]);
+    if (plan.awaitingContinuation) {
+      const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
+      const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
+      const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
+      for (const time of times) {
+        const bar = plan.entrySide === 'CE' ? ceBars.get(time) : peBars.get(time);
+        plan.processedCandle = time;
+        if (!bar.volume) continue;
+        let crossed = -1;
+        for (let index = plan.continuationMinTargetIndex; index < plan.public.targets.length; index += 1) if (bar.close >= plan.public.targets[index]) crossed = index;
+        if (crossed < plan.continuationMinTargetIndex) continue;
+        const offset = 20;
+        if (crossed >= plan.public.targets.length - 1) {
+          setState('CONTINUATION_EXHAUSTED', 'A completed GOLDM candle reached the final configured target T5. No higher target is configured, so no continuation order was sent.');
+          plan = null;
+          return;
+        }
+        if (bar.close + offset >= plan.public.targets[crossed + 1]) continue;
+        plan.currentStop = crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1];
+        plan.entryTrigger = plan.public.targets[crossed];
+        plan.nextTargetIndex = crossed + 1;
+        plan.signal = { type: 'CONTINUATION', time, entrySide: plan.entrySide };
+        setState('CONTINUATION_CONFIRMED', `Completed 5-minute candle closed above T${crossed + 1}. Attempting one continuation entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}.`);
+        await placeEntry(quoteData[String(plan.entryInstrumentId)]);
+        return;
+      }
+      setState('WAITING_FOR_CONTINUATION', `Waiting for a completed GOLDM 5-minute close above T${plan.continuationMinTargetIndex + 1} before considering one continuation entry.`);
+      return;
+    }
     if (plan.entryOrderIds.length) {
       const keepGoing = await syncEntry(orders);
       if (!keepGoing || !plan) return;

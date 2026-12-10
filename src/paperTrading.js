@@ -41,7 +41,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   const events = [];
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
-  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; conservative stop-first handling when stop and target share a candle; contract price multiplier applied; no brokerage or taxes.' };
+  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; conservative stop-first handling when stop and target share a candle; contract price multiplier applied; no brokerage or taxes.' };
 
   let breakSide = null;
   let signalIndex = -1;
@@ -73,6 +73,8 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let manageFromIndex = signalIndex + 1;
   let entryPrice = null;
   let lateEntry = false;
+  let startingStop = levels.low;
+  let startingTargetIndex = 0;
   if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
@@ -94,75 +96,124 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       return result;
     }
   }
-  if (entryPrice >= levels.targets[0]) {
-    result.status = 'SKIPPED_LATE_ENTRY';
-    events.push({ timestamp: times[entryIndex], type: 'SKIP', message: 'Late-entry price was at or above T1; skipped to avoid buying after the first target.' });
-    return result;
-  }
-
-  let remainingLots = levels.lots;
-  let stop = levels.low;
-  let realized = 0;
-  let highestTarget = 0;
-  let closed = false;
   const qty = levels.lotSize;
   const pnlScale = qty * multiplier;
-  result.entry = { timestamp: times[entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry, initialStop: stop };
-  result.status = 'OPEN';
-  events.push({ timestamp: times[entryIndex], type: 'ENTRY', price: entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `Paper BUY ${entrySide} at ₹${entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
+  const findContinuation = (fromIndex, minTargetIndex) => {
+    for (let i = fromIndex; i < times.length; i += 1) {
+      const bar = entrySeries.get(times[i]);
+      if (!bar || bar.volume <= 0) continue;
+      let crossedTargetIndex = -1;
+      for (let index = minTargetIndex; index < levels.targets.length; index += 1) {
+        if (bar.close >= levels.targets[index]) crossedTargetIndex = index;
+      }
+      if (crossedTargetIndex < minTargetIndex) continue;
+      const price = money(bar.close + result.lateEntryOffset);
+      // A projected fill that jumps the next target needs a fresh candle close
+      // above that target; do not promote a price-only cross into a signal.
+      if (crossedTargetIndex >= levels.targets.length - 1 || price >= levels.targets[crossedTargetIndex + 1]) continue;
+      const stop = crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1];
+      if (price <= stop || price >= levels.targets[crossedTargetIndex + 1]) continue;
+      return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex };
+    }
+    return null;
+  };
 
-  for (let i = manageFromIndex; i < times.length && !closed; i += 1) {
-    const timestamp = times[i]; const bar = entrySeries.get(timestamp);
-    if (bar.volume <= 0) continue;
-    // A newly reached target only moves the stop after this candle closes above it.
-    // That stop is active from the next candle, where a real resting stop could trigger intrabar.
-    const stopHit = bar.open <= stop || bar.low <= stop;
-    if (stopHit) {
-      const fill = money(bar.open < stop ? bar.open : stop);
-      const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
-      realized += pnl;
-      events.push({ timestamp, type: highestTarget === 0 ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: highestTarget === 0 ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Previously confirmed trailing stop ₹${stop.toFixed(2)} was hit; simulated exit at ₹${fill.toFixed(2)}.` });
-      remainingLots = 0; result.exit = { timestamp, price: fill, reason: highestTarget === 0 ? 'INITIAL_STOP' : 'TRAILING_STOP' }; closed = true; break;
+  let continuationEntries = 0;
+  if (entryPrice >= levels.targets[0]) {
+    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_WAIT', price: entryPrice, message: 'Initial entry was already at/above T1. Waiting for a fresh completed 5-minute close above a target; the continuation entry will use the prior level as its stop.' });
+    const candidate = findContinuation(entryIndex + 1, 0);
+    if (!candidate) {
+      result.status = 'WAITING_FOR_CONTINUATION';
+      events.push({ type: 'INFO', message: 'No later completed candle confirmed a continuation entry with room to the next target.' });
+      return result;
     }
-    for (let targetIndex = highestTarget; targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
-      const target = levels.targets[targetIndex];
-      if (bar.close < target) {
-        const fill = money(bar.close);
-        const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
+    entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
+    startingStop = candidate.stop; startingTargetIndex = candidate.targetIndex; lateEntry = true; continuationEntries = 1;
+    events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.crossedTargetIndex + 1}; continuation entry targets the next level with stop at ₹${startingStop.toFixed(2)}.` });
+  }
+
+  let cumulativePnl = 0;
+  let current = { entryIndex, manageFromIndex, entryPrice, stop: startingStop, targetIndex: startingTargetIndex, lateEntry, continuation: continuationEntries > 0 };
+  let lastLeg = null;
+  result.trades = [];
+  while (current) {
+    let remainingLots = levels.lots;
+    let stop = current.stop;
+    let highestTarget = current.targetIndex;
+    let realized = 0;
+    let closed = false;
+    const trade = { entry: { timestamp: times[current.entryIndex], price: current.entryPrice, stop, targetStart: highestTarget + 1, continuation: current.continuation }, exit: null, grossPnl: 0 };
+    result.trades.push(trade);
+    if (!result.entry) {
+      result.entry = { timestamp: times[current.entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry: current.lateEntry, initialStop: stop };
+    }
+    events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
+    let exitIndex = -1;
+    for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
+      const timestamp = times[i]; const bar = entrySeries.get(timestamp);
+      if (bar.volume <= 0) continue;
+      const stopHit = bar.open <= stop || bar.low <= stop;
+      if (stopHit) {
+        const fill = money(bar.open < stop ? bar.open : stop);
+        const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
         realized += pnl;
-        events.push({ timestamp, type: 'TARGET_REJECTION_EXIT', target: targetIndex + 1, price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Price touched T${targetIndex + 1} but the completed candle closed below it; exited remaining position at the close ₹${fill.toFixed(2)} instead of moving the stop on a wick.` });
-        remainingLots = 0; result.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION' }; closed = true; break;
+        const reason = current.continuation || highestTarget > current.targetIndex ? 'TRAILING_STOP' : 'INITIAL_STOP';
+        events.push({ timestamp, type: reason === 'INITIAL_STOP' ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: reason === 'INITIAL_STOP' ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Previously confirmed trailing stop ₹${stop.toFixed(2)} was hit; simulated exit at ₹${fill.toFixed(2)}.` });
+        remainingLots = 0; trade.exit = { timestamp, price: fill, reason }; exitIndex = i; closed = true; break;
       }
-      highestTarget = targetIndex + 1;
-      const canBook = targetIndex < 4 && remainingLots > 1;
-      if (canBook) {
-        const pnl = money((target - entryPrice) * pnlScale);
-        realized += pnl; remainingLots -= 1;
-        events.push({ timestamp, type: 'TARGET_BOOK', target: targetIndex + 1, price: target, lots: 1, quantity: qty, pnl, message: `T${targetIndex + 1} reached; booked one lot at ₹${target.toFixed(2)}.` });
-      } else {
-        events.push({ timestamp, type: 'TARGET_TRAIL', target: targetIndex + 1, price: target, lots: remainingLots, quantity: remainingLots * qty, message: `T${targetIndex + 1} reached; remaining position stop is being trailed.` });
+      for (let targetIndex = highestTarget; targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
+        const target = levels.targets[targetIndex];
+        if (bar.close < target) {
+          const fill = money(bar.close);
+          const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
+          realized += pnl;
+          events.push({ timestamp, type: 'TARGET_REJECTION_EXIT', target: targetIndex + 1, price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Price touched T${targetIndex + 1} but the completed candle closed below it; exited remaining position at the close ₹${fill.toFixed(2)} instead of moving the stop on a wick.` });
+          remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION' }; exitIndex = i; closed = true; break;
+        }
+        highestTarget = targetIndex + 1;
+        const canBook = targetIndex < 4 && remainingLots > 1;
+        if (canBook) {
+          const pnl = money((target - current.entryPrice) * pnlScale);
+          realized += pnl; remainingLots -= 1;
+          events.push({ timestamp, type: 'TARGET_BOOK', target: targetIndex + 1, price: target, lots: 1, quantity: qty, pnl, message: `T${targetIndex + 1} reached; booked one lot at ₹${target.toFixed(2)}.` });
+        } else {
+          events.push({ timestamp, type: 'TARGET_TRAIL', target: targetIndex + 1, price: target, lots: remainingLots, quantity: remainingLots * qty, message: `T${targetIndex + 1} reached; remaining position stop is being trailed.` });
+        }
+        if (targetIndex === 4) {
+          const pnl = money((target - current.entryPrice) * remainingLots * pnlScale);
+          realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
+          remainingLots = 0; trade.exit = { timestamp, price: target, reason: 'T5' }; exitIndex = i; closed = true; break;
+        }
+        stop = target;
+        events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to T${targetIndex + 1} ₹${stop.toFixed(2)} for subsequent candles.` });
       }
-      if (targetIndex === 4) {
-        const pnl = money((target - entryPrice) * remainingLots * pnlScale);
-        realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
-        remainingLots = 0; result.exit = { timestamp, price: target, reason: 'T5' }; closed = true; break;
-      }
-      // Lock the target just confirmed. This stop becomes active only on the next candle,
-      // never retroactively inside the candle that confirmed the target.
-      stop = target;
-      events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to T${targetIndex + 1} ₹${stop.toFixed(2)} for subsequent candles.` });
     }
+    if (finalize && !closed && remainingLots > 0) {
+      const lastTime = times[times.length - 1]; const lastBar = entrySeries.get(lastTime);
+      const fill = lastBar.close;
+      const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
+      realized += pnl; events.push({ timestamp: lastTime, type: 'SESSION_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Session ended; closed remaining paper position at last candle close ₹${fill.toFixed(2)}.` });
+      trade.exit = { timestamp: lastTime, price: fill, reason: 'SESSION_END' }; exitIndex = times.length - 1;
+    }
+    trade.grossPnl = money(realized);
+    cumulativePnl += realized;
+    lastLeg = { trade, remainingLots, highestTarget, stop, exitIndex };
+    result.exit = trade.exit;
+    result.remainingLots = remainingLots;
+    // One additional continuation is allowed after the initial stop has already
+    // locked a target profit. Loss exits and target-rejection exits never re-enter.
+    if (continuationEntries === 0 && trade.exit?.reason === 'TRAILING_STOP' && lastLeg.highestTarget > 0 && exitIndex >= 0) {
+      const candidate = findContinuation(exitIndex + 1, highestTarget);
+      if (candidate) {
+        continuationEntries += 1;
+        events.push({ timestamp: times[candidate.index], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `After profit was protected at ₹${stop.toFixed(2)}, a fresh completed candle confirmed above T${candidate.crossedTargetIndex + 1}; continuation targets the next level.` });
+        current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true };
+      } else current = null;
+    } else current = null;
   }
-  if (finalize && !closed && remainingLots > 0) {
-    const lastTime = times[times.length - 1]; const lastBar = entrySeries.get(lastTime);
-    const fill = lastBar.close;
-    const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
-    realized += pnl; events.push({ timestamp: lastTime, type: 'SESSION_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Session ended; closed remaining paper position at last candle close ₹${fill.toFixed(2)}.` });
-    result.exit = { timestamp: lastTime, price: fill, reason: 'SESSION_END' };
-  }
-  result.grossPnl = money(realized);
-  result.status = result.exit?.reason === 'T5' ? 'TARGET_5' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
-  result.remainingLots = remainingLots;
+  result.grossPnl = money(cumulativePnl);
+  if (result.entry) result.status = result.exit?.reason === 'T5' ? 'TARGET_5' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
+  if (!result.entry) result.remainingLots = 0;
   return result;
 }
 
