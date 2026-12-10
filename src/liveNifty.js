@@ -36,15 +36,18 @@ function setState(state, message, details = {}) {
 }
 
 function keyMatches(candidate) {
-  const expected = process.env.LIVE_ORDER_ARM_KEY || '';
-  const supplied = String(candidate || '');
-  if (!expected || supplied.length !== expected.length) return false;
-  return require('node:crypto').timingSafeEqual(Buffer.from(supplied), Buffer.from(expected));
+  const expected = String(process.env.LIVE_ORDER_ARM_KEY || '').trim();
+  const supplied = String(candidate || '').trim();
+  const expectedBytes = Buffer.from(expected);
+  const suppliedBytes = Buffer.from(supplied);
+  if (!expectedBytes.length || suppliedBytes.length !== expectedBytes.length) return false;
+  return require('node:crypto').timingSafeEqual(suppliedBytes, expectedBytes);
 }
 
 async function arm(input, key) {
   if (process.env.LIVE_ORDERS_ENABLED !== 'true') throw new Error('Live order placement is disabled on the backend. Set LIVE_ORDERS_ENABLED=true after reviewing the live-order settings.');
-  if (!process.env.LIVE_ORDER_ARM_KEY) throw new Error('Set a private LIVE_ORDER_ARM_KEY on the backend before arming a live plan.');
+  if (!String(process.env.LIVE_ORDER_ARM_KEY || '').trim()) throw new Error('Set a private LIVE_ORDER_ARM_KEY on the backend before arming a live plan.');
+  if (!String(key || '').trim()) throw new Error('The backend did not receive the X-Live-Order-Key header. Check the frontend request and API proxy configuration.');
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
   if (plan) throw new Error('A NIFTY live plan is already armed. Disarm it before creating another.');
   if (!sahi.configured()) throw new Error('SAHI credentials are not configured.');
@@ -74,6 +77,7 @@ async function arm(input, key) {
 }
 
 async function disarm(key) {
+  if (!String(key || '').trim()) throw new Error('The backend did not receive the X-Live-Order-Key header. Check the frontend request and API proxy configuration.');
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
   if (!plan) return status();
   if (plan.paused && plan.signal && !plan.entryOrderIds.length) throw new Error('Execution paused after an uncertain broker response. Check SAHI orders and positions first; restart the backend only after reconciling them.');
