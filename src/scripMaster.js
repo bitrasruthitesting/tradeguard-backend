@@ -187,15 +187,16 @@ async function goldMiniFutureForDate(expiry, date = tradingDayIST()) {
   if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
   const optionExpiry = toIsoDate(expiry);
   if (!validDate(optionExpiry)) return { instrumentId: null, archived: true, error: 'Choose a valid GOLDM option expiry.' };
-  const month = optionExpiry.slice(0, 7);
+  const optionExpiryTime = Date.parse(`${optionExpiry}T00:00:00Z`);
   const futures = catalog.instruments.filter(item => item.segment === 'MCX'
     && item.underlying.toUpperCase() === 'GOLDM'
     && item.instrumentType.toUpperCase() === 'FUTBLN')
     .map(item => ({ ...item, expiry: toIsoDate(item.expiryRaw) }))
-    .filter(item => validDate(item.expiry) && item.expiry.slice(0, 7) === month)
-    .sort((a, b) => Math.abs(Date.parse(`${a.expiry}T00:00:00Z`) - Date.parse(`${optionExpiry}T00:00:00Z`))
-      - Math.abs(Date.parse(`${b.expiry}T00:00:00Z`) - Date.parse(`${optionExpiry}T00:00:00Z`)));
-  if (!futures.length) return { instrumentId: null, archived: true, error: `No GOLDM futures contract for ${month} exists in the selected date’s SAHI scrip master.` };
+    .filter(item => validDate(item.expiry))
+    .map(item => ({ ...item, expiryTime: Date.parse(`${item.expiry}T00:00:00Z`) }))
+    .filter(item => item.expiryTime >= optionExpiryTime && item.expiryTime - optionExpiryTime <= 45 * 24 * 60 * 60 * 1000)
+    .sort((a, b) => a.expiryTime - b.expiryTime);
+  if (!futures.length) return { instrumentId: null, archived: true, error: `No GOLDM futures contract expiring within 45 days after the ${optionExpiry} option expiry exists in the selected date’s SAHI scrip master.` };
   return { instrumentId: futures[0].id, symbol: futures[0].symbol, expiry: futures[0].expiry, archived: true, error: null };
 }
 
