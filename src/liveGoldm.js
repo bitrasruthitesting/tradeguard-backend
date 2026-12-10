@@ -5,7 +5,8 @@ const guardian = require('./guardian');
 const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const IST = 'Asia/Kolkata';
-const sessionCloseMinutes = () => { const [hour, minute] = String(process.env.SAHI_GOLDM_SESSION_CLOSE || '23:55').split(':').map(Number); return (hour * 60) + minute; };
+const GOLDM_CLOSE_MINUTES = 23 * 60;
+const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
 let plan = null;
 let busy = false;
 let latest = { state: 'DISARMED', message: 'No live GOLDM plan is armed.' };
@@ -60,7 +61,6 @@ async function arm(input, key) {
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
   if (plan) throw new Error('A GOLDM live plan is already armed. Disarm it before creating another.');
   if (!sahi.configured()) throw new Error('SAHI credentials are not configured.');
-  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(String(process.env.SAHI_GOLDM_SESSION_CLOSE || '23:55'))) throw new Error('SAHI_GOLDM_SESSION_CLOSE must use 24-hour HH:MM format, for example 23:55.');
   const date = isoToday();
   const levels = paperTrading.validate({ ...input, date });
   if (levels.lots > Number(process.env.MAX_LOTS_GOLDM || 1)) throw new Error(`Lots exceed MAX_LOTS_GOLD (Gold Mini cap: ${process.env.MAX_LOTS_GOLD || 1}).`);
@@ -79,7 +79,7 @@ async function arm(input, key) {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, qty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: null, stopSubmitStarted: false, signal: null,
     entrySide: null, entrySymbol: null, entryInstrumentId: null, entryPrice: null,
-    entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationUsed: false,
+    entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
@@ -116,6 +116,31 @@ async function disarm(key) {
 }
 
 async function findEntryOrder(orders) { return orders.find(order => plan.entryOrderIds.includes(String(order.order_id))); }
+
+function finishOrContinueAfterExit(reason, exitAverage) {
+  plan.exitPending = false;
+  plan.exitOrderIds = [];
+  const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
+  const bounded = plan.continuationEntries < plan.public.targets.length - 1;
+  if (exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = plan.nextTargetIndex;
+    plan.lastContinuationCloseTargetIndex = -1;
+    plan.entryOrderIds = [];
+    plan.stopOrderId = null;
+    plan.stopSubmitStarted = false;
+    plan.fillQty = 0;
+    plan.entryPrice = null;
+    plan.entryTrigger = null;
+    plan.signal = { type: 'CONTINUATION' };
+    plan.processedCandle = latestClosedCandleCursor();
+    setState('WAITING_FOR_CONTINUATION', `${reason}; SAHI confirmed a profitable exit at ₹${exitAverage.toFixed(2)}. Checking the latest completed candle and live quote for a risk-limited re-entry at the next target.`);
+    return;
+  }
+  plan.noMoreEntries = true;
+  setState('POSITION_CLOSED', `${reason}; no new entry will be sent because the confirmed exit did not leave a profitable, risk-eligible continuation setup. Plan remains armed until manual disarm or market close.`);
+}
+
 async function placeEntry(quote) {
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
@@ -127,33 +152,37 @@ async function placeEntry(quote) {
     if (plan.signal?.type === 'CONTINUATION' || plan.nextTargetIndex > 0) {
       plan.awaitingContinuation = true;
       plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
-      plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+      plan.processedCandle = latestClosedCandleCursor();
       setState('WAITING_FOR_CONTINUATION', 'GOLDM continuation entry would be at/above the next target after the +₹20 allowance. Waiting for a fresh close above a higher target.');
       return;
     }
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = 0;
-    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
-    setState('WAITING_FOR_CONTINUATION', 'Initial GOLDM entry was already at/above T1. Waiting for a fresh completed 5-minute close above a target before attempting one continuation trade.');
+    plan.processedCandle = latestClosedCandleCursor();
+    setState('WAITING_FOR_CONTINUATION', 'Initial GOLDM entry was already at/above T1. Checking the latest completed 5-minute candle and live quote before any risk-checked continuation entry.');
     return;
   }
   if (plan.currentStop >= ltp) {
-    setState('SKIPPED_INVALID_RISK', 'Current price is at or below the stop level. No order was sent.');
-    plan = null;
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
+    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+    setState('WAITING_FOR_CONTINUATION', 'Live price is at/below the protective stop reference; no entry sent. Waiting for a fresh completed candle and rechecking risk.');
     return;
   }
   const limit = roundToTick(rawLimit, plan.public.tickSize, 'up');
   if (limit >= nextTarget) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
-    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+    plan.processedCandle = latestClosedCandleCursor();
     setState('WAITING_FOR_CONTINUATION', 'Tick-size rounding would put the entry at/above the next target. Waiting for a fresh completed close above a higher target.');
     return;
   }
   const estimatedTradeRisk = (limit - plan.currentStop) * plan.qty * Number(plan.pair.priceMultiplier || 1);
   if (estimatedTradeRisk > Number(process.env.MAX_TRADE_RISK_INR || 500)) {
-    setState('SKIPPED_RISK_LIMIT', `Estimated stop risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order was sent.`);
-    plan = null;
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
+    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+    setState('WAITING_FOR_CONTINUATION', `Estimated GOLDM risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order sent; waiting for a fresh candle and safer entry window.`);
     return;
   }
   const positions = await sahi.positions();
@@ -169,15 +198,15 @@ async function placeEntry(quote) {
     }
   }
   if (dailyPnl <= -Number(process.env.MAX_DAILY_LOSS_INR || 1000)) {
-    setState('SKIPPED_DAILY_LOSS', `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}; MAX_DAILY_LOSS_INR is reached. No order was sent.`);
-    plan = null;
+    plan.noMoreEntries = true;
+    setState('DAILY_RISK_LOCK', `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}; MAX_DAILY_LOSS_INR is reached. No further entries will be sent; plan remains armed until manual disarm or market close.`);
     return;
   }
   const response = await sahi.placeOrder({ exchange_segment: 'MCX', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'LMT', product: plan.public.product, validity: 'IOC', price: rupeesToPaise(limit) });
   const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
   plan.entryOrderIds = ids;
-  if (plan.signal?.type === 'CONTINUATION') plan.continuationUsed = true;
+  if (plan.signal?.type === 'CONTINUATION') plan.continuationEntries += 1;
   plan.awaitingContinuation = false;
   plan.continuationMinTargetIndex = 0;
   setState('ENTRY_SUBMITTED', `SAHI accepted the GOLDM ${plan.entrySide} entry request at a maximum ₹${limit.toFixed(2)}. Waiting for fill confirmation.`, { lastEvent: { type: 'ENTRY_SUBMITTED', at: Date.now(), orderIds: ids } });
@@ -213,7 +242,7 @@ async function syncEntry(orders) {
   }
   if (['REJECTED', 'CANCELLED'].includes(normalizeStatus(entry)) && filled === 0) {
     setState('ENTRY_NOT_FILLED', `SAHI entry ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. Plan stopped; no automatic retry.`);
-    plan = null;
+    plan.noMoreEntries = true;
     return false;
   }
   if (plan.stopOrderId) {
@@ -224,17 +253,17 @@ async function syncEntry(orders) {
       return false;
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
-      if (!plan.continuationUsed && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && plan.currentStop > plan.entryPrice) {
+      const stopFillAverage = paiseToRupees(Number(stop.avg_price || 0));
+      if (plan.continuationEntries < plan.public.targets.length - 1 && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && stopFillAverage > plan.entryPrice) {
         plan.awaitingContinuation = true;
-        plan.continuationUsed = true;
         plan.continuationMinTargetIndex = plan.nextTargetIndex;
         plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0; plan.entryPrice = null;
         plan.entryTrigger = null;
-        plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
-        setState('WAITING_FOR_CONTINUATION', `GOLDM stop filled at the profit-protecting ₹${plan.currentStop.toFixed(2)} level. Watching for one fresh 5-minute continuation close above the next target.`);
+        plan.processedCandle = latestClosedCandleCursor();
+        setState('WAITING_FOR_CONTINUATION', `GOLDM stop filled at the profit-protecting ₹${plan.currentStop.toFixed(2)} level. Checking the latest completed candle and live price for a risk-checked continuation entry.`);
       } else {
-        setState('STOP_FILLED', 'SAHI reports the protective stop filled. Confirm the final position and fill in SAHI.');
-        plan = null;
+        setState('STOP_FILLED', `SAHI reports the protective stop filled at ₹${stopFillAverage.toFixed(2)}. No further entry: the fill was not confirmed as profitable or no higher target remains.`);
+        plan.noMoreEntries = true;
       }
       return false;
     }
@@ -262,11 +291,12 @@ async function closePosition(reason, orders) {
   }
   if (!currentPosition) {
     setState('POSITION_CLOSED', 'SAHI shows no open long position after stop cancellation. Confirm the stop fill and final P&L in SAHI.');
-    plan = null;
+    plan.noMoreEntries = true;
     return;
   }
   const exitQty = Number(currentPosition.net_qty);
   let result = null;
+  let exitAverage = 0;
   let submitError = null;
   let orderAttempted = false;
   try {
@@ -299,6 +329,7 @@ async function closePosition(reason, orders) {
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM limit exit is not reconciled', message: 'The submitted exit order is missing from the latest broker order snapshot.', action: 'Check the GOLDM order book and position in SAHI immediately.' });
       return;
     }
+    exitAverage = paiseToRupees(Number(exitOrder.avg_price || 0));
     if (activeOrder(exitOrder)) {
       await sahi.cancelOrder(exitOrder.order_id);
       exitOrders = await sahi.orders();
@@ -320,8 +351,7 @@ async function closePosition(reason, orders) {
     return;
   }
   if (!remaining) {
-    setState('POSITION_CLOSED', `${reason}; SAHI reports no remaining open position. Confirm the LMT exit fill and realized P&L in SAHI.`, { lastEvent: { type: 'EXIT_SUBMITTED', at: Date.now(), orderIds: plan.exitOrderIds } });
-    plan = null;
+    finishOrContinueAfterExit(reason, exitAverage);
     return;
   }
   try {
@@ -335,7 +365,8 @@ async function closePosition(reason, orders) {
     if (!stop || !activeOrder(stop)) throw new Error('SAHI did not confirm the replacement stop as active.');
     plan.stopOrderId = stopId;
     plan.fillQty = remainingQty;
-    setState('EXIT_PENDING', `${reason}; the LMT exit ${submitError ? `was not confirmed (${submitError.message})` : 'may have partially filled or remained unfilled'}. The remaining ${remainingQty} units are protected by a confirmed SL-LMT at ₹${plan.currentStop.toFixed(2)}. Check SAHI; no duplicate exit will be sent.`, { lastEvent: { type: 'EXIT_LIMIT_RECONCILED', at: Date.now(), orderIds: plan.exitOrderIds, stopOrderId: stopId } });
+    plan.exitPending = false;
+    setState('POSITION_PROTECTED', `${reason}; the LMT exit ${submitError ? `was not confirmed (${submitError.message})` : 'may have partially filled or remained unfilled'}. Remaining ${remainingQty} units are protected by a confirmed SL-LMT at ₹${plan.currentStop.toFixed(2)}.`, { lastEvent: { type: 'EXIT_LIMIT_RECONCILED', at: Date.now(), orderIds: plan.exitOrderIds, stopOrderId: stopId } });
   } catch (error) {
     plan.paused = true;
     setState('PROTECTION_FAILED', `The LMT exit left ${Number(remaining.net_qty)} units open, but replacement SL-LMT protection failed: ${error.message}. Protect or exit the position in SAHI immediately.`);
@@ -349,12 +380,14 @@ async function manageCompletedBars(candles, orders) {
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     if (nextTarget == null) return;
     if (bar.high >= nextTarget && bar.close < nextTarget) {
+      plan.managedCandle = bar.time;
       await closePosition(`T${plan.nextTargetIndex + 1} was touched but the completed candle closed below it`, orders);
       return;
     }
     let confirmedTargetCount = plan.nextTargetIndex;
     while (confirmedTargetCount < plan.public.targets.length && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
     if (confirmedTargetCount === plan.public.targets.length) {
+      plan.managedCandle = bar.time;
       await closePosition('Completed candle confirmed T Final', orders);
       return;
     }
@@ -372,7 +405,7 @@ async function manageCompletedBars(candles, orders) {
 }
 
 async function tick() {
-  if (!plan || plan.paused || busy || (process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' || process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true')) return;
+  if (!plan || busy) return;
   busy = true;
   try {
     const today = isoToday();
@@ -380,16 +413,24 @@ async function tick() {
     const now = new Date();
     const timeParts = new Intl.DateTimeFormat('en-GB', { timeZone: IST, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now).split(':').map(Number);
     const minuteOfDay = timeParts[0] * 60 + timeParts[1];
-    if (minuteOfDay < 9 * 60) return;
-    if (!plan.entryOrderIds.length && minuteOfDay >= sessionCloseMinutes() - 5) {
-      setState('SESSION_CLOSED', 'No GOLDM entry will be started in the final five minutes of the configured MCX session.');
+    if (minuteOfDay >= GOLDM_CLOSE_MINUTES) {
+      if (plan.fillQty > 0 && !plan.exitPending) guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM plan stopped at market close', message: 'The live monitor reached 11:00 pm IST with a filled position recorded. Monitoring has stopped; verify the position and protective orders in SAHI.', action: 'Check the GOLDM position and orders in SAHI before the next session.' });
+      setState('SESSION_CLOSED', 'GOLDM market close (11:00 pm IST). Plan disarmed and SAHI monitoring calls stopped.');
       plan = null;
       return;
     }
+    if (plan.paused || process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' || process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true') return;
+    if (minuteOfDay < 9 * 60) return;
+    if (!plan.entryOrderIds.length && minuteOfDay >= GOLDM_CLOSE_MINUTES - 5) {
+      plan.noMoreEntries = true;
+      setState('SESSION_CLOSING', 'No new GOLDM entry will be started after 10:55 pm IST. The plan remains armed until the hard 11:00 pm close.');
+      return;
+    }
+    if (plan.noMoreEntries) return;
     if (plan.exitPending) {
       const positions = await sahi.positions();
       const open = positions.find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) !== 0);
-      if (!open) { setState('POSITION_CLOSED', 'SAHI no longer reports an open position. Confirm the exit fill and realized P&L in SAHI.'); plan = null; }
+      if (!open) { setState('POSITION_CLOSED', 'SAHI no longer reports an open position. Confirm the exit fill and realized P&L in SAHI.'); plan.noMoreEntries = true; }
       else setState('EXIT_PENDING', 'Exit request was sent. The position is still open; check SAHI and do not submit a duplicate exit.');
       return;
     }
@@ -410,11 +451,12 @@ async function tick() {
         if (!bar.volume) continue;
         let crossed = -1;
         for (let index = plan.continuationMinTargetIndex; index < plan.public.targets.length; index += 1) if (bar.close >= plan.public.targets[index]) crossed = index;
+        plan.lastContinuationCloseTargetIndex = crossed;
         if (crossed < plan.continuationMinTargetIndex) continue;
         const offset = 20;
         if (crossed >= plan.public.targets.length - 1) {
-          setState('CONTINUATION_EXHAUSTED', 'A completed GOLDM candle reached T Final. No higher target is configured, so no continuation order was sent.');
-          plan = null;
+          setState('CONTINUATION_EXHAUSTED', 'A completed GOLDM candle reached T Final. No higher target is configured, so no continuation order will be sent. Plan remains armed until manual disarm or market close.');
+          plan.noMoreEntries = true;
           return;
         }
         if (bar.close + offset >= plan.public.targets[crossed + 1]) continue;
@@ -426,7 +468,10 @@ async function tick() {
         await placeEntry(quoteData[String(plan.entryInstrumentId)]);
         return;
       }
-      setState('WAITING_FOR_CONTINUATION', `Waiting for a completed GOLDM 5-minute close above T${plan.continuationMinTargetIndex + 1} before considering one continuation entry.`);
+      const observed = plan.lastContinuationCloseTargetIndex;
+      setState('WAITING_FOR_CONTINUATION', observed >= plan.continuationMinTargetIndex
+        ? `Latest completed GOLDM candle closed above T${observed + 1}, but the live entry allowance leaves insufficient room before T${observed + 2}. No order sent; waiting for a fresh higher-target close and rechecking live risk.`
+        : `Waiting for a completed GOLDM 5-minute close above T${plan.continuationMinTargetIndex + 1}; the most recent candle has not qualified for a continuation entry.`);
       return;
     }
     if (plan.entryOrderIds.length) {
@@ -437,7 +482,7 @@ async function tick() {
         if (!position) { setState('POSITION_RECONCILIATION', 'Entry/stop orders were submitted but the open position is not visible. Check SAHI order and position screens.'); return; }
         const stop = orders.find(order => String(order.order_id) === plan.stopOrderId);
         if (!stop || !activeOrder(stop)) { setState('PROTECTION_UNCONFIRMED', 'The position is open but SAHI has not confirmed an active protective stop. Check SAHI immediately.'); guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM stop is not confirmed', message: 'A live GOLDM position does not have a confirmed active stop in the latest order snapshot.', action: 'Check the broker position and place/confirm its stop directly in SAHI.' }); return; }
-        if (minuteOfDay >= sessionCloseMinutes() - 5) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
+        if (minuteOfDay >= GOLDM_CLOSE_MINUTES - 5) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
         else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       }
       return;
@@ -450,7 +495,7 @@ async function tick() {
       const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
       const peBreak = peBar.volume > 0 && peBar.high < plan.public.low;
       plan.processedCandle = time;
-      if (ceBreak && peBreak) { setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low. No trade was placed; the plan has been disarmed.'); plan = null; return; }
+      if (ceBreak && peBreak) { setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low. No trade was placed; no further entries will be sent. Plan remains armed until manual disarm or market close.'); plan.noMoreEntries = true; return; }
       if (ceBreak || peBreak) {
         const breakSide = ceBreak ? 'CE' : 'PE';
         plan.signal = { time, breakSide };
