@@ -49,8 +49,10 @@ async function poll() {
   try {
     const now = Date.now();
     const jobs = [
-      ['positions', Number(process.env.POLL_POSITIONS_MS || 5000), refreshPositions],
-      ['orders', Number(process.env.POLL_ORDERS_MS || 3000), refreshOrders],
+      // SAHI allows 10,000 reads per day for each of these endpoints. Clamp
+      // shorter VPS settings so an always-on process cannot exhaust that quota.
+      ['positions', Math.max(15000, Number(process.env.POLL_POSITIONS_MS || 15000)), refreshPositions],
+      ['orders', Math.max(15000, Number(process.env.POLL_ORDERS_MS || 15000)), refreshOrders],
       ['quotes', Number(process.env.POLL_QUOTES_MS || 10000), refreshQuotes]
     ];
     for (const [name, interval, job] of jobs) {

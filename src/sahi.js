@@ -14,6 +14,19 @@ let quoteNextAt = 0;
 let quoteBackoffUntil = 0;
 let quoteQueue = Promise.resolve();
 const quoteCache = new Map();
+const readLimits = {
+  // Guard every code path (dashboard and strategy) against daily as well as
+  // burst limits; see the per-endpoint 10k/day budget in SAHI's API docs.
+  // 12s allows at most 7,200 calls per rolling 24h per endpoint from this
+  // process, leaving margin under SAHI's 10,000/day budget for other clients.
+  orders: { minIntervalMs: 12000 },
+  positions: { minIntervalMs: 12000 },
+  quotes: { minIntervalMs: 1100 },
+  candles: { minIntervalMs: 600 },
+  optionchain: { minIntervalMs: 1100 },
+  expiries: { minIntervalMs: 1250 }
+};
+const readQueues = new Map(Object.entries(readLimits).map(([name, settings]) => [name, { ...settings, nextAt: 0, blockedUntil: 0, queue: Promise.resolve() }]));
 
 function currentTotp(secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -48,6 +61,49 @@ async function jsonRequest(url, options = {}) {
     }
     throw error;
   }
+
+function rateLimitError(retryAfterMs) {
+  const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000));
+  const error = new Error(`SAHI rate limit exceeded; this endpoint is paused for ${seconds}s before retry.`);
+  error.status = 429;
+  error.retryAfterMs = retryAfterMs;
+  return error;
+}
+
+function readBucket(path) {
+  if (path === '/orders' || path.startsWith('/orders/')) return 'orders';
+  if (path === '/positions') return 'positions';
+  if (path.startsWith('/marketdata/quotes') || path.startsWith('/marketdata/ltp')) return 'quotes';
+  if (path.startsWith('/marketdata/candles')) return 'candles';
+  if (path.startsWith('/marketdata/optionchain/expiries')) return 'expiries';
+  if (path.startsWith('/marketdata/optionchain')) return 'optionchain';
+  return null;
+}
+
+function scheduleRead(bucketName, operation) {
+  const bucket = readQueues.get(bucketName);
+  if (!bucket) return operation();
+  const run = bucket.queue.then(async () => {
+    const now = Date.now();
+    if (now < bucket.blockedUntil) throw rateLimitError(bucket.blockedUntil - now);
+    const waitMs = bucket.nextAt - now;
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+    const sendAt = Date.now();
+    if (sendAt < bucket.blockedUntil) throw rateLimitError(bucket.blockedUntil - sendAt);
+    bucket.nextAt = sendAt + bucket.minIntervalMs;
+    try { return await operation(); }
+    catch (error) {
+      if (error.status === 429) {
+        const retryAfterMs = Math.max(error.retryAfterMs || 0, bucket.minIntervalMs, 1000);
+        bucket.blockedUntil = Date.now() + retryAfterMs;
+        throw rateLimitError(retryAfterMs);
+      }
+      throw error;
+    }
+  });
+  bucket.queue = run.catch(() => {});
+  return run;
+}
   return body;
 }
 
@@ -80,11 +136,13 @@ async function request(method, path, payload = null, { write = false } = {}) {
     if (payload != null) headers['content-type'] = 'application/json';
     return jsonRequest(`${env.SAHI_API_BASE_URL.replace(/\/$/, '')}/v1${path}`, { method, headers, ...(payload == null ? {} : { body: JSON.stringify(payload) }) });
   };
-  try { return await call(); }
+  const bucket = method === 'GET' ? readBucket(path) : null;
+  const invoke = () => bucket ? scheduleRead(bucket, call) : call();
+  try { return await invoke(); }
   catch (error) {
     if (error.status !== 401 || error.authError) throw error;
     tokenCache.delete(['orders.read', 'positions.read', 'marketdata.read', ...(write ? ['orders.write'] : [])].join(' '));
-    return call();
+    return invoke();
   }
 }
 
