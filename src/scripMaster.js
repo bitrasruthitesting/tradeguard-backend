@@ -182,4 +182,21 @@ async function niftyIndexForDate(date = tradingDayIST()) {
   return { instrumentId: index?.id || null, archived: true, error: index ? null : 'NIFTY 50 index instrument is missing from this date’s SAHI scrip master.' };
 }
 
-module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, optionPair: optionPairForDate, optionPairs, niftyIndexForDate, archiveScripMaster };
+async function goldMiniFutureForDate(expiry, date = tradingDayIST()) {
+  const catalog = await instrumentsForDate(date);
+  if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
+  const optionExpiry = toIsoDate(expiry);
+  if (!validDate(optionExpiry)) return { instrumentId: null, archived: true, error: 'Choose a valid GOLDM option expiry.' };
+  const month = optionExpiry.slice(0, 7);
+  const futures = catalog.instruments.filter(item => item.segment === 'MCX'
+    && item.underlying.toUpperCase() === 'GOLDM'
+    && item.instrumentType.toUpperCase() === 'FUTBLN')
+    .map(item => ({ ...item, expiry: toIsoDate(item.expiryRaw) }))
+    .filter(item => validDate(item.expiry) && item.expiry.slice(0, 7) === month)
+    .sort((a, b) => Math.abs(Date.parse(`${a.expiry}T00:00:00Z`) - Date.parse(`${optionExpiry}T00:00:00Z`))
+      - Math.abs(Date.parse(`${b.expiry}T00:00:00Z`) - Date.parse(`${optionExpiry}T00:00:00Z`)));
+  if (!futures.length) return { instrumentId: null, archived: true, error: `No GOLDM futures contract for ${month} exists in the selected date’s SAHI scrip master.` };
+  return { instrumentId: futures[0].id, symbol: futures[0].symbol, expiry: futures[0].expiry, archived: true, error: null };
+}
+
+module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, optionPair: optionPairForDate, optionPairs, niftyIndexForDate, goldMiniFutureForDate, archiveScripMaster };

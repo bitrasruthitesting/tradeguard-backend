@@ -108,7 +108,19 @@ app.get('/api/paper/contracts', async (req, res) => {
         spotReference = { price: first[4] / 100, timestamp: first[0] + 5 * 60_000 };
       } catch (error) { spotMessage = error.message; }
     } else if (underlying === 'NIFTY' && catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s NIFTY spot candle.';
-    else if (catalog.archived) spotMessage = `Showing all ${underlying} strikes in the selected expiry.`;
+    else if (underlying === 'GOLDM' && catalog.archived && expiry && sahi.configured()) {
+      try {
+        const future = await scripMaster.goldMiniFutureForDate(expiry, date);
+        if (!future.instrumentId) throw new Error(future.error || 'GOLDM futures contract is unavailable in this date’s scrip master.');
+        const from = new Date(`${date}T09:00:00+05:30`).getTime();
+        const to = new Date(`${date}T09:05:00+05:30`).getTime();
+        const candles = await sahi.candles(future.instrumentId, '5m', from, to);
+        const first = candles.find(candle => candle[5] > 0);
+        if (!first) throw new Error(`No opening GOLDM futures candle was returned for ${date}.`);
+        spotReference = { price: first[4] / 100, timestamp: first[0] + 5 * 60_000, symbol: future.symbol, expiry: future.expiry };
+      } catch (error) { spotMessage = error.message; }
+    } else if (underlying === 'GOLDM' && catalog.archived && !expiry) spotMessage = 'Choose a GOLDM expiry to load its futures price and ATM strikes.';
+    else if (underlying === 'GOLDM' && catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s GOLDM futures candle.';
     res.json({ underlying, contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error, spotReference, spotMessage });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
