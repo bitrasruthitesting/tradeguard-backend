@@ -18,7 +18,7 @@ function validate(input) {
   const date = String(input.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) throw new Error('Choose a valid backtest date.');
   const underlying = String(input.underlying || 'NIFTY').toUpperCase();
-  if (!['NIFTY', 'GOLD', 'GOLDM'].includes(underlying)) throw new Error('Choose NIFTY, GOLD, or GOLDM.');
+  if (!['NIFTY', 'GOLDM'].includes(underlying)) throw new Error('Choose NIFTY or GOLDM.');
   const expiry = String(input.expiry || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || Number.isNaN(Date.parse(`${expiry}T00:00:00Z`))) throw new Error('Choose the option contract expiry.');
   const strike = Number(input.strike);

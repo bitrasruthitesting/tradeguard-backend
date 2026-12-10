@@ -52,8 +52,8 @@ function parseInstrumentCsv(text) {
   if (!instruments.some(item => {
     const underlying = item.underlying.toUpperCase();
     return (underlying === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX')
-      || (['GOLD', 'GOLDM'].includes(underlying) && item.segment === 'MCX' && item.instrumentType === 'OPTFUT');
-  })) throw new Error('The CSV contains no supported NIFTY, GOLD, or GOLDM option contracts.');
+      || (underlying === 'GOLDM' && item.segment === 'MCX' && item.instrumentType === 'OPTFUT');
+  })) throw new Error('The CSV contains no supported NIFTY or GOLDM option contracts.');
   return { multipliers, instruments };
 }
 
@@ -67,7 +67,7 @@ function archiveScripMaster(date, csvText) {
   const parsed = parseInstrumentCsv(csvText);
   fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
   fs.writeFileSync(archivePath(date), csvText, 'utf8');
-  return { date, niftyOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX').length, mcxGoldOptions: parsed.instruments.filter(item => ['GOLD', 'GOLDM'].includes(item.underlying.toUpperCase()) && item.segment === 'MCX' && item.instrumentType === 'OPTFUT').length };
+  return { date, niftyOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX').length, mcxGoldMiniOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'GOLDM' && item.segment === 'MCX' && item.instrumentType === 'OPTFUT').length };
 }
 
 async function loadForToday() {
@@ -131,7 +131,7 @@ async function instrumentsForDate(date) {
 
 function pairRows(instruments, underlying = 'NIFTY') {
   const key = String(underlying).toUpperCase();
-  if (!['NIFTY', 'GOLD', 'GOLDM'].includes(key)) throw new Error('Choose NIFTY, GOLD, or GOLDM.');
+  if (!['NIFTY', 'GOLDM'].includes(key)) throw new Error('Choose NIFTY or GOLDM.');
   const market = key === 'NIFTY' ? 'NFO' : 'MCX';
   const type = key === 'NIFTY' ? 'OPTIDX' : 'OPTFUT';
   const rows = instruments.filter(item => item.underlying.toUpperCase() === key && item.segment === market && item.instrumentType === type && ['CE', 'PE'].includes(item.optionType));
