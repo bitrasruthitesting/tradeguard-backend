@@ -17,6 +17,8 @@ const money = value => Math.round(value * 100) / 100;
 function validate(input) {
   const date = String(input.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) throw new Error('Choose a valid backtest date.');
+  const underlying = String(input.underlying || 'NIFTY').toUpperCase();
+  if (!['NIFTY', 'GOLD', 'GOLDM'].includes(underlying)) throw new Error('Choose NIFTY, GOLD, or GOLDM.');
   const expiry = String(input.expiry || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(expiry) || Number.isNaN(Date.parse(`${expiry}T00:00:00Z`))) throw new Error('Choose the option contract expiry.');
   const strike = Number(input.strike);
@@ -28,7 +30,7 @@ function validate(input) {
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
   if (targets.length !== 5 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter five rising target premiums, each above High.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
-  return { date, expiry, strike, lots, lotSize, high, low, targets };
+  return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
 }
 
 function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }) {
@@ -37,7 +39,9 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
   if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
   const events = [];
-  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; conservative stop-first handling when stop and target share a candle; no brokerage or taxes.' };
+  const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
+  if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
+  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; conservative stop-first handling when stop and target share a candle; contract price multiplier applied; no brokerage or taxes.' };
 
   let breakSide = null;
   let signalIndex = -1;
@@ -70,9 +74,9 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let entryPrice = null;
   let lateEntry = false;
   if (alreadyAboveHigh) {
-    entryPrice = money(signalClose.close + 5);
+    entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + 5.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
   } else {
     events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
@@ -80,7 +84,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       if (bar.volume <= 0 || bar.high < levels.high) continue;
       entryIndex = i;
       manageFromIndex = i;
-      entryPrice = money(bar.open > levels.high ? bar.open + 5 : levels.high);
+      entryPrice = money(bar.open > levels.high ? bar.open + result.lateEntryOffset : levels.high);
       lateEntry = bar.open > levels.high;
       break;
     }
@@ -102,6 +106,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let highestTarget = 0;
   let closed = false;
   const qty = levels.lotSize;
+  const pnlScale = qty * multiplier;
   result.entry = { timestamp: times[entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry, initialStop: stop };
   result.status = 'OPEN';
   events.push({ timestamp: times[entryIndex], type: 'ENTRY', price: entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `Paper BUY ${entrySide} at ₹${entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
@@ -114,7 +119,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     const stopHit = bar.open <= stop || bar.low <= stop;
     if (stopHit) {
       const fill = money(bar.open < stop ? bar.open : stop);
-      const pnl = money((fill - entryPrice) * remainingLots * qty);
+      const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
       realized += pnl;
       events.push({ timestamp, type: highestTarget === 0 ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: highestTarget === 0 ? `Initial stop hit at ₹${fill.toFixed(2)}.` : `Previously confirmed trailing stop ₹${stop.toFixed(2)} was hit; simulated exit at ₹${fill.toFixed(2)}.` });
       remainingLots = 0; result.exit = { timestamp, price: fill, reason: highestTarget === 0 ? 'INITIAL_STOP' : 'TRAILING_STOP' }; closed = true; break;
@@ -123,7 +128,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       const target = levels.targets[targetIndex];
       if (bar.close < target) {
         const fill = money(bar.close);
-        const pnl = money((fill - entryPrice) * remainingLots * qty);
+        const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
         realized += pnl;
         events.push({ timestamp, type: 'TARGET_REJECTION_EXIT', target: targetIndex + 1, price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Price touched T${targetIndex + 1} but the completed candle closed below it; exited remaining position at the close ₹${fill.toFixed(2)} instead of moving the stop on a wick.` });
         remainingLots = 0; result.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION' }; closed = true; break;
@@ -131,14 +136,14 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       highestTarget = targetIndex + 1;
       const canBook = targetIndex < 4 && remainingLots > 1;
       if (canBook) {
-        const pnl = money((target - entryPrice) * qty);
+        const pnl = money((target - entryPrice) * pnlScale);
         realized += pnl; remainingLots -= 1;
         events.push({ timestamp, type: 'TARGET_BOOK', target: targetIndex + 1, price: target, lots: 1, quantity: qty, pnl, message: `T${targetIndex + 1} reached; booked one lot at ₹${target.toFixed(2)}.` });
       } else {
         events.push({ timestamp, type: 'TARGET_TRAIL', target: targetIndex + 1, price: target, lots: remainingLots, quantity: remainingLots * qty, message: `T${targetIndex + 1} reached; remaining position stop is being trailed.` });
       }
       if (targetIndex === 4) {
-        const pnl = money((target - entryPrice) * remainingLots * qty);
+        const pnl = money((target - entryPrice) * remainingLots * pnlScale);
         realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
         remainingLots = 0; result.exit = { timestamp, price: target, reason: 'T5' }; closed = true; break;
       }
@@ -151,7 +156,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   if (finalize && !closed && remainingLots > 0) {
     const lastTime = times[times.length - 1]; const lastBar = entrySeries.get(lastTime);
     const fill = lastBar.close;
-    const pnl = money((fill - entryPrice) * remainingLots * qty);
+    const pnl = money((fill - entryPrice) * remainingLots * pnlScale);
     realized += pnl; events.push({ timestamp: lastTime, type: 'SESSION_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Session ended; closed remaining paper position at last candle close ₹${fill.toFixed(2)}.` });
     result.exit = { timestamp: lastTime, price: fill, reason: 'SESSION_END' };
   }

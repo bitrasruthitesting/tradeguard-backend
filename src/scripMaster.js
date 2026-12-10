@@ -49,7 +49,11 @@ function parseInstrumentCsv(text) {
     const get = name => indexes[name] < 0 ? '' : String(row[indexes[name]] || '').trim();
     instruments.push({ id, symbol: get('symbol'), companyName: get('company_name'), underlying: get('underlying_symbol'), segment: get('segment'), instrumentType: get('instrument_type'), optionType: get('option_type'), expiryRaw: get('expiry_date'), strike: Number(get('strike_price')), lotSize: Number(get('lot_size')), tickSize: Number(get('tick_size')), priceMultiplier: multiplier });
   }
-  if (!instruments.some(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX')) throw new Error('The CSV contains no NIFTY option contracts.');
+  if (!instruments.some(item => {
+    const underlying = item.underlying.toUpperCase();
+    return (underlying === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX')
+      || (['GOLD', 'GOLDM'].includes(underlying) && item.segment === 'MCX' && item.instrumentType === 'OPTFUT');
+  })) throw new Error('The CSV contains no supported NIFTY, GOLD, or GOLDM option contracts.');
   return { multipliers, instruments };
 }
 
@@ -63,7 +67,7 @@ function archiveScripMaster(date, csvText) {
   const parsed = parseInstrumentCsv(csvText);
   fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
   fs.writeFileSync(archivePath(date), csvText, 'utf8');
-  return { date, niftyOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.instrumentType === 'OPTIDX').length };
+  return { date, niftyOptions: parsed.instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX').length, mcxGoldOptions: parsed.instruments.filter(item => ['GOLD', 'GOLDM'].includes(item.underlying.toUpperCase()) && item.segment === 'MCX' && item.instrumentType === 'OPTFUT').length };
 }
 
 async function loadForToday() {
@@ -125,13 +129,17 @@ async function instrumentsForDate(date) {
   return { instruments, catalogDate: date, archived: true, error: null };
 }
 
-function pairRows(instruments) {
-  const rows = instruments.filter(item => item.underlying.toUpperCase() === 'NIFTY' && item.segment === 'NFO' && item.instrumentType === 'OPTIDX');
+function pairRows(instruments, underlying = 'NIFTY') {
+  const key = String(underlying).toUpperCase();
+  if (!['NIFTY', 'GOLD', 'GOLDM'].includes(key)) throw new Error('Choose NIFTY, GOLD, or GOLDM.');
+  const market = key === 'NIFTY' ? 'NFO' : 'MCX';
+  const type = key === 'NIFTY' ? 'OPTIDX' : 'OPTFUT';
+  const rows = instruments.filter(item => item.underlying.toUpperCase() === key && item.segment === market && item.instrumentType === type && ['CE', 'PE'].includes(item.optionType));
   const grouped = new Map();
   for (const item of rows) {
     const expiry = toIsoDate(item.expiryRaw);
     const key = `${expiry}:${item.strike}`;
-    const pair = grouped.get(key) || { expiry, strike: item.strike, lotSize: item.lotSize, tickSize: item.tickSize };
+    const pair = grouped.get(key) || { underlying: key, market, expiry, strike: item.strike, lotSize: item.lotSize, tickSize: item.tickSize, priceMultiplier: item.priceMultiplier };
     if (item.optionType === 'CE') pair.ce = { id: item.id, symbol: item.symbol };
     if (item.optionType === 'PE') pair.pe = { id: item.id, symbol: item.symbol };
     grouped.set(key, pair);
@@ -139,21 +147,31 @@ function pairRows(instruments) {
   return [...grouped.values()].filter(pair => pair.ce && pair.pe && Number.isFinite(pair.strike)).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
 }
 
-async function niftyOptionPairForDate(strike, expiry, date) {
+async function optionPairForDate(underlying, strike, expiry, date) {
   const catalog = await instrumentsForDate(date);
   if (!catalog.archived) throw new Error(catalog.error);
-  const pair = pairRows(catalog.instruments).find(item => item.strike === Number(strike) && item.expiry === expiry);
+  const pairs = pairRows(catalog.instruments, underlying);
+  const pair = pairs.find(item => item.strike === Number(strike) && item.expiry === expiry);
   const ce = pair && catalog.instruments.find(item => item.id === pair.ce.id);
   const pe = pair && catalog.instruments.find(item => item.id === pair.pe.id);
-  if (!ce || !pe) throw new Error('Could not find both NIFTY CE and PE contracts for that strike and expiry in the selected date’s SAHI scrip master.');
+  if (!ce || !pe) throw new Error(`Could not find both ${String(underlying).toUpperCase()} CE and PE contracts for that strike and expiry in the selected date’s SAHI scrip master.`);
   if (ce.lotSize !== pe.lotSize) throw new Error('The CE and PE contracts have different lot sizes in the scrip master.');
-  return { ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize };
+  if (ce.priceMultiplier !== pe.priceMultiplier) throw new Error('The CE and PE contracts have different price multipliers in the scrip master.');
+  return { underlying: pair.underlying, market: pair.market, ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize, priceMultiplier: ce.priceMultiplier };
+}
+
+async function optionPairs(underlying = 'NIFTY', date = tradingDayIST()) {
+  const catalog = await instrumentsForDate(date);
+  if (!catalog.archived) return { pairs: [], catalogDate: null, archived: false, error: catalog.error };
+  return { pairs: pairRows(catalog.instruments, underlying), catalogDate: catalog.catalogDate, archived: true, error: catalog.error };
+}
+
+async function niftyOptionPairForDate(strike, expiry, date) {
+  return optionPairForDate('NIFTY', strike, expiry, date);
 }
 
 async function niftyOptionPairs(date = tradingDayIST()) {
-  const catalog = await instrumentsForDate(date);
-  if (!catalog.archived) return { pairs: [], catalogDate: null, archived: false, error: catalog.error };
-  return { pairs: pairRows(catalog.instruments), catalogDate: catalog.catalogDate, archived: true, error: catalog.error };
+  return optionPairs('NIFTY', date);
 }
 
 async function niftyIndexForDate(date = tradingDayIST()) {
@@ -164,4 +182,4 @@ async function niftyIndexForDate(date = tradingDayIST()) {
   return { instrumentId: index?.id || null, archived: true, error: index ? null : 'NIFTY 50 index instrument is missing from this date’s SAHI scrip master.' };
 }
 
-module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, niftyIndexForDate, archiveScripMaster };
+module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, optionPair: optionPairForDate, optionPairs, niftyIndexForDate, archiveScripMaster };

@@ -90,12 +90,13 @@ app.get('/api/engines', (_req, res) => res.json([
 app.get('/api/paper/contracts', async (req, res) => {
   try {
     const date = String(req.query.date || '');
-    const catalog = await scripMaster.niftyOptionPairs(date);
+    const underlying = String(req.query.underlying || 'NIFTY').toUpperCase();
+    const catalog = await scripMaster.optionPairs(underlying, date);
     const expiry = String(req.query.expiry || '');
     const contracts = expiry ? catalog.pairs.filter(item => item.expiry === expiry) : catalog.pairs;
     let spotReference = null;
     let spotMessage = null;
-    if (catalog.archived && sahi.configured()) {
+    if (underlying === 'NIFTY' && catalog.archived && sahi.configured()) {
       try {
         const index = await scripMaster.niftyIndexForDate(date);
         if (!index.instrumentId) throw new Error(index.error || 'NIFTY 50 index is unavailable in this date’s scrip master.');
@@ -106,8 +107,9 @@ app.get('/api/paper/contracts', async (req, res) => {
         if (!first) throw new Error('No opening NIFTY 5-minute spot candle was returned for this date.');
         spotReference = { price: first[4] / 100, timestamp: first[0] + 5 * 60_000 };
       } catch (error) { spotMessage = error.message; }
-    } else if (catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s NIFTY spot candle.';
-    res.json({ contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error, spotReference, spotMessage });
+    } else if (underlying === 'NIFTY' && catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s NIFTY spot candle.';
+    else if (catalog.archived) spotMessage = `Showing all ${underlying} strikes in the selected expiry.`;
+    res.json({ underlying, contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error, spotReference, spotMessage });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 'text/plain'], limit: '20mb' }), (req, res) => {
@@ -125,16 +127,17 @@ app.post('/api/paper/backtest', async (req, res) => {
     if (!input.expiry) throw new Error('Choose the option contract expiry.');
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     if (input.date > today) throw new Error('A backtest date cannot be in the future.');
-    const pair = await scripMaster.niftyOptionPair(input.strike, input.expiry, input.date);
-    const from = paperTrading.istTimestamp(input.date, '09:15:00');
-    const to = paperTrading.istTimestamp(input.date, '15:30:00');
+    const pair = await scripMaster.optionPair(input.underlying, input.strike, input.expiry, input.date);
+    const isNifty = input.underlying === 'NIFTY';
+    const from = paperTrading.istTimestamp(input.date, isNifty ? '09:15:00' : '09:00:00');
+    const to = paperTrading.istTimestamp(input.date, isNifty ? '15:30:00' : '23:59:59');
     const [ceCandles, peCandles] = await Promise.all([
       sahi.candles(pair.ce.id, '5m', from, to),
       sahi.candles(pair.pe.id, '5m', from, to)
     ]);
-    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize }, instruments: pair });
+    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
-    res.json({ run, contract: { ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize }, dataSource: 'SAHI historical 5-minute candles' });
+    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
 app.post('/api/nifty/live-monitor', async (req, res) => {
