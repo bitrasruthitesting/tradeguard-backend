@@ -61,7 +61,7 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
 }
 
-function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }) {
+function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -305,6 +305,115 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   result.grossPnl = money(cumulativePnl);
   if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
+  return result;
+}
+
+// GOLDM can form several independent setups in one session. After each fully
+// closed trade, require a reset candle (neither leg's full range below Low)
+// before accepting a new full-range break. Keep NIFTY's historical replay
+// behavior unchanged.
+function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }) {
+  if (String(levels.underlying || 'NIFTY').toUpperCase() !== 'GOLDM') {
+    return simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize });
+  }
+
+  const ceByTime = new Map(ceCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
+  const peByTime = new Map(peCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
+  const times = [...ceByTime.keys()].filter(timestamp => peByTime.has(timestamp)).sort((a, b) => a - b);
+  if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
+
+  const result = simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize });
+  result.trades = [];
+  result.events = [];
+  result.grossPnl = 0;
+  result.cycleCount = 0;
+  result.candleCount = times.length;
+  let cursor = 0;
+  let requireReset = false;
+  let cumulativePnl = 0;
+  const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 1000);
+
+  while (cursor < times.length) {
+    let signalIndex = -1;
+    let resetSeen = !requireReset;
+    for (let index = cursor; index < times.length; index += 1) {
+      const ce = ceByTime.get(times[index]);
+      const pe = peByTime.get(times[index]);
+      const ceBreak = ce.volume > 0 && ce.high < levels.low;
+      const peBreak = pe.volume > 0 && pe.high < levels.low;
+      if (!ceBreak && !peBreak) {
+        resetSeen = true;
+        continue;
+      }
+      if (ceBreak && peBreak) {
+        resetSeen = false;
+        continue;
+      }
+      if (resetSeen) { signalIndex = index; break; }
+      resetSeen = false;
+    }
+    if (signalIndex < 0) break;
+
+    const signalTime = times[signalIndex];
+    const cycleCandles = {
+      ceCandles: ceCandles.filter(item => Number(item[0]) >= signalTime),
+      peCandles: peCandles.filter(item => Number(item[0]) >= signalTime)
+    };
+    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize });
+    const nextCycleNumber = result.cycleCount + 1;
+    const initialRisk = cycle.entry
+      ? (Number(cycle.entry.price) - Number(cycle.entry.initialStop))
+        * Number(levels.lotSize) * Number(levels.lots) * Number(cycle.priceMultiplier || 1)
+      : 0;
+    const maxTradeRisk = Number(process.env.MAX_TRADE_RISK_INR || 500);
+    if (cycle.entry && initialRisk > maxTradeRisk) {
+      for (const event of cycle.events.filter(item => ['SIGNAL', 'SKIP'].includes(item.type))) result.events.push({ ...event });
+      result.events.push({ timestamp: signalTime, type: 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', message: `GOLDM setup skipped: estimated initial risk ₹${money(initialRisk).toFixed(2)} exceeds MAX_TRADE_RISK_INR ₹${money(maxTradeRisk).toFixed(2)}. No simulated order was opened.` });
+      cursor = signalIndex + 1;
+      requireReset = true;
+      continue;
+    }
+    for (const event of cycle.events) {
+      const copied = { ...event };
+      if (nextCycleNumber > 1 && copied.type === 'SIGNAL') {
+        copied.type = 'FRESH_SIGNAL';
+        copied.message = `Fresh GOLDM setup #${nextCycleNumber}. ${copied.message}`;
+      }
+      result.events.push(copied);
+    }
+    if (cycle.trades?.length) {
+      result.cycleCount += 1;
+      result.trades.push(...cycle.trades.map(trade => ({ ...trade, cycle: nextCycleNumber })));
+      if (!result.entry && cycle.entry) result.entry = cycle.entry;
+      result.exit = cycle.exit;
+      result.remainingLots = cycle.remainingLots;
+      cumulativePnl = money(cumulativePnl + Number(cycle.grossPnl || 0));
+      result.grossPnl = cumulativePnl;
+      result.status = cycle.status;
+
+      const lastTrade = cycle.trades[cycle.trades.length - 1];
+      const exitIndex = lastTrade?.exit?.timestamp == null ? -1 : times.indexOf(Number(lastTrade.exit.timestamp));
+      if (exitIndex < 0 || ['SESSION_END', 'OPEN'].includes(lastTrade?.exit?.reason)) break;
+      if (cumulativePnl <= -dailyLossLimit) {
+        result.events.push({ timestamp: lastTrade.exit.timestamp, type: 'FRESH_SIGNAL_BLOCKED_DAILY_RISK', message: `No further GOLDM entry: cumulative replay P&L ₹${cumulativePnl.toFixed(2)} reached the configured daily loss limit ₹${dailyLossLimit.toFixed(2)}.` });
+        break;
+      }
+      cursor = exitIndex + 1;
+      requireReset = true;
+      continue;
+    }
+
+    // A signal that never entered or was invalidated can be followed by a
+    // later, independent setup, but only after the same reset candle.
+    const cycleSignalIndex = times.indexOf(signalTime);
+    cursor = Math.max(signalIndex + 1, cycleSignalIndex + 1);
+    requireReset = true;
+  }
+
+  if (result.cycleCount === 0) {
+    result.status = result.events.some(event => event.type === 'SKIP') ? 'AMBIGUOUS_SIGNAL' : 'NO_TRADE';
+    result.remainingLots = 0;
+  }
   return result;
 }
 

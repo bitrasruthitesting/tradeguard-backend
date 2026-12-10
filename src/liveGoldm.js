@@ -85,7 +85,7 @@ async function arm(input, key) {
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     breakevenArmed: false, t2ConfirmedAt: null, trailingStop: null, structureTrailTriggered: false,
     rejectedTargetExits: [], reentriesByTarget: {}, pendingReentry: null, reentryTargetIndex: null,
-    trailingExitAttempted: false, finalExitAttempted: false,
+    trailingExitAttempted: false, finalExitAttempted: false, freshSignalResetSeen: true,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
   setState('ARMED_WAITING_SIGNAL', 'Armed. Watching completed 5-minute option candles; no order has been sent yet.');
@@ -125,15 +125,8 @@ async function findEntryOrder(orders) { return orders.find(order => plan.entryOr
 function finishOrContinueAfterExit(reason, exitAverage) {
   plan.exitPending = false;
   plan.exitOrderIds = [];
-  if (plan.reversalExitTriggered) {
-    plan.noMoreEntries = true;
-    plan.awaitingContinuation = false;
-    plan.entryOrderIds = [];
-    plan.stopOrderId = null;
-    setState('POSITION_CLOSED', `${reason}; reversal guard closed the trade. No continuation entry will be attempted.`);
-    return;
-  }
-  const rejectedTargetIndex = plan.pendingReentry?.targetIndex;
+  const wasReversalExit = plan.reversalExitTriggered;
+  const rejectedTargetIndex = wasReversalExit ? null : plan.pendingReentry?.targetIndex;
   const targetReentryAllowed = rejectedTargetIndex != null
     && rejectedTargetIndex < plan.public.targets.length - 1
     && exitAverage > Number(plan.entryPrice || 0)
@@ -168,8 +161,20 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     setState('WAITING_FOR_CONTINUATION', `${reason}; SAHI confirmed a profitable exit at ₹${exitAverage.toFixed(2)}. Checking the latest completed candle and live quote for a risk-limited re-entry at the next target.`);
     return;
   }
-  plan.noMoreEntries = true;
-  setState('POSITION_CLOSED', `${reason}; no new entry will be sent because the confirmed exit did not leave a profitable, risk-eligible continuation setup. Plan remains armed until manual disarm or market close.`);
+  plan.noMoreEntries = false;
+  plan.awaitingContinuation = false;
+  plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0;
+  plan.entryPrice = null; plan.entryTrigger = plan.public.high; plan.entrySide = null; plan.entrySymbol = null;
+  plan.entryInstrumentId = null; plan.reversalInstrumentId = null; plan.signal = null;
+  plan.currentStop = plan.public.low; plan.nextTargetIndex = 0;
+  plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
+  plan.rejectedTargetExits = []; plan.reentriesByTarget = {}; plan.pendingReentry = null; plan.reentryTargetIndex = null;
+  plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
+  plan.reversalExitTriggered = false; plan.freshSignalResetSeen = false;
+  // Ignore every bar that was already in progress or completed when the exit
+  // was confirmed. Re-arming requires a full post-exit reset candle first.
+  plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+  setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; the closed setup is finished. GOLDM will only consider another order after the option legs reset and a fresh full-candle break below Low; entry, trade-risk and daily-loss checks still apply until 11:00 pm IST.`);
 }
 
 async function placeEntry(quote, reversalQuote) {
@@ -249,6 +254,7 @@ async function placeEntry(quote, reversalQuote) {
   plan.entryOrderIds = ids;
   if (plan.signal?.type === 'CONTINUATION') plan.continuationEntries += 1;
   if (plan.signal?.type === 'TARGET_REENTRY') plan.reentriesByTarget[plan.reentryTargetIndex] = Number(plan.reentriesByTarget[plan.reentryTargetIndex] || 0) + 1;
+  if (!['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type)) plan.freshSignalResetSeen = false;
   plan.awaitingContinuation = false;
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
@@ -360,8 +366,14 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
       const stopFillAverage = paiseToRupees(Number(stop.avg_price || 0));
-      setState('STOP_FILLED', `SAHI reports the protective stop filled at ₹${stopFillAverage.toFixed(2)}. No automatic re-entry follows a broker stop fill; a continuation is considered only after a confirmed profitable structure-trail exit.`);
-      plan.noMoreEntries = true;
+      const currentPosition = (await sahi.positions()).find(position => String(position.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(position.net_qty || 0) !== 0);
+      if (currentPosition) {
+        plan.paused = true;
+        setState('STOP_FILL_RECONCILIATION', `SAHI reports the stop filled near ₹${stopFillAverage.toFixed(2)}, but ${Number(currentPosition.net_qty)} units still appear open. Plan paused; reconcile the position and active orders in SAHI before any new entry.`);
+        guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM stop fill needs reconciliation', message: 'SAHI reports the stop completed but the contract still appears as an open position.', action: 'Reconcile the live GOLDM position and orders in SAHI before resuming.' });
+        return false;
+      }
+      finishOrContinueAfterExit(`SAHI protective stop filled at ₹${stopFillAverage.toFixed(2)}`, stopFillAverage);
       return false;
     }
   }
@@ -641,17 +653,27 @@ async function tick() {
       const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
       const peBreak = peBar.volume > 0 && peBar.high < plan.public.low;
       plan.processedCandle = time;
-      if (ceBreak && peBreak) { setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low. No trade was placed; no further entries will be sent. Plan remains armed until manual disarm or market close.'); plan.noMoreEntries = true; return; }
-      if (ceBreak || peBreak) {
+      const hadReset = plan.freshSignalResetSeen;
+      if (!ceBreak && !peBreak) plan.freshSignalResetSeen = true;
+      if (ceBreak && peBreak) {
+        plan.freshSignalResetSeen = false;
+        setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low on this candle. Skipping this ambiguous break and waiting for a reset and a fresh signal.');
+        continue;
+      }
+      if ((ceBreak || peBreak) && hadReset) {
         const breakSide = ceBreak ? 'CE' : 'PE';
+        plan.freshSignalResetSeen = false;
         plan.signal = { time, breakSide };
         plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+        plan.currentStop = plan.public.low; plan.entryTrigger = plan.public.high; plan.nextTargetIndex = 0;
+        plan.reentriesByTarget = {}; plan.continuationEntries = 0;
         setState('SIGNAL_CONFIRMED', `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
         break;
       }
+      if (ceBreak || peBreak) plan.freshSignalResetSeen = false;
     }
     if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
   } catch (error) {
