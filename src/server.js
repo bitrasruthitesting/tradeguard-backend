@@ -247,27 +247,57 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: quoteData[String(pair.ce.id)] || null, pe: quoteData[String(pair.pe.id)] || null }, recommendation: { state: 'WAITING_FOR_FIRST_CLOSE', breakSide: null, entrySide: null, nextStep: 'Waiting for aligned completed 5-minute GOLDM CE and PE candles. No order has been placed.' }, run: { status: 'NO_TRADE', events: [] } });
     }
     const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair, finalize: false });
-    const signal = run.events.find(event => event.type === 'SIGNAL');
-    const breakSide = signal?.message.startsWith('CE ') ? 'CE' : signal?.message.startsWith('PE ') ? 'PE' : null;
-    const entrySide = breakSide ? (breakSide === 'CE' ? 'PE' : 'CE') : null;
+    const signal = [...run.events].reverse().find(event => ['SIGNAL', 'FRESH_SIGNAL'].includes(event.type));
+    const parsedBreakSide = signal?.message.match(/(?:Fresh GOLDM setup #\d+\. )?(CE|PE) full candle range/)?.[1] || null;
+    const breakSide = signal?.breakSide || parsedBreakSide;
+    const entrySide = signal?.entrySide || (breakSide ? (breakSide === 'CE' ? 'PE' : 'CE') : null);
     const ceQuote = quoteData[String(pair.ce.id)] || null; const peQuote = quoteData[String(pair.pe.id)] || null;
     const entryQuote = entrySide === 'CE' ? ceQuote : entrySide === 'PE' ? peQuote : null;
     const entryLtp = entryQuote?.last_trade_price != null ? entryQuote.last_trade_price / 100 : null;
-    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: run.entry?.price ?? null, simulatedExit: run.exit?.price ?? null, simulatedStop: run.entry ? (run.events.filter(event => event.type === 'STOP_MOVE').at(-1)?.stop ?? run.entry.initialStop) : input.low, nextStep: 'Monitor only · this preview does not place or modify SAHI orders.' };
-    if (run.entry && run.exit) {
-      recommendation.state = 'EXIT_REVIEW';
-      recommendation.nextStep = `Completed-candle replay indicates an exit near ₹${run.exit.price.toFixed(2)} (${run.exit.reason.replaceAll('_', ' ')}). Verify the actual position and decide manually.`;
-    } else if (run.entry && !run.exit) {
+    const lastTrade = run.trades?.at(-1) || null;
+    const activeEntry = lastTrade?.entry || run.entry;
+    const activeExit = lastTrade?.exit || run.exit;
+    const signalAfterExit = Boolean(signal && activeExit?.timestamp != null && Number(signal.timestamp) > Number(activeExit.timestamp));
+    const pendingFreshEntry = Boolean(signalAfterExit && (!activeEntry || Number(activeEntry.timestamp) <= Number(signal.timestamp)));
+    const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
+    const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK'].includes(event.type));
+    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: activeEntry?.price ?? null, simulatedExit: activeExit?.price ?? null, simulatedStop: activeEntry ? (run.events.filter(event => event.type === 'STOP_MOVE').at(-1)?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
+    if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
+      recommendation.state = 'RISK_BLOCKED';
+      recommendation.nextStep = `${riskBlock.message} No order was placed by this monitor.`;
+    } else if (pendingFreshEntry && entrySide) {
+      if (entryLtp == null) {
+        recommendation.state = 'SIGNAL_DATA_UNAVAILABLE';
+        recommendation.nextStep = `The ${breakSide} full-range break is confirmed. Current ${entrySide} quote is unavailable; check SAHI quotes before deciding anything.`;
+      } else if (entryLtp >= input.high) {
+        const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
+        const trigger = Math.round((limit - 0.5) * 100) / 100;
+        recommendation.state = 'FRESH_ENTRY_REVIEW';
+        recommendation.suggestedEntry = limit;
+        recommendation.suggestedTrigger = trigger;
+        recommendation.suggestedLimit = limit;
+        recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). Confirm the signal is still valid, exposure and risk are within your limits, and you have no duplicate order or position. This is a prompt; no order was sent.`;
+      } else {
+        recommendation.state = 'FRESH_SIGNAL_WAITING';
+        recommendation.nextStep = `Fresh ${breakSide} full-range break confirmed after the reset. Watch GOLDM ${entrySide}; if its premium reaches High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger ₹${input.high.toFixed(2)} and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
+      }
+    } else if (signalCycleAlreadyEntered) {
       recommendation.state = 'SIMULATED_POSITION_OPEN';
-      recommendation.unrealizedPnl = entryLtp == null ? null : Math.round((entryLtp - run.entry.price) * run.remainingLots * input.lotSize * pair.priceMultiplier * 100) / 100;
-      recommendation.nextStep = 'Compare this simulated position and stop with SAHI; manage any real order manually.';
-    } else if (!run.entry && signal && entryLtp != null && entryLtp >= input.high) {
+      recommendation.unrealizedPnl = entryLtp == null ? null : Math.round((entryLtp - activeEntry.price) * run.remainingLots * input.lotSize * pair.priceMultiplier * 100) / 100;
+      recommendation.nextStep = `The model shows GOLDM ${entrySide} from ₹${activeEntry.price.toFixed(2)} with stop reference ₹${recommendation.simulatedStop.toFixed(2)}. Compare this with your actual SAHI fills. Monitor opposite-leg recovery, candle-confirmed target rejection and the next trail step; manage every real order manually.`;
+    } else if (activeEntry && activeExit) {
+      recommendation.state = 'EXIT_REVIEW';
+      recommendation.nextStep = `The model indicates an exit near ₹${activeExit.price.toFixed(2)} (${activeExit.reason.replaceAll('_', ' ')}). Reconcile your actual position/orders in SAHI. If flat, wait for both option legs to reset and a fresh full-range break before considering another manual entry.`;
+    } else if (!activeEntry && signal && entryLtp != null && entryLtp >= input.high) {
       recommendation.state = 'ENTRY_REVIEW';
-      recommendation.suggestedEntry = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : input.high;
-      recommendation.nextStep = 'Entry level is reached. Review the live quote and order status in SAHI.';
-    } else if (signal && !run.entry) {
+      const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
+      recommendation.suggestedEntry = limit;
+      recommendation.suggestedTrigger = Math.round((limit - 0.5) * 100) / 100;
+      recommendation.suggestedLimit = limit;
+      recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). Check risk and existing orders; this monitor does not place it.`;
+    } else if (signal && !activeEntry) {
       recommendation.state = 'WAITING_FOR_ENTRY';
-      recommendation.nextStep = `Signal confirmed; monitor ${entrySide} until it reaches ₹${input.high.toFixed(2)}.`;
+      recommendation.nextStep = `Signal confirmed; monitor GOLDM ${entrySide}. At High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger at High and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
     }
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }

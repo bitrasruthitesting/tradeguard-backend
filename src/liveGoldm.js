@@ -6,6 +6,7 @@ const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = requir
 
 const IST = 'Asia/Kolkata';
 const GOLDM_CLOSE_MINUTES = 23 * 60;
+const GOLDM_MANUAL_ONLY = true;
 const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
 let plan = null;
 let busy = false;
@@ -24,8 +25,9 @@ const stopOrder = order => Number(order?.trigger_price || 0) > 0 && String(order
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0) }));
 
 function status() {
-  const enabled = process.env.LIVE_ORDERS_ENABLED === 'true' && process.env.LIVE_GOLDM_ORDERS_ENABLED === 'true' && process.env.SAHI_GOLDM_LIVE_CONFIRMED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured();
-  const lockedReason = !sahi.configured() ? 'SAHI API credentials are not configured.'
+  const enabled = !GOLDM_MANUAL_ONLY && process.env.LIVE_ORDERS_ENABLED === 'true' && process.env.LIVE_GOLDM_ORDERS_ENABLED === 'true' && process.env.SAHI_GOLDM_LIVE_CONFIRMED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured();
+  const lockedReason = GOLDM_MANUAL_ONLY ? 'GOLDM broker automation is disabled. Use the manual signal monitor and place GoldM orders directly in SAHI.'
+    : !sahi.configured() ? 'SAHI API credentials are not configured.'
     : process.env.LIVE_ORDERS_ENABLED !== 'true' ? 'Global live orders are disabled on the backend.'
       : process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' ? 'GOLDM live order placement is disabled on the backend.'
         : process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true' ? 'Confirm with SAHI that MCX option orders are supported for your API key before enabling GOLDM live orders.'
@@ -54,6 +56,7 @@ function keyMatches(candidate) {
 }
 
 async function arm(input, key) {
+  if (GOLDM_MANUAL_ONLY) throw new Error('GOLDM is manual-only in Trade Guardian. Use the GOLDM manual monitor and place orders directly in SAHI.');
   if (process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true') throw new Error('GOLDM live order placement is locked. Set LIVE_ORDERS_ENABLED=true and LIVE_GOLDM_ORDERS_ENABLED=true after reviewing the broker API support.');
   if (process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true') throw new Error('GOLDM API order support is not confirmed in backend settings. Verify SAHI supports MCX options via API before enabling.');
   if (!String(process.env.LIVE_ORDER_ARM_KEY || '').trim()) throw new Error('Set a private LIVE_ORDER_ARM_KEY on the backend before arming a live plan.');
@@ -575,7 +578,7 @@ async function tick() {
       plan = null;
       return;
     }
-    if (plan.paused || process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' || process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true') return;
+    if (GOLDM_MANUAL_ONLY || plan.paused || process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' || process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true') return;
     if (minuteOfDay < 9 * 60) return;
     if (!plan.entryOrderIds.length && minuteOfDay >= GOLDM_CLOSE_MINUTES - 5) {
       plan.noMoreEntries = true;

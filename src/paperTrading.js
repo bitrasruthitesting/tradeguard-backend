@@ -108,9 +108,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', breakSide, entrySide, message: `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
   } else {
-    events.push({ timestamp: signalTime, type: 'SIGNAL', message: `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
+    events.push({ timestamp: signalTime, type: 'SIGNAL', breakSide, entrySide, message: `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
