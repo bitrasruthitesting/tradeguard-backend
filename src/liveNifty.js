@@ -213,7 +213,7 @@ async function syncEntry(orders) {
       return false;
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
-      if (!plan.continuationUsed && plan.nextTargetIndex < plan.public.targets.length && plan.nextTargetIndex > 0 && plan.currentStop > plan.entryPrice) {
+      if (!plan.continuationUsed && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && plan.currentStop > plan.entryPrice) {
         plan.awaitingContinuation = true;
         plan.continuationUsed = true;
         plan.continuationMinTargetIndex = plan.nextTargetIndex;
@@ -265,7 +265,7 @@ async function manageCompletedBars(candles, orders) {
     let confirmedTargetCount = plan.nextTargetIndex;
     while (confirmedTargetCount < plan.public.targets.length && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
     if (confirmedTargetCount === plan.public.targets.length) {
-      await closePosition('Completed candle confirmed T5', orders);
+      await closePosition('Completed candle confirmed T Final', orders);
       return;
     }
     if (confirmedTargetCount > plan.nextTargetIndex) {
@@ -317,7 +317,7 @@ async function tick() {
         if (crossed < plan.continuationMinTargetIndex) continue;
         const offset = 5;
         if (crossed >= plan.public.targets.length - 1) {
-          setState('CONTINUATION_EXHAUSTED', 'A completed NIFTY candle reached the final configured target T5. No higher target is configured, so no continuation order was sent.');
+          setState('CONTINUATION_EXHAUSTED', 'A completed NIFTY candle reached T Final. No higher target is configured, so no continuation order was sent.');
           plan = null;
           return;
         }

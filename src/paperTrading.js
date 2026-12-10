@@ -28,7 +28,7 @@ function validate(input) {
   const low = Number(input.low);
   const targets = Array.isArray(input.targets) ? input.targets.map(Number) : [];
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
-  if (targets.length !== 5 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter five rising target premiums, each above High.');
+  if (targets.length !== 6 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter T1–T5 and a rising T Final premium, each above High.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
   return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
 }
@@ -171,7 +171,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
           remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'TARGET_REJECTION' }; exitIndex = i; closed = true; break;
         }
         highestTarget = targetIndex + 1;
-        const canBook = targetIndex < 4 && remainingLots > 1;
+        const canBook = targetIndex < 5 && remainingLots > 1;
         if (canBook) {
           const pnl = money((target - current.entryPrice) * pnlScale);
           realized += pnl; remainingLots -= 1;
@@ -179,10 +179,10 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
         } else {
           events.push({ timestamp, type: 'TARGET_TRAIL', target: targetIndex + 1, price: target, lots: remainingLots, quantity: remainingLots * qty, message: `T${targetIndex + 1} reached; remaining position stop is being trailed.` });
         }
-        if (targetIndex === 4) {
+        if (targetIndex === 5) {
           const pnl = money((target - current.entryPrice) * remainingLots * pnlScale);
-          realized += pnl; events.push({ timestamp, type: 'TARGET_EXIT', target: 5, price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T5; closed all remaining lots at ₹${target.toFixed(2)}.` });
-          remainingLots = 0; trade.exit = { timestamp, price: target, reason: 'T5' }; exitIndex = i; closed = true; break;
+          realized += pnl; events.push({ timestamp, type: 'TARGET_FINAL_EXIT', target: 'FINAL', price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Completed candle confirmed T Final; closed all remaining lots at ₹${target.toFixed(2)}.` });
+          remainingLots = 0; trade.exit = { timestamp, price: target, reason: 'T_FINAL' }; exitIndex = i; closed = true; break;
         }
         stop = target;
         events.push({ timestamp, type: 'STOP_MOVE', stop, message: `Completed candle confirmed T${targetIndex + 1}; trailing stop moved to T${targetIndex + 1} ₹${stop.toFixed(2)} for subsequent candles.` });
@@ -212,7 +212,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     } else current = null;
   }
   result.grossPnl = money(cumulativePnl);
-  if (result.entry) result.status = result.exit?.reason === 'T5' ? 'TARGET_5' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
+  if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_REVERSAL' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
   return result;
 }
