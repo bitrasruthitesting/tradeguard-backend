@@ -2,7 +2,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const guardian = require('./guardian');
-const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
+const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
@@ -26,7 +26,7 @@ function status() {
   return {
     enabled: process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
-    plan: plan ? { ...plan.public, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    plan: plan ? { ...plan.public, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
     lastEvent: latest.lastEvent || null
@@ -58,6 +58,8 @@ async function arm(input, key) {
   if (levels.lots > Number(process.env.MAX_LOTS_NIFTY || 1)) throw new Error(`Lots exceed MAX_LOTS_NIFTY (${process.env.MAX_LOTS_NIFTY || 1}).`);
   const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
   if (!Number.isFinite(pair.tickSize) || pair.tickSize <= 0) throw new Error('SAHI scrip master did not provide a valid option tick size.');
+  buyTriggerLimitPrices(levels.high, pair.tickSize);
+  sellStopLimitPrice({ price: levels.low }, pair.tickSize);
   if (levels.lotSize !== pair.lotSize) throw new Error(`Lot size must match today’s SAHI contract master (${pair.lotSize}).`);
   const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
   const sameContractPosition = positions.find(position => [pair.ce.symbol, pair.pe.symbol].includes(String(position.symbol || '').toUpperCase()) && Number(position.net_qty || 0) !== 0);
@@ -137,36 +139,29 @@ async function placeEntry(quote) {
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
   const ltp = paiseToRupees(ltpPaise);
-  if (ltp < plan.entryTrigger) { setState('WAITING_FOR_ENTRY', `${plan.entrySide} is ₹${ltp.toFixed(2)}; waiting for the ₹${plan.entryTrigger.toFixed(2)} entry level.`); return; }
-  const rawLimit = ltp > plan.entryTrigger ? ltp + 5 : plan.entryTrigger;
+  const lateEntry = ltp > plan.entryTrigger;
+  const lateLimit = lateEntry ? ltp + 5 : null;
+  const { triggerPrice, limitPrice: limit } = buyTriggerLimitPrices(lateEntry ? lateLimit - 0.5 : plan.entryTrigger, plan.public.tickSize);
   const nextTarget = plan.public.targets[plan.nextTargetIndex];
-  if (nextTarget == null || rawLimit >= nextTarget) {
+  if (nextTarget == null || limit >= nextTarget) {
     if (plan.signal?.type === 'CONTINUATION' || plan.nextTargetIndex > 0) {
       plan.awaitingContinuation = true;
       plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
       plan.processedCandle = latestClosedCandleCursor();
-      setState('WAITING_FOR_CONTINUATION', `NIFTY continuation entry would be at/above the next target after the +₹5 allowance. Waiting for a fresh close above a higher target.`);
+      setState('WAITING_FOR_CONTINUATION', `NIFTY trigger-limit entry at ₹${limit.toFixed(2)} would reach the next target. No order sent; waiting for a fresh close above a higher target.`);
       return;
     }
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = 0;
     plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', 'Initial NIFTY entry was already at/above T1. Checking the latest completed 5-minute candle and live quote before any risk-checked continuation entry.');
+    setState('WAITING_FOR_CONTINUATION', 'NIFTY trigger-limit entry would reach T1. No order sent; checking completed candles for a continuation entry with room to the next target.');
     return;
   }
-  if (plan.currentStop >= ltp) {
+  if (plan.currentStop >= triggerPrice) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
     plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
-    setState('WAITING_FOR_CONTINUATION', 'Live price is at/below the protective stop reference; no entry sent. Waiting for a fresh completed candle and rechecking risk.');
-    return;
-  }
-  const limit = roundToTick(rawLimit, plan.public.tickSize, 'up');
-  if (limit >= nextTarget) {
-    plan.awaitingContinuation = true;
-    plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
-    plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', 'Tick-size rounding would put the entry at/above the next target. Waiting for a fresh completed close above a higher target.');
+    setState('WAITING_FOR_CONTINUATION', 'The planned entry trigger is at or below the stop reference. No order sent; waiting for a valid completed-candle setup.');
     return;
   }
   const estimatedTradeRisk = (limit - plan.currentStop) * plan.qty;
@@ -194,20 +189,73 @@ async function placeEntry(quote) {
     setState('DAILY_RISK_LOCK', `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}; MAX_DAILY_LOSS_INR is reached. No further entries will be sent; plan remains armed until manual disarm or market close.`);
     return;
   }
-  const response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'LMT', product: plan.public.product, validity: 'IOC', price: rupeesToPaise(limit) });
+  const response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
   const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
   plan.entryOrderIds = ids;
   if (plan.signal?.type === 'CONTINUATION') plan.continuationEntries += 1;
   plan.awaitingContinuation = false;
   plan.continuationMinTargetIndex = 0;
-  setState('ENTRY_SUBMITTED', `SAHI accepted the NIFTY ${plan.entrySide} entry request at a maximum ₹${limit.toFixed(2)}. Waiting for fill confirmation.`, { lastEvent: { type: 'ENTRY_SUBMITTED', at: Date.now(), orderIds: ids } });
+  plan.pendingEntryTrigger = triggerPrice;
+  plan.pendingEntryLimit = limit;
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit } });
 }
 
-async function syncEntry(orders) {
+async function syncEntry(orders, quote, minuteOfDay) {
   const entry = await findEntryOrder(orders);
   if (!entry) { setState('ENTRY_RECONCILIATION', 'Entry order is not visible in the latest SAHI order book. No duplicate order will be sent; check SAHI directly.'); return false; }
-  const filled = Math.max(0, Number(entry.filled_qty || 0));
+  let filled = Math.max(0, Number(entry.filled_qty || 0));
+  if (filled > 0 && activeOrder(entry)) {
+    try {
+      await sahi.cancelOrder(entry.order_id);
+      const afterCancel = await sahi.orders();
+      const cancelledEntry = afterCancel.find(order => String(order.order_id) === String(entry.order_id));
+      if (!cancelledEntry || activeOrder(cancelledEntry)) throw new Error('SAHI did not confirm cancellation of the unfilled trigger-order remainder.');
+      filled = Math.max(filled, Number(cancelledEntry.filled_qty || 0));
+    } catch (error) {
+      plan.paused = true;
+      setState('ENTRY_RECONCILIATION', `Entry partially filled but its remaining trigger order could not be cancelled: ${error.message}. Check SAHI immediately.`);
+      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY entry remainder is still active', message: error.message, action: 'Check the NIFTY trigger order and filled quantity in SAHI immediately.' });
+      return false;
+    }
+  }
+  if (filled === 0 && activeOrder(entry)) {
+    const ltp = paiseToRupees(Number(quote?.last_trade_price || 0));
+    const nextTarget = plan.public.targets[plan.nextTargetIndex];
+    const atCloseCutoff = minuteOfDay >= 15 * 60 + 25;
+    if (atCloseCutoff || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
+      try {
+        await sahi.cancelOrder(entry.order_id);
+        const afterCancel = await sahi.orders();
+        const cancelledEntry = afterCancel.find(order => String(order.order_id) === String(entry.order_id));
+        if (!cancelledEntry || activeOrder(cancelledEntry)) throw new Error('SAHI did not confirm cancellation of the pending trigger order.');
+        if (Number(cancelledEntry.filled_qty || 0) > 0) {
+          setState('ENTRY_RECONCILIATION', 'The trigger order filled during cancellation. Reconcile the fill in SAHI before proceeding.');
+          guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY trigger filled during cancellation', message: 'The broker reports a fill while the app was cancelling a pending trigger.', action: 'Check the NIFTY position and protective stop in SAHI immediately.' });
+          plan.paused = true;
+          return false;
+        }
+      } catch (error) {
+        plan.paused = true;
+        setState('ENTRY_RECONCILIATION', `Pending NIFTY trigger cancellation failed: ${error.message}. Check SAHI immediately.`);
+        guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY trigger order needs review', message: error.message, action: 'Check the NIFTY trigger order in SAHI immediately.' });
+        return false;
+      }
+      plan.entryOrderIds = [];
+      if (atCloseCutoff) {
+        plan.noMoreEntries = true;
+        setState('SESSION_CLOSING', 'Pending NIFTY trigger order cancelled before the 3:30 pm market close; no new entry will be sent.');
+      } else {
+        plan.awaitingContinuation = true;
+        plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
+        plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
+        setState('WAITING_FOR_CONTINUATION', `NIFTY premium reached the next target before the entry trigger filled. Pending order cancelled; waiting for a fresh completed candle.`);
+      }
+      return false;
+    }
+    setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} SL-LMT is waiting for trigger ₹${plan.pendingEntryTrigger.toFixed(2)} with limit ₹${plan.pendingEntryLimit.toFixed(2)}; current premium ₹${ltp.toFixed(2)}.`);
+    return true;
+  }
   if (filled > 0 && !plan.stopSubmitStarted) {
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
@@ -233,7 +281,7 @@ async function syncEntry(orders) {
     }
   }
   if (['REJECTED', 'CANCELLED'].includes(normalizeStatus(entry)) && filled === 0) {
-    setState('ENTRY_NOT_FILLED', `SAHI entry ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. Plan stopped; no automatic retry.`);
+    setState('ENTRY_NOT_FILLED', `SAHI trigger order ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. No automatic retry.`);
     plan.noMoreEntries = true;
     return false;
   }
@@ -461,7 +509,7 @@ async function tick() {
       return;
     }
     if (plan.entryOrderIds.length) {
-      const keepGoing = await syncEntry(orders);
+      const keepGoing = await syncEntry(orders, quoteData[String(plan.entryInstrumentId)], minuteOfDay);
       if (!keepGoing || !plan) return;
       if (plan.stopOrderId && plan.fillQty > 0) {
         const position = (await sahi.positions()).find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) > 0);

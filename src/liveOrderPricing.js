@@ -4,18 +4,28 @@ const roundToTick = (value, tick, direction = 'nearest') => {
   return Number((rounded * Number(tick)).toFixed(2));
 };
 
+const TRIGGER_LIMIT_GAP_INR = 0.5;
 const bufferTicks = () => {
   const configured = Number(process.env.LIVE_LIMIT_BUFFER_TICKS || 2);
   return Number.isFinite(configured) && configured >= 1 ? Math.floor(configured) : 2;
 };
 
+function buyTriggerLimitPrices(trigger, tick) {
+  const minimum = Number(tick);
+  if (!Number.isFinite(minimum) || minimum <= 0) throw new Error('A valid contract tick size is required to price the entry trigger order.');
+  const triggerPrice = roundToTick(Number(trigger), minimum, 'up');
+  const limitPrice = roundToTick(triggerPrice + TRIGGER_LIMIT_GAP_INR, minimum, 'up');
+  if (Math.abs(limitPrice - triggerPrice - TRIGGER_LIMIT_GAP_INR) > 1e-7) throw new Error('The contract tick size cannot represent the required ₹0.50 trigger-to-limit gap.');
+  return { triggerPrice, limitPrice };
+}
+
 function sellStopLimitPrice(trigger, tick) {
   const minimum = Number(tick);
   if (!Number.isFinite(minimum) || minimum <= 0) throw new Error('A valid contract tick size is required to price the protective stop-limit.');
-  const dprLower = Number(trigger.dprLower || 0);
-  const floor = dprLower > 0 ? Math.max(minimum, dprLower) : minimum;
-  const price = Math.max(floor, Number(trigger.price) - minimum * bufferTicks());
-  return roundToTick(price, minimum, 'down');
+  const triggerPrice = roundToTick(Number(trigger.price), minimum);
+  const limitPrice = roundToTick(triggerPrice - TRIGGER_LIMIT_GAP_INR, minimum, 'down');
+  if (Math.abs(triggerPrice - limitPrice - TRIGGER_LIMIT_GAP_INR) > 1e-7) throw new Error('The contract tick size cannot represent the required ₹0.50 protective stop gap.');
+  return limitPrice;
 }
 
 function sellExitLimitPrice(quote, tick) {
@@ -30,4 +40,4 @@ function sellExitLimitPrice(quote, tick) {
   return roundToTick(Math.max(floor, reference), minimum, 'down');
 }
 
-module.exports = { roundToTick, sellStopLimitPrice, sellExitLimitPrice };
+module.exports = { roundToTick, buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice };
