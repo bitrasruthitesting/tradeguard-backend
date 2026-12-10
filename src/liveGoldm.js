@@ -221,11 +221,10 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     return;
   }
   const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
-  const riskThreshold = Number(process.env.MAX_TRADE_RISK_INR || 1000);
   const positions = await sahi.positions();
   const openPositions = positions.filter(position => Number(position.net_qty || 0) !== 0);
   const master = await scripMaster.forPositions(openPositions);
-  const accountRisk = tradeRisk.accountRiskBudget(positions, orders, master.multipliers, dailyLossLimit, riskThreshold);
+  const accountRisk = tradeRisk.accountRiskBudget(positions, orders, master.multipliers, dailyLossLimit, tradeRisk.marketRiskLimits());
   if (accountRisk.unprotected.length) {
     plan.noMoreEntries = true;
     setState('RISK_RESERVATION_BLOCKED', `New entry paused: open NIFTY/GOLDM position(s) lack a confirmed stop (${accountRisk.unprotected.join(', ')}), so remaining daily risk cannot be calculated safely. Protect/reconcile them in SAHI first.`);
@@ -255,7 +254,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price. After fill, the protective stop will be calculated from the actual average fill and quantity to limit estimated loss to MAX_TRADE_RISK_INR or strategy Low, whichever is tighter.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: plan.currentStop } });
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price. After fill, the protective stop will use the actual average fill and quantity, capped by MAX_TRADE_RISK_GOLDM_INR or strategy Low, whichever is tighter.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: plan.currentStop } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -328,7 +327,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     if (plan.signal?.type === 'TARGET_REENTRY') plan.pendingReentry = null;
     plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
     plan.rejectedTargetExits = []; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
-    const riskThreshold = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+    const riskThreshold = tradeRisk.marketRiskLimits().GOLDM;
     const requestedStop = plan.currentStop;
     const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: riskThreshold, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
     if (!riskPlan) {

@@ -29,7 +29,8 @@ app.use(cors({
 app.use(express.json({ limit: '32kb' }));
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
-  maxTradeRiskInr: Number(process.env.MAX_TRADE_RISK_INR || 1000),
+  maxTradeRiskNiftyInr: tradeRisk.marketRiskLimits().NIFTY,
+  maxTradeRiskGoldmInr: tradeRisk.marketRiskLimits().GOLDM,
   maxLotsNifty: Number(process.env.MAX_LOTS_NIFTY || 1),
   maxLotsGold: Number(process.env.MAX_LOTS_GOLD || 1),
   lotSizes: (() => { try { return JSON.parse(process.env.LOT_SIZE_MAP_JSON || '{}'); } catch { return {}; } })()
@@ -271,8 +272,8 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
         && !cache.errors.positions && !cache.errors.orders;
       if (!snapshotsFresh) return { error: 'RISK_DATA_UNAVAILABLE', message: 'Fresh account positions/orders are not available. Verify your combined NIFTY+GOLDM exposure and stops in SAHI before placing a manual order.' };
       const dailyLimit = Number(config.maxDailyLossInr || 2000);
-      const perTradeLimit = Number(config.maxTradeRiskInr || 1000);
-      const account = tradeRisk.accountRiskBudget(cache.positions, cache.orders, cache.multipliers, dailyLimit, perTradeLimit);
+      const perTradeLimit = Number(config.maxTradeRiskGoldmInr || 1000);
+      const account = tradeRisk.accountRiskBudget(cache.positions, cache.orders, cache.multipliers, dailyLimit, { GOLDM: config.maxTradeRiskGoldmInr, NIFTY: config.maxTradeRiskNiftyInr });
       if (account.unprotected.length) return { error: 'RISK_RESERVATION_BLOCKED', message: `Open NIFTY/GOLDM position(s) lack confirmed stop coverage: ${account.unprotected.join(', ')}.` };
       const budget = account.remainingDailyRisk;
       if (!(budget > 0)) return { error: 'DAILY_RISK_LOCK', message: `Realized account P&L ₹${account.realizedPnl.toFixed(2)} plus reserved open/pending risk ₹${(account.reservedOpenRisk + account.pendingEntryRisk).toFixed(2)} has used the shared ₹${dailyLimit.toFixed(2)} daily budget.` };

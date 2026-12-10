@@ -187,7 +187,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       break;
     }
     let remainingLots = levels.lots;
-    const perTradeLimit = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+    const perTradeLimit = tradeRisk.marketRiskLimits()[String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'GOLDM' : 'NIFTY'];
     const requestedStop = current.stop;
     const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: perTradeLimit, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
     if (!riskPlan) {
@@ -212,7 +212,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
     const initialRisk = money(riskPlan.estimatedRisk);
-    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop is ₹${stop.toFixed(2)}${riskPlan.adjusted ? `, tightened from planned level ₹${requestedStop.toFixed(2)}` : ''}. Estimated loss to the stop, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)}${riskPlan.thresholdMet ? ` within the ₹${perTradeLimit.toFixed(2)} per-trade maximum` : `; the ₹${perTradeLimit.toFixed(2)} cap is not achievable with this contract's minimum tick and stop-limit gap`}.` });
+    const riskSettingName = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'MAX_TRADE_RISK_GOLDM_INR' : 'MAX_TRADE_RISK_NIFTY_INR';
+    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop is ₹${stop.toFixed(2)}${riskPlan.adjusted ? `, tightened from planned level ₹${requestedStop.toFixed(2)}` : ''}. Estimated loss to the stop, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)}${riskPlan.thresholdMet ? ` within the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} limit` : `; the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} cap is not achievable with this contract's minimum tick and stop-limit gap`}.` });
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);

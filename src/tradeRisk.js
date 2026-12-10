@@ -1,4 +1,23 @@
-function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTradeLimit) {
+function marketRiskLimits(env = process.env) {
+  // Retain compatibility with existing deployments while allowing each market
+  // to override the old shared value independently.
+  const legacy = Number(env.MAX_TRADE_RISK_INR);
+  const fallback = Number.isFinite(legacy) && legacy > 0 ? legacy : 1000;
+  const read = key => {
+    const configured = Number(env[key]);
+    return Number.isFinite(configured) && configured > 0 ? configured : fallback;
+  };
+  return { NIFTY: read('MAX_TRADE_RISK_NIFTY_INR'), GOLDM: read('MAX_TRADE_RISK_GOLDM_INR') };
+}
+
+function maxTradeRiskForSymbol(symbol, limits = marketRiskLimits()) {
+  const value = String(symbol || '').toUpperCase();
+  if (value.includes('NIFTY')) return Number(limits.NIFTY ?? limits.maxTradeRiskNiftyInr ?? limits.maxTradeRiskInr ?? 1000);
+  if (value.includes('GOLDM') || value.includes('GOLD MINI')) return Number(limits.GOLDM ?? limits.maxTradeRiskGoldmInr ?? limits.maxTradeRiskInr ?? 1000);
+  return Number(limits.NIFTY ?? limits.maxTradeRiskNiftyInr ?? limits.maxTradeRiskInr ?? 1000);
+}
+
+function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTradeLimits) {
   const realizedPnl = positions.reduce((sum, position) => sum + Number(position.realised_pnl || 0) / 100, 0);
   let reservedOpenRisk = 0;
   let pendingEntryRisk = 0;
@@ -53,7 +72,7 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
     if ((symbol.includes('NIFTY') || symbol.includes('GOLDM'))
       && ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING'].includes(status)
       && ['B', 'BUY'].includes(side) && type.includes('SL') && quantity > 0 && remaining > 0) {
-      pendingEntryRisk += Number(perTradeLimit) * (remaining / quantity);
+      pendingEntryRisk += maxTradeRiskForSymbol(symbol, perTradeLimits) * (remaining / quantity);
     }
   }
 
@@ -113,4 +132,4 @@ function limitStopAtRisk({ entryPrice, referenceStop, quantity, multiplier = 1, 
   return { stop, estimatedRisk: actualRisk, adjusted: stop > requestedStop + 0.001, thresholdMet: actualRisk <= budget + 0.01 };
 }
 
-module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk };
+module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk, marketRiskLimits, maxTradeRiskForSymbol };
