@@ -387,7 +387,8 @@ async function tick() {
   } finally { busy = false; }
 }
 
+const livePollInterval = Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000));
 setTimeout(tick, 7000);
-setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
+setTimeout(() => setInterval(tick, livePollInterval), Math.ceil(livePollInterval / 2));
 
 module.exports = { status, arm, disarm, keyMatches };

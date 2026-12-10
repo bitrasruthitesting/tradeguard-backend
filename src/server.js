@@ -275,7 +275,6 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
 app.get('/api/nifty/live-plan', (_req, res) => res.json(liveNifty.status()));
 app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
-    if (liveGoldm.status().armed) return res.status(409).json({ error: 'A GOLDM live plan is already armed. Disarm it before arming NIFTY.' });
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
     res.json(result);
   } catch (error) {
@@ -290,7 +289,6 @@ app.post('/api/nifty/live-plan/arm', async (req, res) => {
 app.get('/api/goldm/live-plan', (_req, res) => res.json(liveGoldm.status()));
 app.post('/api/goldm/live-plan/arm', async (req, res) => {
   try {
-    if (liveNifty.status().armed) return res.status(409).json({ error: 'A NIFTY live plan is already armed. Disarm it before arming GOLDM.' });
     const result = await liveGoldm.arm({ ...(req.body || {}), underlying: 'GOLDM' }, req.get('X-Live-Order-Key'));
     res.json(result);
   } catch (error) {
