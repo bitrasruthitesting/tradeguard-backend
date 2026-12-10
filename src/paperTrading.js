@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const tradeRisk = require('./tradeRisk');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
@@ -61,7 +62,7 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
 }
 
-function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true }) {
+function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0 }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -153,8 +154,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       const stop = stopOverride == null ? (crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1]) : money(stopOverride);
       const risk = price - stop;
       const reward = levels.targets[crossedTargetIndex + 1] - price;
-      const riskAmount = risk * levels.lotSize * levels.lots * multiplier;
-      if (risk <= 0 || reward < risk || riskAmount > Number(process.env.MAX_TRADE_RISK_INR || 500)) continue;
+      if (risk <= 0 || reward < risk) continue;
       return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex };
     }
     return null;
@@ -180,6 +180,21 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let lastLeg = null;
   result.trades = [];
   while (current) {
+    const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
+    const tradeRiskThreshold = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+    const dailyRiskBudget = dailyLossLimit + Number(realizedDailyPnl || 0) + cumulativePnl;
+    if (dailyRiskBudget <= 0) {
+      events.push({ timestamp: times[current.entryIndex], type: 'FRESH_SIGNAL_BLOCKED_DAILY_RISK', message: `Signal remains valid, but new entry paused: realized replay P&L ₹${money(Number(realizedDailyPnl || 0) + cumulativePnl).toFixed(2)} has used the ₹${dailyLossLimit.toFixed(2)} daily-loss threshold.` });
+      break;
+    }
+    const riskBudget = Math.min(tradeRiskThreshold, dailyRiskBudget);
+    const requestedStop = current.stop;
+    const riskPlan = tradeRisk.adjustStopToRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, riskBudget, tickSize: instruments.tickSize || 0.05 });
+    if (!riskPlan) {
+      events.push({ timestamp: times[current.entryIndex], type: 'RISK_BUDGET_TOO_SMALL', message: `Signal remains valid, but the available ₹${riskBudget.toFixed(2)} risk budget is too small to place the selected quantity with a valid stop at least one tick below entry ₹${current.entryPrice.toFixed(2)}. No simulated order was opened.` });
+      break;
+    }
+    current = { ...current, stop: riskPlan.stop, riskBudget };
     let remainingLots = levels.lots;
     let stop = current.stop;
     let highestTarget = current.targetIndex - 1;
@@ -197,6 +212,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       result.entry = { timestamp: times[current.entryIndex], side: 'BUY', optionType: entrySide, symbol: instrument.symbol, price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, lateEntry: current.lateEntry, initialStop: stop };
     }
     events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
+    const initialRisk = money((current.entryPrice - stop) * levels.lotSize * levels.lots * multiplier);
+    if (riskPlan.adjusted) {
+      events.push({ timestamp: times[current.entryIndex], type: 'RISK_STOP_TIGHTENED', price: current.entryPrice, originalStop: requestedStop, stop, risk: initialRisk, riskBudget, message: `Protective stop tightened from the strategy Low/reference ₹${requestedStop.toFixed(2)} to ₹${stop.toFixed(2)} so estimated initial risk fits the available ₹${riskBudget.toFixed(2)} budget. Opposite-leg invalidation still uses the original Low ₹${levels.low.toFixed(2)}.` });
+    }
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);
@@ -283,8 +302,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     // Target rejections may be re-entered once per target after a profitable
     // close and a fresh candle reclaim; each candidate still needs room and 1:1.
     const rejectedIndex = trade.exit?.reason === 'TARGET_REJECTION' ? trade.exit.targetIndex : null;
-    const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 1000);
-    const dailyRiskBlocked = cumulativePnl <= -dailyLossLimit;
+    const dailyRiskBlocked = Number(realizedDailyPnl || 0) + cumulativePnl <= -dailyLossLimit;
     if (dailyRiskBlocked && trade.exit?.reason === 'TARGET_REJECTION' && trade.grossPnl > 0) {
       events.push({ timestamp: trade.exit.timestamp, type: 'REENTRY_BLOCKED_DAILY_RISK', message: `Target-reclaim entry skipped because replay P&L ₹${money(cumulativePnl).toFixed(2)} has reached the configured daily loss limit ₹${dailyLossLimit.toFixed(2)}.` });
     }
@@ -331,7 +349,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let cursor = 0;
   let requireReset = false;
   let cumulativePnl = 0;
-  const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 1000);
+  const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
 
   while (cursor < times.length) {
     let signalIndex = -1;
@@ -359,20 +377,8 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       ceCandles: ceCandles.filter(item => Number(item[0]) >= signalTime),
       peCandles: peCandles.filter(item => Number(item[0]) >= signalTime)
     };
-    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize });
+    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize, realizedDailyPnl: cumulativePnl });
     const nextCycleNumber = result.cycleCount + 1;
-    const initialRisk = cycle.entry
-      ? (Number(cycle.entry.price) - Number(cycle.entry.initialStop))
-        * Number(levels.lotSize) * Number(levels.lots) * Number(cycle.priceMultiplier || 1)
-      : 0;
-    const maxTradeRisk = Number(process.env.MAX_TRADE_RISK_INR || 500);
-    if (cycle.entry && initialRisk > maxTradeRisk) {
-      for (const event of cycle.events.filter(item => ['SIGNAL', 'SKIP'].includes(item.type))) result.events.push({ ...event });
-      result.events.push({ timestamp: signalTime, type: 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', message: `GOLDM setup skipped: estimated initial risk ₹${money(initialRisk).toFixed(2)} exceeds MAX_TRADE_RISK_INR ₹${money(maxTradeRisk).toFixed(2)}. No simulated order was opened.` });
-      cursor = signalIndex + 1;
-      requireReset = true;
-      continue;
-    }
     for (const event of cycle.events) {
       const copied = { ...event };
       if (nextCycleNumber > 1 && copied.type === 'SIGNAL') {

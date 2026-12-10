@@ -1,0 +1,86 @@
+function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTradeLimit) {
+  const realizedPnl = positions.reduce((sum, position) => sum + Number(position.realised_pnl || 0) / 100, 0);
+  let reservedOpenRisk = 0;
+  let pendingEntryRisk = 0;
+  const unprotected = [];
+
+  for (const position of positions.filter(item => Number(item.net_qty || 0) !== 0)) {
+    const symbol = String(position.symbol || '').toUpperCase();
+    if (!symbol.includes('NIFTY') && !symbol.includes('GOLDM')) continue;
+    const netQty = Number(position.net_qty || 0);
+    const quantity = Math.abs(netQty);
+    const multiplier = Number(multipliers[String(position.instrument_id)]);
+    const average = Number(position.net_avg_price || 0) / 100;
+    if (netQty < 0 || !(multiplier > 0) || !(average > 0)) {
+      unprotected.push(symbol || String(position.instrument_id || 'unknown contract'));
+      continue;
+    }
+
+    const stops = orders.filter(order => {
+      const orderSymbol = String(order.symbol || '').toUpperCase();
+      const status = String(order.status || order.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
+      const side = String(order.txn_type || order.transaction_type || '').toUpperCase();
+      const type = String(order.order_type || '').toUpperCase();
+      return orderSymbol === symbol && ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING'].includes(status)
+        && type.startsWith('SL') && (!side || ['S', 'SELL'].includes(side));
+    }).sort((a, b) => Number(a.trigger_price || 0) - Number(b.trigger_price || 0));
+
+    let uncovered = quantity;
+    for (const order of stops) {
+      const orderQty = Number(order.qty ?? order.quantity);
+      const filled = Number(order.filled_qty ?? order.filledQty ?? 0);
+      const trigger = Number(order.trigger_price || 0) / 100;
+      const limit = Number(order.price || 0) / 100;
+      if (!(orderQty > 0) || !(trigger > 0)) continue;
+      const covered = Math.min(uncovered, Math.max(0, orderQty - filled));
+      if (!covered) continue;
+      const conservativeFill = limit > 0 ? Math.min(trigger, limit) : trigger;
+      reservedOpenRisk += Math.max(0, average - conservativeFill) * covered * multiplier;
+      uncovered -= covered;
+      if (uncovered <= 0) break;
+    }
+    if (uncovered > 0) unprotected.push(symbol || String(position.instrument_id || 'unknown contract'));
+  }
+
+  for (const order of orders) {
+    const symbol = String(order.symbol || '').toUpperCase();
+    const status = String(order.status || order.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
+    const side = String(order.txn_type || order.transaction_type || '').toUpperCase();
+    const type = String(order.order_type || '').toUpperCase();
+    const quantity = Number(order.qty ?? order.quantity);
+    const filled = Number(order.filled_qty ?? order.filledQty ?? 0);
+    const remaining = Math.max(0, quantity - filled);
+    if ((symbol.includes('NIFTY') || symbol.includes('GOLDM'))
+      && ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING'].includes(status)
+      && ['B', 'BUY'].includes(side) && type.includes('SL') && quantity > 0 && remaining > 0) {
+      pendingEntryRisk += Number(perTradeLimit) * (remaining / quantity);
+    }
+  }
+
+  const remainingDailyRisk = unprotected.length
+    ? 0
+    : Number(dailyLossLimit) + realizedPnl - reservedOpenRisk - pendingEntryRisk;
+  return { realizedPnl, reservedOpenRisk, pendingEntryRisk, remainingDailyRisk, unprotected };
+}
+
+function adjustStopToRisk({ entryPrice, referenceStop, quantity, multiplier = 1, riskBudget, tickSize = 0.05, exitBufferPrice = 0 }) {
+  const entry = Number(entryPrice);
+  const original = Number(referenceStop);
+  const units = Number(quantity) * Number(multiplier);
+  const budget = Number(riskBudget);
+  const tick = Number(tickSize);
+  const buffer = Math.max(0, Number(exitBufferPrice) || 0);
+  if (!(entry > 0 && original > 0 && units > 0 && budget > 0 && tick > 0) || original >= entry) return null;
+
+  const maxDistance = budget / units - buffer;
+  if (!(maxDistance > 0)) return null;
+  const rawStop = entry - maxDistance;
+  const roundedStop = Math.ceil((rawStop / tick) - 1e-8) * tick;
+  const stop = Number(Math.max(original, roundedStop).toFixed(2));
+  if (!(stop < entry)) return null;
+  const estimatedRisk = Number(((entry - stop + buffer) * units).toFixed(2));
+  if (estimatedRisk > budget + 0.01) return null;
+  return { stop, estimatedRisk, adjusted: stop > original + 0.001 };
+}
+
+module.exports = { accountRiskBudget, adjustStopToRisk };

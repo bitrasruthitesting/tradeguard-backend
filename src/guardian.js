@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const tradeRisk = require('./tradeRisk');
 
 const stateFile = path.join(__dirname, '..', 'data', 'guardian-state.json');
 let state = { protections: {}, alerts: [], seen: {}, dailyRealizedPnl: 0 };
@@ -87,7 +88,7 @@ function evaluate({ positions, orders, quotes, multipliers, status, config }) {
     const maxLots = /NIFTY/i.test(p.symbol) ? config.maxLotsNifty : /GOLD/i.test(p.symbol) ? config.maxLotsGold : null;
     if (lotSize > 0 && maxLots && Math.abs(Number(p.net_qty)) > lotSize * maxLots) pushAlert({ type: 'CRITICAL', priority: 'P0', title: 'Position size limit exceeded', message: `${p.symbol}: position is above ${maxLots} configured lot(s), using the supplied scrip-master lot size.`, positionKey: p.positionKey, action: 'Do not add to this position. Review size in your broker.' });
     const lossLimit = Number(config.maxTradeRiskInr);
-    if (p.pnl <= -lossLimit) pushAlert({ type: 'CRITICAL', priority: 'P0', title: 'Trade risk limit reached', message: `${p.symbol}: open loss is ₹${Math.abs(p.pnl).toFixed(2)}; configured risk limit is ₹${lossLimit}.`, positionKey: p.positionKey, action: 'Follow your predefined protective exit plan. Never widen your stop.' });
+    if (p.pnl <= -lossLimit) pushAlert({ type: 'CRITICAL', priority: 'P0', title: 'Trade risk threshold exceeded', message: `${p.symbol}: open loss is ₹${Math.abs(p.pnl).toFixed(2)}; configured reference threshold is ₹${lossLimit}. This is an alert, not an automatic exit.`, positionKey: p.positionKey, action: 'Follow your predefined protective exit plan. Never widen your stop.' });
     if (p.protection?.stopLoss != null) {
       const breached = Number(p.net_qty) > 0 ? p.ltp <= p.protection.stopLoss : p.ltp >= p.protection.stopLoss;
       if (breached) pushAlert({ type: 'CRITICAL', priority: 'P0', title: 'Your defined stop level was reached', message: `${p.symbol}: last price ₹${p.ltp.toFixed(2)} crossed your saved stop level ₹${p.protection.stopLoss.toFixed(2)}.`, positionKey: p.positionKey, action: 'Check the broker for executable price and order status; this alert does not place an exit.' });
@@ -126,7 +127,8 @@ function evaluate({ positions, orders, quotes, multipliers, status, config }) {
   const openPnl = active.some(p => p.pnl == null) ? null : active.reduce((sum, p) => sum + p.pnl, 0);
   const realizedPnl = positions.reduce((sum, p) => sum + Number(p.realised_pnl || 0) / 100, 0);
   const dailyPnl = openPnl == null ? null : openPnl + realizedPnl;
-  if (dailyPnl != null && dailyPnl <= -Number(config.maxDailyLossInr)) pushAlert({ type: 'EMOTIONAL', priority: 'P0', title: 'Daily loss limit reached', message: `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}. Your configured daily limit is ₹${config.maxDailyLossInr}.`, action: 'Stop opening new trades and take a break. Trading lock is a reminder only; SAHI order entry remains manual.' });
+  const accountRisk = tradeRisk.accountRiskBudget(positions, orders, multipliers, Number(config.maxDailyLossInr), Number(config.maxTradeRiskInr));
+  if (accountRisk.remainingDailyRisk <= 0) pushAlert({ type: 'EMOTIONAL', priority: 'P0', title: 'Daily risk budget exhausted', message: `Realized account P&L is ₹${accountRisk.realizedPnl.toFixed(2)}, open NIFTY/GOLDM stop risk is ₹${accountRisk.reservedOpenRisk.toFixed(2)}, and pending-entry risk is ₹${accountRisk.pendingEntryRisk.toFixed(2)} against the ₹${config.maxDailyLossInr} shared daily threshold. New entries pause; open positions are not auto-closed.`, action: accountRisk.unprotected.length ? `Protect or reconcile these positions first: ${accountRisk.unprotected.join(', ')}.` : 'Review open positions and their broker-held stops. Existing trades continue under their current protection plan.' });
   if ((!status.connected || status.stale) && sahiConfigured()) pushAlert({ type: 'SYSTEM', priority: 'P0', title: status.stale ? 'SAHI data is stale' : 'SAHI data connection unavailable', message: status.error || 'Live account data is unavailable or older than the freshness limit.', action: 'Check your broker directly. Do not rely on stale prices or protection status.' });
   save();
   return { positions: active, alerts: state.alerts, dailyOpenPnl: openPnl, dailyPnl, protectionCount: Object.keys(state.protections).length };

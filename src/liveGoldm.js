@@ -1,6 +1,7 @@
 const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
+const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
@@ -180,7 +181,7 @@ function finishOrContinueAfterExit(reason, exitAverage) {
   setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; the closed setup is finished. GOLDM will only consider another order after the option legs reset and a fresh full-candle break below Low; entry, trade-risk and daily-loss checks still apply until 11:00 pm IST.`);
 }
 
-async function placeEntry(quote, reversalQuote) {
+async function placeEntry(quote, reversalQuote, orders = []) {
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
   const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
@@ -219,36 +220,38 @@ async function placeEntry(quote, reversalQuote) {
     setState('WAITING_FOR_CONTINUATION', 'Live price is at/below the protective stop reference; no entry sent. Waiting for a fresh completed candle and rechecking risk.');
     return;
   }
-  const estimatedTradeRisk = (limit - plan.currentStop) * plan.qty * Number(plan.pair.priceMultiplier || 1);
-  if (estimatedTradeRisk > Number(process.env.MAX_TRADE_RISK_INR || 500)) {
-    plan.awaitingContinuation = true;
-    plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
-    plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
-    setState('WAITING_FOR_CONTINUATION', `Estimated GOLDM risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order sent; waiting for a fresh candle and safer entry window.`);
+  const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
+  const riskThreshold = Number(process.env.MAX_TRADE_RISK_INR || 1000);
+  const positions = await sahi.positions();
+  const openPositions = positions.filter(position => Number(position.net_qty || 0) !== 0);
+  const master = await scripMaster.forPositions(openPositions);
+  const accountRisk = tradeRisk.accountRiskBudget(positions, orders, master.multipliers, dailyLossLimit, riskThreshold);
+  if (accountRisk.unprotected.length) {
+    plan.noMoreEntries = true;
+    setState('RISK_RESERVATION_BLOCKED', `New entry paused: open NIFTY/GOLDM position(s) lack a confirmed stop (${accountRisk.unprotected.join(', ')}), so remaining daily risk cannot be calculated safely. Protect/reconcile them in SAHI first.`);
     return;
   }
+  const riskBudget = Math.min(riskThreshold, accountRisk.remainingDailyRisk);
+  if (!(riskBudget > 0)) {
+    plan.noMoreEntries = true;
+    setState('DAILY_RISK_LOCK', `New entry paused: realized account P&L is ₹${accountRisk.realizedPnl.toFixed(2)}, confirmed open-position stop risk is ₹${accountRisk.reservedOpenRisk.toFixed(2)}, and pending NIFTY/GOLDM entry risk is ₹${accountRisk.pendingEntryRisk.toFixed(2)} against the ₹${dailyLossLimit.toFixed(2)} shared daily threshold.`);
+    return;
+  }
+  const requestedStop = plan.currentStop;
+  const multiplier = Number(plan.pair.priceMultiplier || 1);
+  const riskPlan = tradeRisk.adjustStopToRisk({ entryPrice: limit, referenceStop: requestedStop, quantity: plan.qty, multiplier, riskBudget, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+  if (!riskPlan) {
+    plan.noMoreEntries = true;
+    setState('RISK_BUDGET_TOO_SMALL', `The signal is valid, but available risk ₹${riskBudget.toFixed(2)} cannot cover even a one-tick stop for ${plan.qty} GOLDM units. No order was sent; review remaining daily risk and quantity.`);
+    return;
+  }
+  plan.currentStop = riskPlan.stop;
+  const estimatedTradeRisk = riskPlan.estimatedRisk;
   if (['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type) && nextTarget - limit < limit - plan.currentStop) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
     plan.processedCandle = latestClosedCandleCursor();
     setState('WAITING_FOR_CONTINUATION', 'GOLDM continuation does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.');
-    return;
-  }
-  const positions = await sahi.positions();
-  const openPositions = positions.filter(position => Number(position.net_qty || 0) !== 0);
-  let dailyPnl = positions.reduce((sum, position) => sum + Number(position.realised_pnl || 0) / 100, 0);
-  if (openPositions.length) {
-    const ids = openPositions.map(position => Number(position.instrument_id)).filter(Number.isInteger);
-    const [quotes, master] = await Promise.all([sahi.quotes(ids), scripMaster.forPositions(openPositions)]);
-    for (const position of openPositions) {
-      const quote = quotes[String(position.instrument_id)]; const multiplier = master.multipliers[String(position.instrument_id)];
-      if (!quote || multiplier == null) throw new Error('Cannot verify account-wide open P&L before entry; refusing to place a new trade.');
-      dailyPnl += ((Number(quote.last_trade_price) - Number(position.net_avg_price || 0)) * Number(position.net_qty) * Number(multiplier)) / 100;
-    }
-  }
-  if (dailyPnl <= -Number(process.env.MAX_DAILY_LOSS_INR || 1000)) {
-    plan.noMoreEntries = true;
-    setState('DAILY_RISK_LOCK', `Today's realized and open P&L is ₹${dailyPnl.toFixed(2)}; MAX_DAILY_LOSS_INR is reached. No further entries will be sent; plan remains armed until manual disarm or market close.`);
     return;
   }
   const response = await sahi.placeOrder({ exchange_segment: 'MCX', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
@@ -262,7 +265,8 @@ async function placeEntry(quote, reversalQuote) {
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit } });
+  const stopNote = riskPlan.adjusted ? ` Protective stop was tightened from ₹${requestedStop.toFixed(2)} to ₹${plan.currentStop.toFixed(2)}; estimated stop risk is ₹${estimatedTradeRisk.toFixed(2)} within available budget ₹${riskBudget.toFixed(2)}. Opposite-leg invalidation still uses the original Low ₹${plan.public.low.toFixed(2)}.` : ` Estimated stop risk is ₹${estimatedTradeRisk.toFixed(2)} within available budget ₹${riskBudget.toFixed(2)}.`;
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price.${stopNote}`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, estimatedRisk: estimatedTradeRisk, riskBudget, stop: plan.currentStop, originalStop: requestedStop, riskStopAdjusted: riskPlan.adjusted } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -625,7 +629,7 @@ async function tick() {
         const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
         setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed 5-minute candle reclaimed T${crossed + 1}. Attempting a limit-trigger entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}, subject to the risk and room checks.`);
-        await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
+        await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }
       const observed = plan.lastContinuationCloseTargetIndex;
@@ -678,7 +682,7 @@ async function tick() {
       }
       if (ceBreak || peBreak) plan.freshSignalResetSeen = false;
     }
-    if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)]);
+    if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
   } catch (error) {
     if (plan) plan.paused = true;
     setState('EXECUTION_ERROR', `${error.message} No automatic retry is being made; reconcile current positions and orders in SAHI.`);

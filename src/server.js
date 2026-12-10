@@ -5,6 +5,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
+const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const liveGoldm = require('./liveGoldm');
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
@@ -27,8 +28,8 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '32kb' }));
 const config = {
-  maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 1000),
-  maxTradeRiskInr: Number(process.env.MAX_TRADE_RISK_INR || 500),
+  maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
+  maxTradeRiskInr: Number(process.env.MAX_TRADE_RISK_INR || 1000),
   maxLotsNifty: Number(process.env.MAX_LOTS_NIFTY || 1),
   maxLotsGold: Number(process.env.MAX_LOTS_GOLD || 1),
   lotSizes: (() => { try { return JSON.parse(process.env.LOT_SIZE_MAP_JSON || '{}'); } catch { return {}; } })()
@@ -260,9 +261,25 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     const signalAfterExit = Boolean(signal && activeExit?.timestamp != null && Number(signal.timestamp) > Number(activeExit.timestamp));
     const pendingFreshEntry = Boolean(signalAfterExit && (!activeEntry || Number(activeEntry.timestamp) <= Number(signal.timestamp)));
     const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
-    const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK'].includes(event.type));
+    const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', 'RISK_BUDGET_TOO_SMALL'].includes(event.type));
     const activeStopMove = activeEntry ? run.events.filter(event => event.type === 'STOP_MOVE' && Number(event.timestamp || 0) >= Number(activeEntry.timestamp || 0)).at(-1) : null;
     const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: pendingFreshEntry ? null : (activeEntry?.price ?? null), simulatedExit: activeExit?.price ?? null, simulatedStop: pendingFreshEntry ? input.low : activeEntry ? (activeStopMove?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
+    const manualRiskForEntry = entryPrice => {
+      const now = Date.now();
+      const snapshotsFresh = cache.times.positions > 0 && cache.times.orders > 0
+        && now - cache.times.positions <= 60000 && now - cache.times.orders <= 60000
+        && !cache.errors.positions && !cache.errors.orders;
+      if (!snapshotsFresh) return { error: 'RISK_DATA_UNAVAILABLE', message: 'Fresh account positions/orders are not available. Verify your combined NIFTY+GOLDM exposure and stops in SAHI before placing a manual order.' };
+      const dailyLimit = Number(config.maxDailyLossInr || 2000);
+      const perTradeLimit = Number(config.maxTradeRiskInr || 1000);
+      const account = tradeRisk.accountRiskBudget(cache.positions, cache.orders, cache.multipliers, dailyLimit, perTradeLimit);
+      if (account.unprotected.length) return { error: 'RISK_RESERVATION_BLOCKED', message: `Open NIFTY/GOLDM position(s) lack confirmed stop coverage: ${account.unprotected.join(', ')}.` };
+      const budget = Math.min(perTradeLimit, account.remainingDailyRisk);
+      if (!(budget > 0)) return { error: 'DAILY_RISK_LOCK', message: `Realized account P&L ₹${account.realizedPnl.toFixed(2)} plus reserved open/pending risk ₹${(account.reservedOpenRisk + account.pendingEntryRisk).toFixed(2)} has used the shared ₹${dailyLimit.toFixed(2)} daily budget.` };
+      const stopPlan = tradeRisk.adjustStopToRisk({ entryPrice, referenceStop: input.low, quantity: input.lotSize * input.lots, multiplier: pair.priceMultiplier, riskBudget: budget, tickSize: pair.tickSize, exitBufferPrice: 0.5 });
+      if (!stopPlan) return { error: 'RISK_BUDGET_TOO_SMALL', message: `Available risk ₹${budget.toFixed(2)} cannot cover even a one-tick stop for the selected GOLDM quantity.` };
+      return { stopPlan, budget, account };
+    };
     if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
       recommendation.state = 'RISK_BLOCKED';
       recommendation.nextStep = `${riskBlock.message} No order was placed by this monitor.`;
@@ -273,11 +290,20 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       } else if (entryLtp >= input.high) {
         const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
         const trigger = Math.round((limit - 0.5) * 100) / 100;
+        const risk = manualRiskForEntry(limit);
+        if (risk.error) {
+          recommendation.state = risk.error;
+          recommendation.nextStep = `${risk.message} No manual entry is recommended until risk can be calculated.`;
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
         recommendation.state = 'FRESH_ENTRY_REVIEW';
         recommendation.suggestedEntry = limit;
         recommendation.suggestedTrigger = trigger;
         recommendation.suggestedLimit = limit;
-        recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). Confirm the signal is still valid, exposure and risk are within your limits, and you have no duplicate order or position. This is a prompt; no order was sent.`;
+        recommendation.suggestedStop = risk.stopPlan.stop;
+        recommendation.estimatedRisk = risk.stopPlan.estimatedRisk;
+        recommendation.riskBudget = risk.budget;
+        recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap), with protective stop ₹${risk.stopPlan.stop.toFixed(2)}. The stop is tightened from Low ₹${input.low.toFixed(2)} to fit available risk ₹${risk.budget.toFixed(2)}; the original Low remains the opposite-leg invalidation level. Verify the signal and enter these orders yourself in SAHI.`;
       } else {
         recommendation.state = 'FRESH_SIGNAL_WAITING';
         recommendation.nextStep = `Fresh ${breakSide} full-range break confirmed after the reset. Watch GOLDM ${entrySide}; if its premium reaches High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger ₹${input.high.toFixed(2)} and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
@@ -292,10 +318,19 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     } else if (!activeEntry && signal && entryLtp != null && entryLtp >= input.high) {
       recommendation.state = 'ENTRY_REVIEW';
       const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
+      const risk = manualRiskForEntry(limit);
+      if (risk.error) {
+        recommendation.state = risk.error;
+        recommendation.nextStep = `${risk.message} No manual entry is recommended until risk can be calculated.`;
+        return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+      }
       recommendation.suggestedEntry = limit;
       recommendation.suggestedTrigger = Math.round((limit - 0.5) * 100) / 100;
       recommendation.suggestedLimit = limit;
-      recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). Check risk and existing orders; this monitor does not place it.`;
+      recommendation.suggestedStop = risk.stopPlan.stop;
+      recommendation.estimatedRisk = risk.stopPlan.estimatedRisk;
+      recommendation.riskBudget = risk.budget;
+      recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap), with protective stop ₹${risk.stopPlan.stop.toFixed(2)}. The stop is tightened from Low ₹${input.low.toFixed(2)} to fit available risk ₹${risk.budget.toFixed(2)}; original Low remains the opposite-leg invalidation level. Check the broker and place the orders manually.`;
     } else if (signal && !activeEntry) {
       recommendation.state = 'WAITING_FOR_ENTRY';
       recommendation.nextStep = `Signal confirmed; monitor GOLDM ${entrySide}. At High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger at High and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
