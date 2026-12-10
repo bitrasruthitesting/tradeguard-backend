@@ -26,7 +26,7 @@ function status() {
   return {
     enabled: process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
-    plan: plan ? { ...plan.public, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
     lastEvent: latest.lastEvent || null
@@ -75,6 +75,8 @@ async function arm(input, key) {
     entrySide: null, entrySymbol: null, entryInstrumentId: null, reversalInstrumentId: null, reversalExitTriggered: false, entryPrice: null,
     entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
+    breakevenArmed: false, t2ConfirmedAt: null, trailingStop: null, structureTrailTriggered: false,
+    rejectedTargetExits: [], trailingExitAttempted: false, finalExitAttempted: false,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
   setState('ARMED_WAITING_SIGNAL', 'Armed. Watching completed 5-minute option candles; no order has been sent yet.');
@@ -123,10 +125,10 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     return;
   }
   const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
-  const bounded = plan.continuationEntries < plan.public.targets.length - 1;
-  if (exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
+  const bounded = plan.continuationEntries < 1;
+  if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
     plan.awaitingContinuation = true;
-    plan.continuationMinTargetIndex = plan.nextTargetIndex;
+    plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
     plan.lastContinuationCloseTargetIndex = -1;
     plan.entryOrderIds = [];
     plan.stopOrderId = null;
@@ -188,6 +190,13 @@ async function placeEntry(quote, reversalQuote) {
     plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
     plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
     setState('WAITING_FOR_CONTINUATION', `Estimated NIFTY risk ₹${estimatedTradeRisk.toFixed(2)} exceeds MAX_TRADE_RISK_INR. No order sent; waiting for a fresh candle and safer entry window.`);
+    return;
+  }
+  if (plan.signal?.type === 'CONTINUATION' && nextTarget - limit < limit - plan.currentStop) {
+    plan.awaitingContinuation = true;
+    plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
+    plan.processedCandle = latestClosedCandleCursor();
+    setState('WAITING_FOR_CONTINUATION', `NIFTY continuation does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.`);
     return;
   }
   const positions = await sahi.positions();
@@ -286,6 +295,8 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
     plan.stopSubmitStarted = true;
+    plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
+    plan.rejectedTargetExits = []; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
     const trigger = roundToTick(plan.currentStop, plan.public.tickSize);
     if (trigger >= plan.entryPrice) {
       setState('PROTECTION_FAILED', 'Entry filled, but configured stop is not below the confirmed average entry. Verify and exit/protect this position in SAHI immediately.');
@@ -320,17 +331,8 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     }
     if (stop && normalizeStatus(stop) === 'COMPLETED') {
       const stopFillAverage = paiseToRupees(Number(stop.avg_price || 0));
-      if (!plan.reversalExitTriggered && plan.continuationEntries < plan.public.targets.length - 1 && plan.nextTargetIndex < plan.public.targets.length - 1 && plan.nextTargetIndex > 0 && stopFillAverage > plan.entryPrice) {
-        plan.awaitingContinuation = true;
-        plan.continuationMinTargetIndex = plan.nextTargetIndex;
-        plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0; plan.entryPrice = null;
-        plan.entryTrigger = null;
-        plan.processedCandle = latestClosedCandleCursor();
-        setState('WAITING_FOR_CONTINUATION', `NIFTY stop filled at the profit-protecting ₹${plan.currentStop.toFixed(2)} level. Checking the latest completed candle and live price for a risk-checked continuation entry.`);
-      } else {
-        setState('STOP_FILLED', `SAHI reports the protective stop filled at ₹${stopFillAverage.toFixed(2)}. No further entry: the fill was not confirmed as profitable or no higher target remains.`);
-        plan.noMoreEntries = true;
-      }
+      setState('STOP_FILLED', `SAHI reports the protective stop filled at ₹${stopFillAverage.toFixed(2)}. No automatic re-entry follows a broker stop fill; a continuation is considered only after a confirmed profitable structure-trail exit.`);
+      plan.noMoreEntries = true;
       return false;
     }
   }
@@ -441,30 +443,62 @@ async function closePosition(reason, orders) {
 }
 
 async function manageCompletedBars(candles, orders) {
-  const ordered = bars(candles).filter(bar => bar.volume > 0 && bar.time + 5 * 60_000 > plan.managedCandle).sort((a, b) => a.time - b.time);
+  const candles5m = bars(candles).sort((a, b) => a.time - b.time);
+  const ordered = candles5m.filter(bar => bar.volume > 0 && bar.time + 5 * 60_000 > plan.managedCandle && bar.time + 5 * 60_000 <= Date.now());
   for (const bar of ordered) {
-    const nextTarget = plan.public.targets[plan.nextTargetIndex];
-    if (nextTarget == null) return;
-    if (bar.high >= nextTarget && bar.close < nextTarget) {
+    const index = candles5m.findIndex(candle => candle.time === bar.time);
+    const finalTargetIndex = plan.public.targets.length - 1;
+    if (plan.trailingStop != null && bar.close <= plan.trailingStop && !plan.trailingExitAttempted) {
       plan.managedCandle = bar.time;
-      await closePosition(`T${plan.nextTargetIndex + 1} was touched but the completed candle closed below it`, orders);
+      plan.structureTrailTriggered = true;
+      plan.trailingExitAttempted = true;
+      await closePosition(`Completed 5-minute close ₹${bar.close.toFixed(2)} fell below confirmed swing trail ₹${plan.trailingStop.toFixed(2)}`, orders);
       return;
     }
-    let confirmedTargetCount = plan.nextTargetIndex;
-    while (confirmedTargetCount < plan.public.targets.length && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
-    if (confirmedTargetCount === plan.public.targets.length) {
+    if (bar.high >= plan.public.targets[finalTargetIndex] && !plan.finalExitAttempted) {
       plan.managedCandle = bar.time;
-      await closePosition('Completed candle confirmed T Final', orders);
+      plan.finalExitAttempted = true;
+      await closePosition('T Final limit was reached on the completed 5-minute candle', orders);
       return;
     }
-    if (confirmedTargetCount > plan.nextTargetIndex) {
-      const newStop = roundToTick(plan.public.targets[confirmedTargetCount - 1], plan.public.tickSize);
-      if (!plan.stopOrderId) throw new Error('Position has no broker stop ID while trailing.');
+    let touchedTarget = false;
+    for (let targetIndex = plan.nextTargetIndex; targetIndex < finalTargetIndex; targetIndex += 1) {
+      if (bar.high < plan.public.targets[targetIndex]) continue;
+      if (bar.close < plan.public.targets[targetIndex]) {
+        if (!plan.rejectedTargetExits.includes(targetIndex)) {
+          plan.rejectedTargetExits.push(targetIndex);
+          plan.managedCandle = bar.time;
+          setState('TARGET_REJECTION_EXIT', `Price touched T${targetIndex + 1} but the completed candle closed below it at ₹${bar.close.toFixed(2)}. Sending a limit exit for the remaining position at the current market quote.`, { lastEvent: { type: 'TARGET_REJECTION_EXIT', at: Date.now(), target: targetIndex + 1, close: bar.close } });
+          await closePosition(`T${targetIndex + 1} rejection: completed candle closed below the target`, orders);
+          return;
+        }
+        continue;
+      }
+      touchedTarget = true;
+    }
+    if (touchedTarget && !plan.breakevenArmed) {
+      const newStop = roundToTick(Math.max(plan.currentStop, Number(plan.entryPrice)), plan.public.tickSize, 'up');
+      if (!plan.stopOrderId || newStop < Number(plan.entryPrice)) throw new Error('Cannot confirm a valid breakeven protective stop; check the open position in SAHI immediately.');
       const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
       await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
-      plan.nextTargetIndex = confirmedTargetCount;
       plan.currentStop = newStop;
-      setState('STOP_TRAILED', `Completed 5-minute candle confirmed through T${plan.nextTargetIndex}. SAHI stop moved to ₹${newStop.toFixed(2)} for the next candle.`, { lastEvent: { type: 'STOP_TRAILED', at: Date.now(), target: plan.nextTargetIndex, stop: newStop } });
+      plan.breakevenArmed = true;
+      setState('BREAKEVEN_PROTECTED', `A target was touched. SAHI's hard protective stop moved to breakeven ₹${newStop.toFixed(2)} for subsequent candles; target-touch candles do not trigger a stop move mid-candle.`, { lastEvent: { type: 'BREAKEVEN_PROTECTED', at: Date.now(), stop: newStop } });
+    }
+    let confirmedTargetCount = plan.nextTargetIndex;
+    while (confirmedTargetCount < finalTargetIndex && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
+    if (confirmedTargetCount > plan.nextTargetIndex) {
+      const previousCount = plan.nextTargetIndex;
+      plan.nextTargetIndex = confirmedTargetCount;
+      if (previousCount < 2 && confirmedTargetCount >= 2) plan.t2ConfirmedAt = bar.time;
+      setState('TARGET_CONFIRMED', `Completed 5-minute candle closed above T${confirmedTargetCount} at ₹${bar.close.toFixed(2)}. Broker hard stop remains at breakeven; any swing trail is close-confirmed.`, { lastEvent: { type: 'TARGET_CONFIRMED', at: Date.now(), target: confirmedTargetCount, close: bar.close } });
+    }
+    if (plan.t2ConfirmedAt != null && index >= 2) {
+      const candidate = paperTrading.structureTrailCandidate(candles5m, index, { afterCandleTime: plan.t2ConfirmedAt, entryPrice: plan.entryPrice, existingStop: plan.trailingStop ?? plan.currentStop, tickSize: plan.public.tickSize });
+      if (candidate) {
+        plan.trailingStop = candidate.stop;
+        setState('STRUCTURE_TRAIL_UPDATED', `T2 is accepted. Confirmed swing low ₹${candidate.pivotLow.toFixed(2)} produced a close-only trail at ₹${candidate.stop.toFixed(2)}. The broker breakeven stop remains as hard protection.`, { lastEvent: { type: 'STRUCTURE_TRAIL_UPDATED', at: Date.now(), stop: candidate.stop, pivotLow: candidate.pivotLow } });
+      }
     }
     plan.managedCandle = bar.time;
   }
