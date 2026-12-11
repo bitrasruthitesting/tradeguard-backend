@@ -63,6 +63,16 @@ async function putInput(scope, market, date, value) {
   return true;
 }
 
+async function importInputIfMissing(scope, market, date, value) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('strategy_inputs');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  const safeValue = { ...value };
+  delete safeValue.scope; delete safeValue.market; delete safeValue.date;
+  await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, scope, market, date, createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
+  return true;
+}
+
 async function deleteInput(scope, market, date) {
   if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
   const c = collection('strategy_inputs');
@@ -146,7 +156,7 @@ async function putTemporary(key, value, date = todayIST()) {
 async function close() { if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
-  initialize, status, todayIST, getInput, putInput, deleteInput, getTimeline, putTimeline,
+  initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
   appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns,
   loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
 };

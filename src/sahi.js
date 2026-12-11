@@ -306,8 +306,9 @@ const sahi = {
     quoteQueue = request.catch(() => {});
     return request;
   },
-  async candles(instrumentId, size, from, to) {
+  async candles(instrumentId, size, from, to, includeOi = false) {
     const params = new URLSearchParams({ instrument_id: String(instrumentId), size, from: String(from), to: String(to), include_partial: 'false' });
+    if (includeOi) params.set('oi', 'true');
     return (await get(`/marketdata/candles?${params}`)).candles || [];
   }
 };

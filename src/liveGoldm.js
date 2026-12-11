@@ -5,6 +5,7 @@ const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
 const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
+const continuationRules = require('./continuationRules');
 
 const IST = 'Asia/Kolkata';
 const GOLDM_CLOSE_MINUTES = 23 * 60;
@@ -24,7 +25,7 @@ const roundToTick = (value, tick, direction = 'nearest') => {
 const normalizeStatus = order => String(order?.status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
 const activeOrder = order => ['OPEN', 'OPENPARTIAL'].includes(normalizeStatus(order));
 const stopOrder = order => Number(order?.trigger_price || 0) > 0 && String(order?.order_type || '').toUpperCase().startsWith('SL');
-const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0) }));
+const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0), openInterest: Number(c[6]) > 0 ? Number(c[6]) : null }));
 
 function status() {
   const enabled = !GOLDM_MANUAL_ONLY && process.env.LIVE_ORDERS_ENABLED === 'true' && process.env.LIVE_GOLDM_ORDERS_ENABLED === 'true' && process.env.SAHI_GOLDM_LIVE_CONFIRMED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured();
@@ -136,8 +137,7 @@ function finishOrContinueAfterExit(reason, exitAverage) {
   const rejectedTargetIndex = wasReversalExit ? null : plan.pendingReentry?.targetIndex;
   const targetReentryAllowed = rejectedTargetIndex != null
     && rejectedTargetIndex < plan.public.targets.length - 1
-    && exitAverage > Number(plan.entryPrice || 0)
-    && Number(plan.reentriesByTarget[rejectedTargetIndex] || 0) < 1;
+    && exitAverage > Number(plan.entryPrice || 0);
   if (targetReentryAllowed) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = rejectedTargetIndex;
@@ -151,9 +151,8 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     setState('WAITING_FOR_TARGET_REENTRY', `${reason}; SAHI confirmed a profitable target-rejection exit. Waiting for a later completed close back above T${rejectedTargetIndex + 1}, then rechecking entry room and risk.`);
     return;
   }
-  const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
-  const bounded = plan.continuationEntries < 1;
-  if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
+  const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length;
+  if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
     plan.lastContinuationCloseTargetIndex = -1;
@@ -640,8 +639,8 @@ async function tick() {
     }
     const from = paperTrading.istTimestamp(today, '09:00:00');
     const [ce, pe, quoteData, orders] = await Promise.all([
-      sahi.candles(plan.pair.ce.id, '5m', from, Date.now()),
-      sahi.candles(plan.pair.pe.id, '5m', from, Date.now()),
+      sahi.candles(plan.pair.ce.id, '5m', from, Date.now(), true),
+      sahi.candles(plan.pair.pe.id, '5m', from, Date.now(), true),
       sahi.quotes([plan.pair.ce.id, plan.pair.pe.id]),
       sahi.orders()
     ]);
@@ -649,8 +648,13 @@ async function tick() {
       const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
       const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
       const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
+      const alignedCompletedTimes = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now()).sort((a, b) => a - b);
+      const entryBars = alignedCompletedTimes.map(time => (plan.entrySide === 'CE' ? ceBars : peBars).get(time));
+      const oppositeBars = alignedCompletedTimes.map(time => (plan.reversalInstrumentId === plan.pair.ce.id ? ceBars : peBars).get(time));
+      let lastFilterReason = 'Waiting for a completed reclaim candle.';
       for (const time of times) {
         const bar = plan.entrySide === 'CE' ? ceBars.get(time) : peBars.get(time);
+        const oppositeBar = plan.reversalInstrumentId === plan.pair.ce.id ? ceBars.get(time) : peBars.get(time);
         plan.processedCandle = time;
         if (!bar.volume) continue;
         let crossed = -1;
@@ -659,6 +663,10 @@ async function tick() {
         if (crossed < plan.continuationMinTargetIndex) continue;
         const candleConfirmedTarget = crossed;
         const offset = 20;
+        const entryBarIndex = entryBars.findIndex(item => item.time === time);
+        const fixedStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : null;
+        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[plan.continuationMinTargetIndex], targets: plan.public.targets, entryOffset: 20, tickSize: plan.public.tickSize, fixedStop });
+        if (!confirmation.ok) { lastFilterReason = confirmation.reason; continue; }
         const liveEntryQuote = paiseToRupees(Number(quoteData[String(plan.entryInstrumentId)]?.last_trade_price || 0));
         if (!(liveEntryQuote > 0)) { setState('SIGNAL_DATA_UNAVAILABLE', 'A continuation candle qualified, but the live GOLDM option quote is unavailable. No order sent.'); return; }
         const projectedLimit = liveEntryQuote + offset;
@@ -668,19 +676,19 @@ async function tick() {
           plan.noMoreEntries = true;
           return;
         }
-        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : (crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1]);
+        plan.currentStop = confirmation.stop;
         plan.entryTrigger = plan.public.targets[crossed];
         plan.nextTargetIndex = crossed + 1;
         const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `The completed candle confirmed T${candleConfirmedTarget + 1}; the live quote +₹20 reaches T${crossed + 1}. Treating T${crossed + 1} as consumed and attempting entry toward T${crossed + 2}; stop reference ₹${plan.currentStop.toFixed(2)}. Per-trade and shared daily-risk checks still apply.`);
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed GOLDM ${plan.entrySide} candle passed continuation checks: premium above session VWAP, RSI(14) ${confirmation.rsi} rising, volume ${confirmation.volumeRatio}× recent average, and paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}; opposite leg remains below Low. The live quote +₹20 reaches T${crossed + 1}; next objective T${crossed + 2}, stop reference ₹${plan.currentStop.toFixed(2)}. Per-trade and shared daily-risk checks still apply.`);
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }
       const observed = plan.lastContinuationCloseTargetIndex;
       setState('WAITING_FOR_CONTINUATION', observed >= plan.continuationMinTargetIndex
-        ? `Latest completed GOLDM candle closed above T${observed + 1}, but the live entry allowance leaves insufficient room before T${observed + 2}. No order sent; waiting for a fresh higher-target close and rechecking live risk.`
-        : `Waiting for a completed GOLDM 5-minute close above T${plan.continuationMinTargetIndex + 1}; the most recent candle has not qualified for a continuation entry.`);
+        ? `Latest completed GOLDM candle is near T${observed + 1}, but no entry passed every confirmation: ${lastFilterReason} No order sent; scanning the next completed candle.`
+        : `Waiting for a completed GOLDM 5-minute close above T${plan.continuationMinTargetIndex + 1}; latest filter: ${lastFilterReason}`);
       return;
     }
     if (plan.entryOrderIds.length) {

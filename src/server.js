@@ -115,6 +115,18 @@ app.put('/api/storage/inputs', async (req, res) => {
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
+app.post('/api/storage/inputs/import', async (req, res) => {
+  try {
+    const records = req.body?.records;
+    if (!Array.isArray(records) || records.length > 500) return res.status(400).json({ error: 'Supply up to 500 dated browser-input records for one-time MongoDB migration.' });
+    for (const record of records) {
+      const scope = String(record?.scope || ''); const market = String(record?.market || '').toUpperCase(); const date = String(record?.date || '');
+      if (!['paper', 'live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !record?.input || typeof record.input !== 'object' || Array.isArray(record.input)) return res.status(400).json({ error: 'A migration record has invalid scope, market, date, or input data.' });
+      await mongoStore.importInputIfMissing(scope, market, date, record.input);
+    }
+    res.json({ ok: true, migrated: records.length });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
 app.delete('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.query.scope || ''); const market = String(req.query.market || '').toUpperCase(); const date = String(req.query.date || '');
@@ -220,8 +232,8 @@ app.post('/api/paper/backtest', async (req, res) => {
     const from = paperTrading.istTimestamp(input.date, isNifty ? '09:15:00' : '09:00:00');
     const to = paperTrading.istTimestamp(input.date, isNifty ? '15:30:00' : '23:59:59');
     const [ceCandles, peCandles] = await Promise.all([
-      sahi.candles(pair.ce.id, '5m', from, to),
-      sahi.candles(pair.pe.id, '5m', from, to)
+      sahi.candles(pair.ce.id, '5m', from, to, true),
+      sahi.candles(pair.pe.id, '5m', from, to, true)
     ]);
     const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
@@ -237,8 +249,8 @@ app.post('/api/nifty/live-monitor', async (req, res) => {
     const from = paperTrading.istTimestamp(today, '09:15:00');
     const to = Date.now();
     let [ceCandles, peCandles, quoteData] = await Promise.all([
-      sahi.candles(pair.ce.id, '5m', from, to),
-      sahi.candles(pair.pe.id, '5m', from, to),
+      sahi.candles(pair.ce.id, '5m', from, to, true),
+      sahi.candles(pair.pe.id, '5m', from, to, true),
       sahi.quotes([pair.ce.id, pair.pe.id])
     ]);
     const monitorSince = Number(req.body?.monitorSince);
@@ -286,8 +298,8 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     const pair = await scripMaster.optionPair('GOLDM', input.strike, input.expiry, today);
     const from = paperTrading.istTimestamp(today, '09:00:00');
     let [ceCandles, peCandles, quoteData] = await Promise.all([
-      sahi.candles(pair.ce.id, '5m', from, Date.now()),
-      sahi.candles(pair.pe.id, '5m', from, Date.now()),
+      sahi.candles(pair.ce.id, '5m', from, Date.now(), true),
+      sahi.candles(pair.pe.id, '5m', from, Date.now(), true),
       sahi.quotes([pair.ce.id, pair.pe.id])
     ]);
     // Replay the full current session for the manual monitor. A valid full-range
@@ -300,8 +312,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     if (!peCandles.some(candle => ceTimes.has(candle[0]))) {
       return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: quoteData[String(pair.ce.id)] || null, pe: quoteData[String(pair.pe.id)] || null }, recommendation: { state: 'WAITING_FOR_FIRST_CLOSE', breakSide: null, entrySide: null, nextStep: 'Waiting for aligned completed 5-minute GOLDM CE and PE candles. No order has been placed.' }, run: { status: 'NO_TRADE', events: [] } });
     }
+    const completedAt = Date.now();
+    ceCandles = ceCandles.filter(candle => Number(candle[0]) + 5 * 60_000 <= completedAt);
+    peCandles = peCandles.filter(candle => Number(candle[0]) + 5 * 60_000 <= completedAt);
     const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair, finalize: false });
-    const signal = [...run.events].reverse().find(event => ['SIGNAL', 'FRESH_SIGNAL'].includes(event.type));
+    const signal = [...run.events].reverse().find(event => ['SIGNAL', 'FRESH_SIGNAL', 'BREAK_REENTRY_SIGNAL', 'MOMENTUM_REENTRY_SIGNAL'].includes(event.type));
     const parsedBreakSide = signal?.message.match(/(?:Fresh GOLDM setup #\d+\. )?(CE|PE) full candle range/)?.[1] || null;
     const breakSide = signal?.breakSide || parsedBreakSide;
     const entrySide = signal?.entrySide || (breakSide ? (breakSide === 'CE' ? 'PE' : 'CE') : null);
@@ -316,9 +331,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
     const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', 'RISK_BUDGET_TOO_SMALL'].includes(event.type));
     const targetReentryWait = [...run.events].reverse().find(event => ['TARGET_REENTRY_WAIT', 'TARGET_REENTRY_SKIPPED'].includes(event.type));
+    const breakReentryWait = [...run.events].reverse().find(event => event.type === 'BREAK_REENTRY_WAIT');
+    const momentumReentryWait = [...run.events].reverse().find(event => event.type === 'MOMENTUM_REENTRY_WAIT');
     const activeStopMove = activeEntry ? run.events.filter(event => event.type === 'STOP_MOVE' && Number(event.timestamp || 0) >= Number(activeEntry.timestamp || 0)).at(-1) : null;
     const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: pendingFreshEntry ? null : (activeEntry?.price ?? null), simulatedExit: activeExit?.price ?? null, simulatedStop: pendingFreshEntry ? input.low : activeEntry ? (activeStopMove?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
-    const manualRiskForEntry = entryPrice => {
+    const manualRiskForEntry = (entryPrice, referenceStop = input.low) => {
       const now = Date.now();
       const snapshotsFresh = cache.times.positions > 0 && cache.times.orders > 0
         && now - cache.times.positions <= 60000 && now - cache.times.orders <= 60000
@@ -330,7 +347,7 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       if (account.unprotected.length) return { error: 'RISK_RESERVATION_BLOCKED', message: `Open NIFTY/GOLDM position(s) lack confirmed stop coverage: ${account.unprotected.join(', ')}.` };
       const budget = account.remainingDailyRisk;
       if (!(budget > 0)) return { error: 'DAILY_RISK_LOCK', message: `Realized account P&L ₹${account.realizedPnl.toFixed(2)} plus reserved open/pending risk ₹${(account.reservedOpenRisk + account.pendingEntryRisk).toFixed(2)} has used the shared ₹${dailyLimit.toFixed(2)} daily budget.` };
-      const stopPlan = tradeRisk.estimateStopRisk({ entryPrice, referenceStop: input.low, quantity: input.lotSize * input.lots, multiplier: pair.priceMultiplier, tickSize: pair.tickSize, exitBufferPrice: 0.5 });
+      const stopPlan = tradeRisk.estimateStopRisk({ entryPrice, referenceStop, quantity: input.lotSize * input.lots, multiplier: pair.priceMultiplier, tickSize: pair.tickSize, exitBufferPrice: 0.5 });
       if (!stopPlan) return { error: 'STOP_RISK_CALCULATION_FAILED', message: 'Could not calculate a valid protective stop below the proposed entry. Recheck the entry and Low before placing an order.' };
       if (stopPlan.estimatedRisk > perTradeLimit + 0.01) return { error: 'TRADE_RISK_BLOCKED', message: `Estimated risk ₹${stopPlan.estimatedRisk.toFixed(2)} from proposed entry ₹${Number(entryPrice).toFixed(2)} to the strategy Low ₹${stopPlan.stop.toFixed(2)} exceeds MAX_TRADE_RISK_GOLDM_INR ₹${perTradeLimit.toFixed(2)}. The app will not tighten the stop; do not enter this setup at the current size.` };
       return { budget, account, stopPlan };
@@ -338,10 +355,50 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
       recommendation.state = 'RISK_BLOCKED';
       recommendation.nextStep = `${riskBlock.message} No order was placed by this monitor.`;
-    } else if (pendingFreshEntry && entrySide) {
+    } else if ((pendingFreshEntry || signal?.type === 'MOMENTUM_REENTRY_SIGNAL') && entrySide) {
       if (entryLtp == null) {
         recommendation.state = 'SIGNAL_DATA_UNAVAILABLE';
         recommendation.nextStep = `The ${breakSide} full-range break is confirmed. Current ${entrySide} quote is unavailable; check SAHI quotes before deciding anything.`;
+      } else if (signal.type === 'MOMENTUM_REENTRY_SIGNAL') {
+        if (!(entryLtp >= Number(signal.reference || Infinity))) {
+          recommendation.state = 'WAITING_FOR_MOMENTUM_REENTRY';
+          recommendation.nextStep = `The completed-candle setup passed earlier, but GOLDM ${entrySide} is now below its reclaim level ₹${Number(signal.reference).toFixed(2)}. No manual order is recommended; wait for another qualifying close.`;
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
+        const currentOppositeLtp = breakSide === 'CE' ? ceQuote?.last_trade_price / 100 : peQuote?.last_trade_price / 100;
+        if (!(currentOppositeLtp < input.low)) {
+          recommendation.state = 'SIGNAL_INVALIDATED';
+          recommendation.nextStep = `The opposite GOLDM leg is no longer below Low ₹${input.low.toFixed(2)}. The replay candidate is invalid for a live manual entry; wait for a fresh setup.`;
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
+        const selectedSymbol = entrySide === 'CE' ? pair.ce.symbol : pair.pe.symbol;
+        const alreadyOpen = cache.positions.some(position => String(position.symbol || '').toUpperCase() === String(selectedSymbol).toUpperCase() && Number(position.net_qty || 0) > 0);
+        if (alreadyOpen) {
+          recommendation.state = 'MANUAL_POSITION_OPEN';
+          recommendation.nextStep = `SAHI already reports an open ${entrySide} GOLDM position. Do not place a duplicate re-entry; manage its stop and target in SAHI while the monitor continues checking signals.`;
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
+        const limit = Math.round((entryLtp + 20) * 100) / 100;
+        const nextTarget = input.targets.find(target => Number(target) > limit);
+        if (!nextTarget) {
+          recommendation.state = 'NO_TARGET_ROOM';
+          recommendation.nextStep = 'The live GOLDM quote plus the manual +₹20 allowance has reached T Final. There is no configured target remaining above the entry; no order is recommended.';
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
+        const risk = manualRiskForEntry(limit, Number(signal.stop || input.low));
+        if (risk.error) {
+          recommendation.state = risk.error;
+          recommendation.nextStep = `${risk.message} No manual entry is recommended until risk can be calculated.`;
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
+        recommendation.state = 'MOMENTUM_REENTRY_REVIEW';
+        recommendation.suggestedEntry = limit;
+        recommendation.suggestedTrigger = Math.round((limit - 0.5) * 100) / 100;
+        recommendation.suggestedLimit = limit;
+        recommendation.suggestedStop = risk.stopPlan.stop;
+        recommendation.nextTarget = nextTarget;
+        recommendation.indicators = { rsi: signal.rsi, vwap: signal.vwap, relativeVolume: signal.volumeRatio, oi: signal.oi || 'unavailable', oiSkew: signal.oiSkew ?? null };
+        recommendation.nextStep = `Manual SAHI action: a completed-candle momentum re-entry passed: premium above T${Number(signal.target) - 1}, above session VWAP ₹${Number(signal.vwap).toFixed(2)}, rising RSI(14) ${signal.rsi}, relative volume ${signal.volumeRatio}×, paired OI ${signal.oi || 'unavailable'}${signal.oiSkew == null ? '' : ` (${signal.oiSkew}pp skew)`}; opposite leg stayed below Low. Review a GOLDM BUY SL-LMT with trigger ₹${recommendation.suggestedTrigger.toFixed(2)} and limit ₹${limit.toFixed(2)}, protective stop ₹${risk.stopPlan.stop.toFixed(2)}, and next target ₹${Number(nextTarget).toFixed(2)}. Verify actual fill and risk in SAHI; GOLDM orders remain manual.`;
       } else if (entryLtp >= input.high) {
         const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
         const trigger = Math.round((limit - 0.5) * 100) / 100;
@@ -359,8 +416,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
         recommendation.riskBudget = risk.budget;
         recommendation.nextStep = `Manual SAHI action: review a BUY SL-LMT for GOLDM ${entrySide}, trigger ₹${trigger.toFixed(2)} and limit ₹${limit.toFixed(2)} (₹0.50 gap). After it fills, place/verify protection at the strategy Low ₹${risk.stopPlan.stop.toFixed(2)}. Estimated risk to that unchanged stop is ₹${risk.stopPlan.estimatedRisk.toFixed(2)} within the ₹${perTradeLimit.toFixed(2)} per-trade entry cap. This estimate uses the proposed limit; recheck it against your actual average fill. Trade Guardian cannot place GOLDM orders.`;
       } else {
-        recommendation.state = 'FRESH_SIGNAL_WAITING';
-        recommendation.nextStep = `Fresh ${breakSide} full-range break confirmed after the reset. Watch GOLDM ${entrySide}; if its premium reaches High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger ₹${input.high.toFixed(2)} and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
+        const isBreakReentry = signal.type === 'BREAK_REENTRY_SIGNAL';
+        recommendation.state = isBreakReentry ? 'WAITING_FOR_BREAK_REENTRY' : 'FRESH_SIGNAL_WAITING';
+        recommendation.nextStep = isBreakReentry
+          ? `The original ${breakSide} breakout is still valid. Current GOLDM ${entrySide} is ₹${entryLtp.toFixed(2)}; wait until it reaches High ₹${input.high.toFixed(2)}. Then review a fresh risk-checked trigger-limit order, only if the opposite leg remains below Low.`
+          : `Fresh ${breakSide} full-range break confirmed after the reset. Watch GOLDM ${entrySide}; if its premium reaches High ₹${input.high.toFixed(2)}, review a BUY SL-LMT with trigger ₹${input.high.toFixed(2)} and limit ₹${(input.high + 0.5).toFixed(2)}. Check SAHI before placing.`;
       }
     } else if (signalCycleAlreadyEntered) {
       recommendation.state = 'SIMULATED_POSITION_OPEN';
@@ -371,7 +431,13 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     } else if (activeEntry && activeExit) {
       recommendation.state = 'EXIT_REVIEW';
       recommendation.nextStep = `The model indicates an exit near ₹${activeExit.price.toFixed(2)} (${activeExit.reason.replaceAll('_', ' ')}). Reconcile your actual position/orders in SAHI. If flat, wait for both option legs to reset and a fresh full-range break before considering another manual entry.`;
-      if (targetReentryWait && Number(targetReentryWait.timestamp || 0) >= Number(activeExit.timestamp || 0) && targetReentryWait.type === 'TARGET_REENTRY_WAIT') {
+      if (momentumReentryWait && Number(momentumReentryWait.timestamp || 0) >= Number(activeExit.timestamp || 0)) {
+        recommendation.state = 'WAITING_FOR_MOMENTUM_REENTRY';
+        recommendation.nextStep = `${momentumReentryWait.message} This is a manual-only prompt: when a qualifying entry review appears, verify the current quote, stop, target room and risk in SAHI before placing a trigger-limit order.`;
+      } else if (breakReentryWait && Number(breakReentryWait.timestamp || 0) >= Number(activeExit.timestamp || 0)) {
+        recommendation.state = 'WAITING_FOR_BREAK_REENTRY';
+        recommendation.nextStep = `${breakReentryWait.message} This monitor is manual-only: when it shows an entry review, verify the signal, stop and risk in SAHI before placing the trigger-limit order.`;
+      } else if (targetReentryWait && Number(targetReentryWait.timestamp || 0) >= Number(activeExit.timestamp || 0) && targetReentryWait.type === 'TARGET_REENTRY_WAIT') {
         recommendation.state = 'WAITING_FOR_TARGET_REENTRY';
         recommendation.nextStep = `${targetReentryWait.message} This is a manual-only signal: do not enter unless the monitor later confirms the reclaim and displays an entry review; Trade Guardian does not place GOLDM orders.`;
       }
