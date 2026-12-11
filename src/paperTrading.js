@@ -71,6 +71,12 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
   if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
+  const entryCutoff = String(levels.underlying || 'NIFTY').toUpperCase() === 'NIFTY'
+    ? istTimestamp(levels.date, '15:25:00')
+    : null;
+  const mayConfirmEntry = timestamp => entryCutoff == null || timestamp + 5 * 60_000 < entryCutoff;
+  const mayTriggerEntry = timestamp => entryCutoff == null || timestamp < entryCutoff;
+  const cutoffReachedInReplay = entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff);
   const fullCe = new Map(vwapCeCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const fullPe = new Map(vwapPeCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const sessionTimes = [...fullCe.keys()].filter(timestamp => fullPe.has(timestamp)).sort((a, b) => a - b);
@@ -85,6 +91,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let earlyDeepBreak = false;
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
+    if (!mayConfirmEntry(t)) break;
     const ceBar = ce.get(t); const peBar = pe.get(t);
     const ceDeepBreak = levels.underlying === 'NIFTY' && ceBar.volume > 0 && ceBar.low <= levels.low - 10;
     const peDeepBreak = levels.underlying === 'NIFTY' && peBar.volume > 0 && peBar.low <= levels.low - 10;
@@ -133,7 +140,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak
       ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} close was not above High. Any High touch inside this signal candle happened before confirmation or has ambiguous ordering, so no same-bar fill is assumed; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
-    for (let i = signalIndex + 1; i < times.length; i += 1) {
+    for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
       const bar = entrySeries.get(times[i]);
@@ -151,7 +158,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (entryPrice == null) {
       result.status = 'SIGNAL_NO_ENTRY';
-      events.push({ type: 'INFO', message: `${entrySide} did not cross High after the confirmed signal.` });
+      if (entryCutoff != null && times.some(timestamp => timestamp >= entryCutoff)) {
+        events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY entry trigger was not reached before the 3:25 pm IST order cutoff. No order was opened.' });
+      } else {
+        events.push({ type: 'INFO', message: `${entrySide} did not cross High after the confirmed signal.` });
+      }
       return result;
     }
   }
@@ -163,6 +174,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const sessionIndexByTime = new Map(sessionTimes.map((timestamp, index) => [timestamp, index]));
   const findContinuation = (fromIndex, minTargetIndex, stopOverride = null, targetReclaim = false) => {
     for (let i = fromIndex; i < times.length; i += 1) {
+      if (!mayConfirmEntry(times[i])) break;
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
         continuationSearchReason = `The opposite leg recovered to Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
@@ -194,6 +206,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     let signalReason = 'The entry option has not made another confirmed High breakout.';
     for (let i = fromIndex; i < times.length; i += 1) {
       const timestamp = times[i];
+      if (!mayTriggerEntry(timestamp)) break;
       const breakBar = reversalSeries.get(timestamp);
       const entryBar = entrySeries.get(timestamp);
       if (!breakBar || !entryBar || breakBar.volume <= 0 || entryBar.volume <= 0) continue;
@@ -387,7 +400,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       ? findContinuation(exitIndex + 1, reentryTargetIndex, rejectedIndex != null ? trade.exit.reentryStop : null, rejectedIndex != null)
       : null;
     const useBreakReentry = breakReentry.candidate && (!trendReentry || breakReentry.candidate.index <= trendReentry.index);
-    if (useBreakReentry) {
+    if (!useBreakReentry && !trendReentry && cutoffReachedInReplay) {
+      events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST. Any open paper position continues to be managed through the session close.' });
+      current = null;
+    } else if (useBreakReentry) {
       const candidate = breakReentry.candidate;
       const ind = candidate.indicators;
       events.push({ timestamp: times[candidate.index], type: 'BREAK_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, target: candidate.targetIndex + 1, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: `After the exit, ${breakSide} remained below Low and ${entrySide} reclaimed High. Re-entry confirmed by premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}; repeat only while the signal and risk checks remain valid.` });
@@ -440,11 +456,15 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let requireReset = false;
   let cumulativePnl = 0;
   const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
+  const entryCutoff = String(levels.underlying || 'NIFTY').toUpperCase() === 'NIFTY'
+    ? istTimestamp(levels.date, '15:25:00')
+    : null;
 
   while (cursor < times.length) {
     let signalIndex = -1;
     let resetSeen = !requireReset;
     for (let index = cursor; index < times.length; index += 1) {
+      if (entryCutoff != null && times[index] + 5 * 60_000 >= entryCutoff) break;
       const ce = ceByTime.get(times[index]);
       const pe = peByTime.get(times[index]);
       const ceBreak = ce.volume > 0 && ce.high < levels.low;
@@ -460,7 +480,12 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       if (resetSeen) { signalIndex = index; break; }
       resetSeen = false;
     }
-    if (signalIndex < 0) break;
+    if (signalIndex < 0) {
+      if (entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)) {
+        result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST; later candles are not used to open trades.' });
+      }
+      break;
+    }
 
     const signalTime = times[signalIndex];
     const cycleCandles = {

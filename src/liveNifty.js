@@ -14,6 +14,10 @@ let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.' };
 const protectionPreviews = new Map();
 const recoveryPreviews = new Map();
 const isoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+const niftyMinuteOfDay = (date = new Date()) => {
+  const [hour, minute] = new Intl.DateTimeFormat('en-GB', { timeZone: IST, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(date).split(':').map(Number);
+  return hour * 60 + minute;
+};
 const rupeesToPaise = value => Math.round(Number(value) * 100);
 const paiseToRupees = value => Number(value) / 100;
 const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
@@ -385,6 +389,21 @@ async function findEntryOrder(orders) { return orders.find(order => plan.entryOr
 function finishOrContinueAfterExit(reason, exitAverage) {
   plan.exitPending = false;
   plan.exitOrderIds = [];
+  if (niftyMinuteOfDay() >= 15 * 60 + 25) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    plan.pendingBreakReentry = false;
+    plan.pendingReentry = null;
+    plan.entryOrderIds = [];
+    plan.stopOrderId = null;
+    plan.stopSubmitStarted = false;
+    plan.fillQty = 0;
+    plan.entryPrice = null;
+    plan.entryTrigger = null;
+    plan.signal = null;
+    setState('ENTRY_CUTOFF', `${reason}; NIFTY's 3:25 pm IST order cutoff has passed. No re-entry will be sent; monitoring remains available for any confirmed position protection and session close.`);
+    return;
+  }
   if (plan.reversalExitTriggered) {
     plan.noMoreEntries = false;
     plan.awaitingContinuation = false;
@@ -508,6 +527,14 @@ function skipEntryForTradeRisk(entryPrice) {
 }
 
 async function placeEntry(quote, reversalQuote, orders = []) {
+  if (niftyMinuteOfDay() >= 15 * 60 + 25) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    plan.pendingBreakReentry = false;
+    plan.signal = null;
+    setState('ENTRY_CUTOFF', 'NIFTY order cutoff is 3:25 pm IST. No new entry order was submitted; existing position protection and exits remain active.');
+    return;
+  }
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'The setup was confirmed, but SAHI returned no usable entry-option quote. No order was sent; the plan will retry its normal data check.');
@@ -653,7 +680,9 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
         setState('SIGNAL_INVALIDATED', reversalInvalidated ? 'Opposite signal leg recovered to Low before the trigger filled. Pending entry cancelled; no retry will be sent.' : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
       } else if (atCloseCutoff) {
         plan.noMoreEntries = true;
-        setState('SESSION_CLOSING', 'Pending NIFTY trigger order cancelled before the 3:30 pm market close; no new entry will be sent.');
+        plan.awaitingContinuation = false;
+        plan.pendingBreakReentry = false;
+        setState('ENTRY_CUTOFF', 'NIFTY pending entry was cancelled at the 3:25 pm IST order cutoff. No new entry will be sent; existing position protection and exits remain active.');
       } else {
         plan.awaitingContinuation = true;
         plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
@@ -927,8 +956,7 @@ async function tick() {
     const today = isoToday();
     if (plan.public.date !== today) { setState('PLAN_EXPIRED', 'Trading date changed. Plan is disarmed; check SAHI for any open position and stop.'); plan = null; return; }
     const now = new Date();
-    const timeParts = new Intl.DateTimeFormat('en-GB', { timeZone: IST, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now).split(':').map(Number);
-    const minuteOfDay = timeParts[0] * 60 + timeParts[1];
+    const minuteOfDay = niftyMinuteOfDay(now);
     if (minuteOfDay >= 15 * 60 + 30) {
       if (plan.fillQty > 0 && !plan.exitPending) guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY plan stopped at market close', message: 'The live monitor reached 3:30 pm with a filled position recorded. Monitoring has stopped; verify the position and protective orders in SAHI.', action: 'Check the NIFTY position and orders in SAHI before the next session.' });
       setState('SESSION_CLOSED', 'NIFTY market close (3:30 pm IST). Plan disarmed and SAHI monitoring calls stopped.');
@@ -946,6 +974,14 @@ async function tick() {
       const open = positions.find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) !== 0);
       if (!open) { setState('POSITION_CLOSED', 'SAHI no longer reports an open position. Confirm the exit fill and realized P&L in SAHI.'); plan.noMoreEntries = true; }
       else setState('EXIT_PENDING', 'Exit request was sent. The position is still open; check SAHI and do not submit a duplicate exit.');
+      return;
+    }
+    if (minuteOfDay >= 15 * 60 + 25 && plan.fillQty <= 0 && !plan.recoveredPosition && !plan.entryOrderIds.length) {
+      plan.noMoreEntries = true;
+      plan.awaitingContinuation = false;
+      plan.pendingBreakReentry = false;
+      plan.signal = null;
+      setState('ENTRY_CUTOFF', 'NIFTY order cutoff is 3:25 pm IST. New entries and re-entries are disabled for today; existing positions continue to be monitored and protected.');
       return;
     }
     const from = paperTrading.istTimestamp(today, '09:15:00');
