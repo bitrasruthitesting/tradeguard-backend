@@ -340,6 +340,11 @@ async function disarm(key) {
   if (!String(key || '').trim()) throw new Error('The backend did not receive the X-Live-Order-Key header. Check the frontend request and API proxy configuration.');
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
   if (!plan) return status();
+  if (plan.recoveredPosition && plan.paused) {
+    plan = null;
+    setState('DISARMED', 'NIFTY automation disarmed without changing SAHI orders or the open position. Verify position and protective orders directly in SAHI.');
+    return status();
+  }
   if (plan.paused && plan.signal && !plan.entryOrderIds.length) throw new Error('Execution paused after an uncertain broker response. Check SAHI orders and positions first; restart the backend only after reconciling them.');
   // Never let disarming strand an entry fill before its broker stop is confirmed.
   if (plan.entryOrderIds.length) {
