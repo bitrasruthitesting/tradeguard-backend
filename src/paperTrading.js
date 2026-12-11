@@ -76,7 +76,6 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     : null;
   const mayConfirmEntry = timestamp => entryCutoff == null || timestamp + 5 * 60_000 < entryCutoff;
   const mayTriggerEntry = timestamp => entryCutoff == null || timestamp < entryCutoff;
-  const cutoffReachedInReplay = entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff);
   const fullCe = new Map(vwapCeCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const fullPe = new Map(vwapPeCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const sessionTimes = [...fullCe.keys()].filter(timestamp => fullPe.has(timestamp)).sort((a, b) => a - b);
@@ -400,10 +399,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       ? findContinuation(exitIndex + 1, reentryTargetIndex, rejectedIndex != null ? trade.exit.reentryStop : null, rejectedIndex != null)
       : null;
     const useBreakReentry = breakReentry.candidate && (!trendReentry || breakReentry.candidate.index <= trendReentry.index);
-    if (!useBreakReentry && !trendReentry && cutoffReachedInReplay) {
-      events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST. Any open paper position continues to be managed through the session close.' });
-      current = null;
-    } else if (useBreakReentry) {
+    if (useBreakReentry) {
       const candidate = breakReentry.candidate;
       const ind = candidate.indicators;
       events.push({ timestamp: times[candidate.index], type: 'BREAK_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, target: candidate.targetIndex + 1, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: `After the exit, ${breakSide} remained below Low and ${entrySide} reclaimed High. Re-entry confirmed by premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}; repeat only while the signal and risk checks remain valid.` });
@@ -535,6 +531,14 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     result.status = result.events.some(event => event.type === 'SKIP') ? 'AMBIGUOUS_SIGNAL' : 'NO_TRADE';
     result.remainingLots = 0;
   }
+  if (entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)
+      && !result.events.some(event => event.type === 'ENTRY_CUTOFF')) {
+    result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST; open positions continue through the normal exit rules.' });
+  }
+  result.events = result.events
+    .map((event, index) => ({ event, index }))
+    .sort((left, right) => (Number(left.event.timestamp) || Number.POSITIVE_INFINITY) - (Number(right.event.timestamp) || Number.POSITIVE_INFINITY) || left.index - right.index)
+    .map(item => item.event);
   return result;
 }
 
