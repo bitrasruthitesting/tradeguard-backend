@@ -15,6 +15,7 @@ const quoteCacheTtlMs = Math.max(1000, Number(env.SAHI_QUOTE_CACHE_MS || 1800));
 let quoteNextAt = 0;
 let quoteBackoffUntil = 0;
 let quoteQueue = Promise.resolve();
+let orderWriteCount = 0;
 const quoteCache = new Map();
 const rateLimitStateFile = path.join(__dirname, '..', 'data', 'sahi-rate-limits.json');
 let persistedReadState = {};
@@ -232,12 +233,17 @@ async function request(method, path, payload = null, { write = false } = {}) {
     }
   };
   try {
+    if (method !== 'GET') orderWriteCount += 1;
     if (method !== 'GET' && writeBlockedUntil > Date.now()) throw rateLimitError(writeBlockedUntil - Date.now());
     const result = await invokeWithAuthRetry();
     if (method !== 'GET') { writeBlockedUntil = 0; writeFailures = 0; persistReadState(); }
     return result;
   }
   catch (error) {
+    if (method === 'GET' && bucket && error.status === 429) {
+      error.readEndpoint = path.split('?')[0];
+      error.readBucket = bucket;
+    }
     if (method !== 'GET' && error.status === 429) {
       writeFailures += 1;
       const fallbackMs = Math.min(30 * 60_000, 60_000 * (2 ** Math.min(writeFailures - 1, 5)));
@@ -256,6 +262,7 @@ const sahi = {
   configured,
   readPauseStatus,
   setReadCallsPaused,
+  orderWriteCount() { return orderWriteCount; },
   authStatus() {
     let type = 'invalid';
     try { type = keyType(); } catch {}

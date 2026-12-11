@@ -16,6 +16,12 @@ const isoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: '
 const rupeesToPaise = value => Math.round(Number(value) * 100);
 const paiseToRupees = value => Number(value) / 100;
 const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
+const retryWaitLabel = milliseconds => {
+  const seconds = Math.max(1, Math.ceil(Number(milliseconds) / 1000));
+  if (seconds >= 3600) return `${Math.ceil(seconds / 3600)} hour${Math.ceil(seconds / 3600) === 1 ? '' : 's'}`;
+  if (seconds >= 60) return `${Math.ceil(seconds / 60)} minute${Math.ceil(seconds / 60) === 1 ? '' : 's'}`;
+  return `${seconds} second${seconds === 1 ? '' : 's'}`;
+};
 const roundToTick = (value, tick, direction = 'nearest') => {
   const units = Number(value) / Number(tick);
   const rounded = direction === 'up' ? Math.ceil(units - 1e-8) : direction === 'down' ? Math.floor(units + 1e-8) : Math.round(units);
@@ -43,6 +49,7 @@ function status() {
     plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
+    retryAfterSeconds: plan?.retryAt > Date.now() ? Math.ceil((plan.retryAt - Date.now()) / 1000) : 0,
     lastEvent: latest.lastEvent || null,
     history: livePlanHistory.get('NIFTY')
   };
@@ -51,6 +58,12 @@ function status() {
 function setState(state, message, details = {}) {
   latest = { state, message, updatedAt: Date.now(), ...details };
   livePlanHistory.append('NIFTY', state, message, details);
+}
+
+function markReadRecovery() {
+  if (!plan) return;
+  plan.retryAt = 0;
+  if (latest.state === 'RATE_LIMIT_RETRY') setState('MONITORING', 'SAHI reads recovered. NIFTY live monitoring has resumed with the existing plan.');
 }
 
 function keyMatches(candidate) {
@@ -880,6 +893,7 @@ async function checkOppositeLegReversal(quote, orders) {
 async function tick() {
   if (!plan || busy) return;
   busy = true;
+  const writeAttemptCountAtStart = sahi.orderWriteCount();
   try {
     const today = isoToday();
     if (plan.public.date !== today) { setState('PLAN_EXPIRED', 'Trading date changed. Plan is disarmed; check SAHI for any open position and stop.'); plan = null; return; }
@@ -893,10 +907,13 @@ async function tick() {
       return;
     }
     if (plan.paused || process.env.LIVE_ORDERS_ENABLED !== 'true') return;
+    if (Number(plan.retryAt) > Date.now()) return;
+    if (plan.retryAt) plan.retryAt = 0;
     const retryRiskReservation = latest.state === 'RISK_RESERVATION_BLOCKED';
     if (minuteOfDay < 9 * 60 + 15 || (plan.noMoreEntries && !retryRiskReservation)) return;
     if (plan.exitPending) {
       const positions = await sahi.positions();
+      markReadRecovery();
       const open = positions.find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) !== 0);
       if (!open) { setState('POSITION_CLOSED', 'SAHI no longer reports an open position. Confirm the exit fill and realized P&L in SAHI.'); plan.noMoreEntries = true; }
       else setState('EXIT_PENDING', 'Exit request was sent. The position is still open; check SAHI and do not submit a duplicate exit.');
@@ -909,6 +926,7 @@ async function tick() {
       sahi.quotes([plan.pair.ce.id, plan.pair.pe.id]),
       sahi.orders()
     ]);
+    markReadRecovery();
     if (plan.recoveredPosition) {
       const position = (await sahi.positions()).find(item => String(item.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(item.net_qty || 0) > 0);
       if (!position) { plan.noMoreEntries = true; setState('POSITION_CLOSED', 'SAHI no longer shows the recovered NIFTY position. No new entry will be sent; confirm the exit and P&L in SAHI.'); return; }
@@ -1030,6 +1048,15 @@ async function tick() {
     }
     if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
   } catch (error) {
+    const retrySeconds = Number(error.message?.match(/(?:paused|pausing) for (\d+)\s*seconds?/i)?.[1] || 0);
+    const retryMs = Math.max(Number(error.retryAfterMs) || retrySeconds * 1000 || 60_000, 1000);
+    const safeReadRateLimit = Number(error.status) === 429 && Boolean(error.readEndpoint) && sahi.orderWriteCount() === writeAttemptCountAtStart;
+    if (plan && safeReadRateLimit) {
+      plan.paused = false;
+      plan.retryAt = Date.now() + retryMs;
+      setState('RATE_LIMIT_RETRY', `SAHI rate-limited the ${error.readBucket || 'market-data'} read. The NIFTY plan remains armed and will automatically retry after the ${retryWaitLabel(retryMs)} cooldown. No broker order write was attempted during this read.`, { retryAt: plan.retryAt, readEndpoint: error.readEndpoint });
+      return;
+    }
     if (plan) plan.paused = true;
     setState('EXECUTION_ERROR', `${error.message} No automatic retry is being made; reconcile current positions and orders in SAHI.`);
     guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY live execution needs review', message: error.message, action: 'Check SAHI positions and order book before taking any further action.' });
