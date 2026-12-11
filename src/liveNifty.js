@@ -603,6 +603,30 @@ async function tick() {
       sahi.quotes([plan.pair.ce.id, plan.pair.pe.id]),
       sahi.orders()
     ]);
+    if (!plan.awaitingContinuation && !plan.signal && !plan.entryOrderIds.length && plan.freshSignalResetSeen) {
+      const ceLtp = paiseToRupees(Number(quoteData[String(plan.pair.ce.id)]?.last_trade_price || 0));
+      const peLtp = paiseToRupees(Number(quoteData[String(plan.pair.pe.id)]?.last_trade_price || 0));
+      const ceDeepBreak = ceLtp > 0 && ceLtp <= plan.public.low - 10;
+      const peDeepBreak = peLtp > 0 && peLtp <= plan.public.low - 10;
+      if (ceDeepBreak && peDeepBreak) {
+        plan.freshSignalResetSeen = false;
+        setState('AMBIGUOUS_SIGNAL', `Both NIFTY option quotes are at least ₹10 below Low ₹${plan.public.low.toFixed(2)}. No order sent; waiting for a reset and one unambiguous break.`);
+        return;
+      }
+      if (ceDeepBreak || peDeepBreak) {
+        const breakSide = ceDeepBreak ? 'CE' : 'PE';
+        const breakLtp = ceDeepBreak ? ceLtp : peLtp;
+        plan.freshSignalResetSeen = false;
+        plan.signal = { type: 'EARLY_DEEP_BREAK', time: Date.now(), breakSide };
+        plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
+        plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
+        plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+        plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+        setState('EARLY_DEEP_BREAK_SIGNAL', `${breakSide} live premium ₹${breakLtp.toFixed(2)} is at least ₹10 below Low ₹${plan.public.low.toFixed(2)}. Triggering the opposite ${plan.entrySide} now: High ₹${plan.public.high.toFixed(2)} if not crossed, otherwise live quote +₹5. Normal stop, risk, and reversal checks still apply.`, { lastEvent: { type: 'EARLY_DEEP_BREAK_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, threshold: plan.public.low - 10 } });
+        await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
+        return;
+      }
+    }
     if (plan.awaitingContinuation) {
       const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
       const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
