@@ -582,13 +582,6 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('DAILY_RISK_LOCK', `New entry paused: realized account P&L is ₹${accountRisk.realizedPnl.toFixed(2)}, confirmed open-position stop risk is ₹${accountRisk.reservedOpenRisk.toFixed(2)}, and pending NIFTY/GOLDM entry risk is ₹${accountRisk.pendingEntryRisk.toFixed(2)} against the ₹${dailyLossLimit.toFixed(2)} shared daily threshold.`);
     return;
   }
-  if (plan.signal?.type === 'TARGET_REENTRY' && nextTarget - limit < limit - plan.currentStop) {
-    plan.awaitingContinuation = true;
-    plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
-    plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', `NIFTY target-reclaim re-entry does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.`);
-    return;
-  }
   const riskLimit = tradeRisk.marketRiskLimits().NIFTY;
   const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
   if (!riskPlan) {
@@ -1073,7 +1066,8 @@ async function tick() {
         const referenceIndex = Math.min(Number(plan.continuationMinTargetIndex || 0), plan.public.targets.length - 1);
         const entryBarIndex = entryBars.findIndex(item => item.time === time);
         const fixedStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : null;
-        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[referenceIndex], targets: plan.public.targets, entryOffset: 5, tickSize: plan.public.tickSize, fixedStop });
+        const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
+        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[referenceIndex], targets: plan.public.targets, entryOffset: 5, tickSize: plan.public.tickSize, fixedStop, targetReclaim: isTargetReentry, maxRiskInr: tradeRisk.marketRiskLimits().NIFTY, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1) });
         if (!confirmation.ok) { lastFilterReason = confirmation.reason; continue; }
         const liveEntryQuote = paiseToRupees(Number(quoteData[String(plan.entryInstrumentId)]?.last_trade_price || 0));
         if (!(liveEntryQuote > 0)) { setState('SIGNAL_DATA_UNAVAILABLE', 'A continuation candle qualified, but the live option quote is unavailable. No order sent.'); return; }
@@ -1087,9 +1081,10 @@ async function tick() {
         plan.currentStop = confirmation.stop;
         plan.entryTrigger = plan.public.targets[nextTargetIndex - 1] ?? plan.public.high;
         plan.nextTargetIndex = nextTargetIndex;
-        const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed ${plan.entrySide} candle passed continuation checks: premium above T${referenceIndex + 1} and session VWAP, RSI(14) ${confirmation.rsi} rising, volume ${confirmation.volumeRatio}× recent average, and paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}. The opposite leg remains below Low. Reviewing a ₹5-above-live-quote trigger-limit entry toward T${nextTargetIndex + 1}; structural stop ₹${confirmation.stop.toFixed(2)}. Per-trade, shared daily-risk, position and broker checks still apply.`, { lastEvent: { type: 'MOMENTUM_REENTRY_CONFIRMED', at: Date.now(), target: nextTargetIndex + 1, rsi: confirmation.rsi, vwap: confirmation.vwap, volumeRatio: confirmation.volumeRatio, oi: confirmation.oi, oiSkew: confirmation.oiSkew, stop: confirmation.stop } });
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', isTargetReentry
+          ? `Strong completed candle reclaimed T${referenceIndex + 1}; body and close location passed, premium is above session VWAP, volume ${confirmation.volumeRatio}× average, RSI(14) ${confirmation.rsi} (rising or at least 60), paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}, and opposite leg remains below Low. Submitting the ₹5-above-live-quote trigger-limit entry. T${nextTargetIndex + 1} is next; T${confirmation.runnerTargetIndex + 1} has at least 1:1 room against the cap-based stop near ₹${confirmation.riskStop.toFixed(2)}; continue normal candle-close trailing through T3 and beyond. Shared daily-risk and broker checks still apply.`
+          : `Completed ${plan.entrySide} candle passed continuation checks: premium above T${referenceIndex + 1} and session VWAP, RSI(14) ${confirmation.rsi} rising, volume ${confirmation.volumeRatio}× recent average, and paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}. The opposite leg remains below Low. Reviewing a ₹5-above-live-quote trigger-limit entry toward T${nextTargetIndex + 1}; structural stop ₹${confirmation.stop.toFixed(2)}. Per-trade, shared daily-risk, position and broker checks still apply.`, { lastEvent: { type: isTargetReentry ? 'TARGET_REENTRY_SIGNAL' : 'MOMENTUM_REENTRY_CONFIRMED', at: Date.now(), target: nextTargetIndex + 1, runnerTarget: confirmation.runnerTargetIndex + 1, rsi: confirmation.rsi, vwap: confirmation.vwap, volumeRatio: confirmation.volumeRatio, oi: confirmation.oi, oiSkew: confirmation.oiSkew, stop: confirmation.stop, riskStop: confirmation.riskStop } });
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }

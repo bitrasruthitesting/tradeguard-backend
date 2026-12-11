@@ -162,7 +162,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const sessionEntryBars = sessionTimes.map(timestamp => (entrySide === 'CE' ? fullCe : fullPe).get(timestamp));
   const sessionOppositeBars = sessionTimes.map(timestamp => (entrySide === 'CE' ? fullPe : fullCe).get(timestamp));
   const sessionIndexByTime = new Map(sessionTimes.map((timestamp, index) => [timestamp, index]));
-  const findContinuation = (fromIndex, minTargetIndex, stopOverride = null) => {
+  const findContinuation = (fromIndex, minTargetIndex, stopOverride = null, targetReclaim = false) => {
     for (let i = fromIndex; i < times.length; i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
@@ -175,7 +175,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         candles: sessionEntryBars, oppositeCandles: sessionOppositeBars, entrySide, index: sessionIndexByTime.get(times[i]), oppositeBar, low: levels.low,
         reference: levels.targets[minTargetIndex], targets: levels.targets,
         entryOffset: result.lateEntryOffset, tickSize: instruments.tickSize || 0.05,
-        fixedStop: stopOverride
+        fixedStop: stopOverride, targetReclaim,
+        maxRiskInr: tradeRisk.marketRiskLimits()[String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'GOLDM' : 'NIFTY'],
+        quantity: levels.lotSize * levels.lots, multiplier
       });
       if (!confirmation.ok) { continuationSearchReason = confirmation.reason; continue; }
       const crossedTargetIndex = confirmation.targetIndex - 1;
@@ -380,7 +382,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     const trendReentryAllowed = !dailyRiskBlocked && reentryTargetIndex >= 0 && reentryTargetIndex < levels.targets.length - 1
       && trade.grossPnl > 0 && ['TARGET_REJECTION', 'STRUCTURE_TRAIL'].includes(trade.exit?.reason) && exitIndex >= 0;
     const trendReentry = trendReentryAllowed
-      ? findContinuation(exitIndex + 1, reentryTargetIndex, rejectedIndex != null ? trade.exit.reentryStop : null)
+      ? findContinuation(exitIndex + 1, reentryTargetIndex, rejectedIndex != null ? trade.exit.reentryStop : null, rejectedIndex != null)
       : null;
     const useBreakReentry = breakReentry.candidate && (!trendReentry || breakReentry.candidate.index <= trendReentry.index);
     if (useBreakReentry) {
@@ -391,7 +393,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     } else if (trendReentry) {
       const candidate = trendReentry;
       const ind = candidate.indicators;
-      events.push({ timestamp: times[candidate.index], type: 'MOMENTUM_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, stop: candidate.stop, reference: levels.targets[reentryTargetIndex], target: candidate.targetIndex + 1, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: `After the profitable T${reentryTargetIndex + 1} exit, ${entrySide} reclaimed that level with a positive completed candle, premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}; the opposite leg remained below Low. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}. Repeat entries are allowed only on a new qualifying candle and after fresh risk checks.` });
+      events.push({ timestamp: times[candidate.index], type: 'MOMENTUM_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, stop: candidate.stop, riskStop: candidate.indicators.riskStop, reference: levels.targets[reentryTargetIndex], target: candidate.targetIndex + 1, runnerTarget: (candidate.indicators.runnerTargetIndex ?? candidate.targetIndex) + 1, targetReclaim: rejectedIndex != null, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: rejectedIndex != null
+        ? `After the profitable T${reentryTargetIndex + 1} rejection exit, a strong completed candle reclaimed T${reentryTargetIndex + 1}: body at least 50%, close in the top 30%, premium above session VWAP, volume ${ind.volumeRatio}× average, RSI(14) ${ind.rsi} (rising or at least 60), and no adverse paired OI; the opposite leg stayed below Low. Re-entry ₹${candidate.price.toFixed(2)}; T${candidate.targetIndex + 1} is the next checkpoint; T${candidate.indicators.runnerTargetIndex + 1} offers 1:1 runway versus the cap-based stop near ₹${candidate.indicators.riskStop.toFixed(2)}. Standard target-close trailing continues toward T3 and beyond.`
+        : `After the profitable T${reentryTargetIndex + 1} exit, ${entrySide} reclaimed that level with a positive completed candle, premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}; the opposite leg remained below Low. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}. Repeat entries are allowed only on a new qualifying candle and after fresh risk checks.` });
       current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true, sameSignalReentry: true };
     } else if (breakReentry.signalStillValid) {
       const lastChecked = times.at(-1) ?? trade.exit.timestamp;

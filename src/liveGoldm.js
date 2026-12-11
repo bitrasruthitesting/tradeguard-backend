@@ -263,13 +263,6 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('DAILY_RISK_LOCK', `New entry paused: realized account P&L is ₹${accountRisk.realizedPnl.toFixed(2)}, confirmed open-position stop risk is ₹${accountRisk.reservedOpenRisk.toFixed(2)}, and pending NIFTY/GOLDM entry risk is ₹${accountRisk.pendingEntryRisk.toFixed(2)} against the ₹${dailyLossLimit.toFixed(2)} shared daily threshold.`);
     return;
   }
-  if (plan.signal?.type === 'TARGET_REENTRY' && nextTarget - limit < limit - plan.currentStop) {
-    plan.awaitingContinuation = true;
-    plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
-    plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', 'GOLDM target-reclaim re-entry does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.');
-    return;
-  }
   const riskLimit = tradeRisk.marketRiskLimits().GOLDM;
   const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
   if (!riskPlan) {
@@ -667,7 +660,8 @@ async function tick() {
         const offset = 20;
         const entryBarIndex = entryBars.findIndex(item => item.time === time);
         const fixedStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : null;
-        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[plan.continuationMinTargetIndex], targets: plan.public.targets, entryOffset: 20, tickSize: plan.public.tickSize, fixedStop });
+        const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
+        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[plan.continuationMinTargetIndex], targets: plan.public.targets, entryOffset: 20, tickSize: plan.public.tickSize, fixedStop, targetReclaim: isTargetReentry, maxRiskInr: tradeRisk.marketRiskLimits().GOLDM, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1) });
         if (!confirmation.ok) { lastFilterReason = confirmation.reason; continue; }
         const liveEntryQuote = paiseToRupees(Number(quoteData[String(plan.entryInstrumentId)]?.last_trade_price || 0));
         if (!(liveEntryQuote > 0)) { setState('SIGNAL_DATA_UNAVAILABLE', 'A continuation candle qualified, but the live GOLDM option quote is unavailable. No order sent.'); return; }
@@ -681,9 +675,10 @@ async function tick() {
         plan.currentStop = confirmation.stop;
         plan.entryTrigger = plan.public.targets[crossed];
         plan.nextTargetIndex = crossed + 1;
-        const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed GOLDM ${plan.entrySide} candle passed continuation checks: premium above session VWAP, RSI(14) ${confirmation.rsi} rising, volume ${confirmation.volumeRatio}× recent average, and paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}; opposite leg remains below Low. The live quote +₹20 reaches T${crossed + 1}; next objective T${crossed + 2}, stop reference ₹${plan.currentStop.toFixed(2)}. Per-trade and shared daily-risk checks still apply.`);
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', isTargetReentry
+          ? `Strong completed candle reclaimed T${plan.continuationMinTargetIndex + 1}; body and close location passed, premium is above session VWAP, volume ${confirmation.volumeRatio}× average, RSI(14) ${confirmation.rsi} (rising or at least 60), paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}, and opposite leg remains below Low. Reviewing the manual GOLDM trigger-limit entry with ₹0.50 trigger/limit gap. T${crossed + 1} is next; T${confirmation.runnerTargetIndex + 1} has at least 1:1 room against the cap-based stop near ₹${confirmation.riskStop.toFixed(2)}; continue the normal candle-close trail through T3 and beyond. Recalculate the post-fill stop from actual quantity and risk cap.`
+          : `Completed GOLDM ${plan.entrySide} candle passed continuation checks: premium above session VWAP, RSI(14) ${confirmation.rsi} rising, volume ${confirmation.volumeRatio}× recent average, and paired OI ${confirmation.oi}${confirmation.oiSkew == null ? '' : ` (${confirmation.oiSkew}pp skew)`}; opposite leg remains below Low. The live quote +₹20 reaches T${crossed + 1}; next objective T${crossed + 2}, stop reference ₹${plan.currentStop.toFixed(2)}. Per-trade and shared daily-risk checks still apply.`);
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }

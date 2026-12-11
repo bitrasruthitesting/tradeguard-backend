@@ -1,5 +1,7 @@
 'use strict';
 
+const tradeRisk = require('./tradeRisk');
+
 const round = value => Math.round(Number(value) * 100) / 100;
 
 function rsiSeries(closes, period = 14) {
@@ -32,19 +34,29 @@ function vwapAt(candles, index) {
   return volume > 0 ? weighted / volume : null;
 }
 
-function assessContinuation({ candles, index, oppositeBar, oppositeCandles = null, entrySide = null, low, reference, targets, entryOffset = 0, tickSize = 0.05, fixedStop = null }) {
+function assessContinuation({ candles, index, oppositeBar, oppositeCandles = null, entrySide = null, low, reference, targets, entryOffset = 0, tickSize = 0.05, fixedStop = null, targetReclaim = false, maxRiskInr = null, quantity = 1, multiplier = 1 }) {
   const bar = candles[index];
   if (!bar || !(bar.volume > 0)) return { ok: false, reason: 'No completed, traded candle is available.' };
   if (!oppositeBar || !(oppositeBar.volume > 0)) return { ok: false, reason: 'The aligned opposite-leg candle is unavailable.' };
   if (oppositeBar.high >= low) return { ok: false, invalidated: true, reason: `The opposite option recovered to Low ₹${Number(low).toFixed(2)}.` };
   if (!(bar.close > reference)) return { ok: false, reason: `The selected option has not closed back above ₹${Number(reference).toFixed(2)}.` };
   if (!(bar.close >= bar.open)) return { ok: false, reason: 'The reclaim candle closed red; waiting for a positive premium candle.' };
+  if (targetReclaim) {
+    const candleRange = Math.max(Number(tickSize) || 0.05, bar.high - bar.low);
+    const bodyRatio = (bar.close - bar.open) / candleRange;
+    const closeLocation = (bar.close - bar.low) / candleRange;
+    if (bodyRatio < 0.5 || closeLocation < 0.7) return { ok: false, reason: 'Target-reclaim candle lacks strong body/close near its high; waiting for a stronger reclaim.' };
+  }
 
   const closes = candles.slice(0, index + 1).map(item => Number(item?.close)).filter(Number.isFinite);
   const rsis = rsiSeries(closes);
   const rsi = rsis[index]; const priorRsi = rsis[index - 1];
   if (rsi == null || priorRsi == null) return { ok: false, reason: 'Waiting for enough completed candles to calculate RSI(14).' };
-  if (rsi < 50 || rsi < priorRsi) return { ok: false, reason: `RSI(14) ${rsi.toFixed(1)} is not above 50 and rising.` };
+  if (targetReclaim ? (rsi < 55 || (rsi < 60 && rsi < priorRsi)) : (rsi < 50 || rsi < priorRsi)) {
+    return { ok: false, reason: targetReclaim
+      ? `Target-reclaim RSI(14) ${rsi.toFixed(1)} needs to be at least 55 and rising, or at least 60.`
+      : `RSI(14) ${rsi.toFixed(1)} is not above 50 and rising.` };
+  }
 
   const vwap = vwapAt(candles, index);
   if (!(vwap > 0) || bar.close <= vwap) return { ok: false, reason: vwap ? `Premium ₹${bar.close.toFixed(2)} is not above session VWAP ₹${vwap.toFixed(2)}.` : 'Session VWAP is unavailable.' };
@@ -53,7 +65,8 @@ function assessContinuation({ candles, index, oppositeBar, oppositeCandles = nul
   if (lookback.length < 5) return { ok: false, reason: 'Waiting for five traded candles to establish the recent volume baseline.' };
   const averageVolume = lookback.reduce((sum, item) => sum + Number(item.volume), 0) / lookback.length;
   const volumeRatio = averageVolume > 0 ? Number(bar.volume) / averageVolume : 0;
-  if (volumeRatio < 0.8) return { ok: false, reason: `Reclaim volume is only ${volumeRatio.toFixed(2)}× the recent average; waiting for participation.` };
+  const minimumVolumeRatio = targetReclaim ? 1.2 : 0.8;
+  if (volumeRatio < minimumVolumeRatio) return { ok: false, reason: `${targetReclaim ? 'Strong target-reclaim' : 'Reclaim'} volume is only ${volumeRatio.toFixed(2)}× the recent average; waiting for participation.` };
 
   let oiStatus = 'unavailable'; let oiSkew = null;
   const opposite = oppositeCandles?.[index];
@@ -83,12 +96,25 @@ function assessContinuation({ candles, index, oppositeBar, oppositeCandles = nul
   // risk check may reject an oversized trade, but must never tighten that stop
   // merely to make the risk estimate fit a cap.
   const stop = fixedStop == null ? structuralStop : round(Number(fixedStop));
-  const risk = round(price - stop);
+  let riskStop = stop;
+  let risk = round(price - stop);
+  if (targetReclaim && Number(maxRiskInr) > 0) {
+    const maxRiskStop = tradeRisk.limitStopAtRisk({ entryPrice: price, referenceStop: stop, quantity, multiplier, maxLoss: Number(maxRiskInr), tickSize, exitBufferPrice: 0.5 });
+    if (maxRiskStop) {
+      riskStop = maxRiskStop.stop;
+      risk = round(price - riskStop + 0.5);
+    }
+  }
   const reward = round(Number(targets[targetIndex]) - price);
   if (!(risk > 0)) return { ok: false, reason: 'The structural stop is not below the proposed entry.' };
-  if (reward < risk) return { ok: false, reason: `Next target room ₹${reward.toFixed(2)} is below structural risk ₹${risk.toFixed(2)} (less than 1:1).` };
+  const nextTargetRoom = targetIndex + 1 < targets.length ? round(Number(targets[targetIndex + 1]) - price) : 0;
+  if (reward < risk && (!targetReclaim || nextTargetRoom < risk)) {
+    return { ok: false, reason: targetReclaim
+      ? `Neither the next target (₹${reward.toFixed(2)} room) nor the following target (₹${nextTargetRoom.toFixed(2)} room) offers 1:1 against structural risk ₹${risk.toFixed(2)}.`
+      : `Next target room ₹${reward.toFixed(2)} is below structural risk ₹${risk.toFixed(2)} (less than 1:1).` };
+  }
 
-  return { ok: true, index, price, stop, targetIndex, rsi: Number(rsi.toFixed(1)), vwap: round(vwap), volumeRatio: Number(volumeRatio.toFixed(2)), risk, reward, oi: oiStatus, oiSkew: oiSkew == null ? null : Number((oiSkew * 100).toFixed(1)) };
+  return { ok: true, index, price, stop, riskStop, targetIndex, runnerTargetIndex: reward < risk ? targetIndex + 1 : targetIndex, targetReclaim, rsi: Number(rsi.toFixed(1)), vwap: round(vwap), volumeRatio: Number(volumeRatio.toFixed(2)), risk, reward, oi: oiStatus, oiSkew: oiSkew == null ? null : Number((oiSkew * 100).toFixed(1)) };
 }
 
 module.exports = { assessContinuation, rsiSeries, vwapAt };
