@@ -66,7 +66,7 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
 }
 
-function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles }) {
+function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles, initializeOnly = false }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -78,6 +78,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
   const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; contract price multiplier applied; no brokerage or taxes.' };
+  if (initializeOnly) return result;
 
   let breakSide = null;
   let signalIndex = -1;
@@ -407,6 +408,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     } else if (trendReentryAllowed) {
       const lastChecked = times.at(-1) ?? trade.exit.timestamp;
       events.push({ timestamp: lastChecked, type: 'MOMENTUM_REENTRY_WAIT', breakSide, entrySide, target: reentryTargetIndex + 1, price: levels.targets[reentryTargetIndex], message: `Still scanning after the profitable T${reentryTargetIndex + 1} exit. ${continuationSearchReason} No time-of-day entry window is used; each new aligned completed candle is checked against opposite-leg status, session VWAP, RSI(14), relative volume, remaining target room, and fresh risk limits.` });
+      current = null;
     } else {
       current = null;
       if (rejectedIndex != null && trade.exit?.reason === 'TARGET_REJECTION') events.push({ timestamp: times.at(-1) ?? trade.exit.timestamp, type: 'TARGET_REENTRY_SKIPPED', target: rejectedIndex + 1, message: `No T${rejectedIndex + 1} re-entry will be taken. ${trade.grossPnl <= 0 ? 'The rejection exit was not profitable.' : 'No higher target or shared daily-risk budget remains, or the opposite-leg signal was invalidated.'}` });
@@ -427,7 +429,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   const times = [...ceByTime.keys()].filter(timestamp => peByTime.has(timestamp)).sort((a, b) => a - b);
   if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
 
-  const result = simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize });
+  const result = simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize, initializeOnly: true });
   result.trades = [];
   result.events = [];
   result.grossPnl = 0;
