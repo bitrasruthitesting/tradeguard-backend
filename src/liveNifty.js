@@ -462,7 +462,10 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; SAHI confirmed the T Final exit. Waiting for a reset candle, then checking for a fresh full-range break. Any new entry must pass the normal stop, risk, and opposite-leg checks.`);
     return;
   }
-  const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
+  // nextTargetIndex points at the next unfilled objective. Include the last
+  // configured level (T Final): after T5, a profitable structural exit may
+  // re-enter on a T5 reclaim with T Final still available as the objective.
+  const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length;
   const bounded = plan.continuationEntries < 1;
   if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
     plan.awaitingContinuation = true;
