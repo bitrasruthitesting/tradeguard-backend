@@ -407,6 +407,48 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     setState('WAITING_FOR_TARGET_REENTRY', `${reason}; SAHI confirmed a profitable target-rejection exit. Waiting for a later completed close back above T${rejectedTargetIndex + 1}, then rechecking entry room and risk.`);
     return;
   }
+  if (plan.finalExitAttempted) {
+    // T Final is the end of this position's target ladder, not the end of the
+    // armed session. Once SAHI confirms the position is flat, look for a new
+    // independent setup after a reset candle; never re-enter on the same move.
+    plan.noMoreEntries = false;
+    plan.awaitingContinuation = false;
+    plan.continuationMinTargetIndex = 0;
+    plan.lastContinuationCloseTargetIndex = -1;
+    plan.entryOrderIds = [];
+    plan.exitOrderIds = [];
+    plan.stopOrderId = null;
+    plan.stopSubmitStarted = false;
+    plan.fillQty = 0;
+    plan.entryPrice = null;
+    plan.entryTrigger = plan.public.high;
+    plan.entrySide = null;
+    plan.entrySymbol = null;
+    plan.entryInstrumentId = null;
+    plan.reversalInstrumentId = null;
+    plan.pendingEntryTrigger = null;
+    plan.pendingEntryLimit = null;
+    plan.signal = null;
+    plan.currentStop = plan.public.low;
+    plan.nextTargetIndex = 0;
+    plan.breakevenArmed = false;
+    plan.t2ConfirmedAt = null;
+    plan.trailingStop = null;
+    plan.structureTrailTriggered = false;
+    plan.rejectedTargetExits = [];
+    plan.reentriesByTarget = {};
+    plan.pendingReentry = null;
+    plan.reentryTargetIndex = null;
+    plan.trailingExitAttempted = false;
+    plan.finalExitAttempted = false;
+    plan.reversalExitTriggered = false;
+    plan.continuationEntries = 0;
+    plan.freshSignalResetSeen = false;
+    plan.processedCandle = latestClosedCandleCursor();
+    plan.managedCandle = plan.processedCandle;
+    setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; SAHI confirmed the T Final exit. Waiting for a reset candle, then checking for a fresh full-range break. Any new entry must pass the normal stop, risk, and opposite-leg checks.`);
+    return;
+  }
   const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length - 1;
   const bounded = plan.continuationEntries < 1;
   if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists && bounded) {
