@@ -234,7 +234,9 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const master = await scripMaster.forPositions(openPositions);
   const accountRisk = tradeRisk.accountRiskBudget(positions, orders, master.multipliers, dailyLossLimit, tradeRisk.marketRiskLimits());
   if (accountRisk.unprotected.length) {
-    plan.noMoreEntries = true;
+    // Keep retrying this safety check so manual SAHI protection can be
+    // recognized on a later broker snapshot without restarting/re-arming.
+    plan.noMoreEntries = false;
     setState('RISK_RESERVATION_BLOCKED', `New entry paused: open NIFTY/GOLDM position(s) lack a confirmed stop (${accountRisk.unprotected.join(', ')}), so remaining daily risk cannot be calculated safely. Protect/reconcile them in SAHI first.`);
     return;
   }
@@ -596,7 +598,8 @@ async function tick() {
       setState('SESSION_CLOSING', 'No new GOLDM entry will be started after 10:55 pm IST. The plan remains armed until the hard 11:00 pm close.');
       return;
     }
-    if (plan.noMoreEntries) return;
+    const retryRiskReservation = latest.state === 'RISK_RESERVATION_BLOCKED';
+    if (plan.noMoreEntries && !retryRiskReservation) return;
     if (plan.exitPending) {
       const positions = await sahi.positions();
       const open = positions.find(p => String(p.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(p.net_qty || 0) !== 0);

@@ -20,10 +20,12 @@ function maxTradeRiskForSymbol(symbol, limits = marketRiskLimits()) {
 function sameContract(position, order) {
   const positionId = String(position.instrument_id ?? position.instrumentId ?? '').trim();
   const orderId = String(order.instrument_id ?? order.instrumentId ?? '').trim();
-  if (positionId && orderId) return positionId === orderId;
   const normalize = value => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const positionSymbol = normalize(position.symbol || position.tradingsymbol || position.trading_symbol);
   const orderSymbol = normalize(order.symbol || order.tradingsymbol || order.trading_symbol);
+  if (positionId && orderId && positionId === orderId) return true;
+  // Some SAHI account snapshots use different ID aliases for the same
+  // contract. Fall back to an exact normalized trading-symbol match.
   return Boolean(positionSymbol && orderSymbol && positionSymbol === orderSymbol);
 }
 
@@ -39,7 +41,7 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
   const unprotected = [];
 
   for (const position of positions.filter(item => Number(item.net_qty || 0) !== 0)) {
-    const symbol = String(position.symbol || '').toUpperCase();
+    const symbol = String(position.symbol || position.tradingsymbol || position.trading_symbol || '').toUpperCase();
     if (!symbol.includes('NIFTY') && !symbol.includes('GOLDM')) continue;
     const netQty = Number(position.net_qty || 0);
     const quantity = Math.abs(netQty);
@@ -51,18 +53,19 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
     }
 
     const stops = orders.filter(order => {
-      const status = String(order.status || order.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
-      const side = String(order.txn_type || order.transaction_type || '').toUpperCase();
+      const status = String(order.status || order.order_status || order.orderStatus || '').toUpperCase().replace(/[^A-Z]/g, '');
+      const side = String(order.txn_type || order.transaction_type || order.transactionType || '').toUpperCase();
+      const type = order.order_type || order.orderType || order.type;
       return sameContract(position, order) && ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING'].includes(status)
-        && isStopType(order.order_type) && (!side || ['S', 'SELL'].includes(side));
+        && isStopType(type) && (!side || ['S', 'SELL'].includes(side));
     }).sort((a, b) => Number(a.trigger_price || 0) - Number(b.trigger_price || 0));
 
     let uncovered = quantity;
     for (const order of stops) {
-      const orderQty = Number(order.qty ?? order.quantity ?? order.order_quantity);
+      const orderQty = Number(order.qty ?? order.quantity ?? order.order_quantity ?? order.orderQty);
       const filled = Number(order.filled_qty ?? order.filledQty ?? order.filled_quantity ?? 0);
       const trigger = Number(order.trigger_price ?? order.triggerPrice ?? 0) / 100;
-      const limit = Number(order.price ?? order.limit_price ?? 0) / 100;
+      const limit = Number(order.price ?? order.limit_price ?? order.limitPrice ?? 0) / 100;
       if (!(orderQty > 0) || !(trigger > 0)) continue;
       const covered = Math.min(uncovered, Math.max(0, orderQty - filled));
       if (!covered) continue;
@@ -77,11 +80,11 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
   }
 
   for (const order of orders) {
-    const symbol = String(order.symbol || '').toUpperCase();
-    const status = String(order.status || order.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
-    const side = String(order.txn_type || order.transaction_type || '').toUpperCase();
-    const type = String(order.order_type || '').toUpperCase();
-    const quantity = Number(order.qty ?? order.quantity);
+    const symbol = String(order.symbol || order.tradingsymbol || order.trading_symbol || '').toUpperCase();
+    const status = String(order.status || order.order_status || order.orderStatus || '').toUpperCase().replace(/[^A-Z]/g, '');
+    const side = String(order.txn_type || order.transaction_type || order.transactionType || '').toUpperCase();
+    const type = String(order.order_type || order.orderType || order.type || '').toUpperCase();
+    const quantity = Number(order.qty ?? order.quantity ?? order.order_quantity ?? order.orderQty);
     const filled = Number(order.filled_qty ?? order.filledQty ?? 0);
     const remaining = Math.max(0, quantity - filled);
     if ((symbol.includes('NIFTY') || symbol.includes('GOLDM'))
