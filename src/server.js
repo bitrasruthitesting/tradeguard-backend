@@ -6,6 +6,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
+const backtestRunner = require('./backtestRunner');
 const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const liveGoldm = require('./liveGoldm');
@@ -39,6 +40,7 @@ const config = {
   lotSizes: (() => { try { return JSON.parse(process.env.LOT_SIZE_MAP_JSON || '{}'); } catch { return {}; } })()
 };
 const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, attempted: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
+let paperBacktestBusy = false;
 
 async function refreshPositions() {
   cache.positions = await sahi.positions();
@@ -221,6 +223,8 @@ app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 
 });
 app.get('/api/paper/runs', (_req, res) => res.json({ runs: paperTrading.recentRuns() }));
 app.post('/api/paper/backtest', async (req, res) => {
+  if (paperBacktestBusy) return res.status(429).json({ error: 'A paper backtest is already running. Wait for it to finish before starting another.', code: 'BACKTEST_ALREADY_RUNNING' });
+  paperBacktestBusy = true;
   try {
     if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI market-data credentials in the backend before requesting historical candles.' });
     const input = paperTrading.validate(req.body || {});
@@ -235,10 +239,11 @@ app.post('/api/paper/backtest', async (req, res) => {
       sahi.candles(pair.ce.id, '5m', from, to, true),
       sahi.candles(pair.pe.id, '5m', from, to, true)
     ]);
-    const run = paperTrading.simulate({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
     res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'SAHI historical 5-minute candles' });
-  } catch (error) { res.status(400).json({ error: error.message }); }
+  } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? Number(error.statusCode) : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }
+  finally { paperBacktestBusy = false; }
 });
 app.post('/api/nifty/live-monitor', async (req, res) => {
   try {
