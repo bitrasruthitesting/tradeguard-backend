@@ -211,7 +211,7 @@ app.get('/api/paper/contracts', async (req, res) => {
       } catch (error) { spotMessage = error.message; }
     } else if (underlying === 'GOLDM' && catalog.archived && !expiry) spotMessage = 'Choose a GOLDM expiry to load its futures price and ATM strikes.';
     else if (underlying === 'GOLDM' && catalog.archived) spotMessage = 'Configure SAHI read-only credentials to locate ATM from the selected date’s GOLDM futures candle.';
-    res.json({ underlying, contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, archived: catalog.archived, message: catalog.error, spotReference, spotMessage });
+    res.json({ underlying, contracts, expiries: [...new Set(contracts.map(item => item.expiry))], catalogDate: catalog.catalogDate, requestedDate: catalog.requestedDate || date, archived: catalog.archived, exactSnapshot: catalog.exactSnapshot, message: catalog.error, spotReference, spotMessage });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 'text/plain'], limit: '20mb' }), (req, res) => {
@@ -239,9 +239,13 @@ app.post('/api/paper/backtest', async (req, res) => {
       sahi.candles(pair.ce.id, '5m', from, to, true),
       sahi.candles(pair.pe.id, '5m', from, to, true)
     ]);
+    if (!ceCandles.some(candle => Number(candle[5]) > 0) || !peCandles.some(candle => Number(candle[5]) > 0)) {
+      const sourceNote = pair.exactSnapshot ? '' : ` The nearest saved contract snapshot is dated ${pair.catalogDate}.`;
+      throw new Error(`SAHI returned no traded historical 5-minute candles for both selected option legs on ${input.date}.${sourceNote} The selected expiry or strike may not have traded on that date, or SAHI may not retain its expired-contract history.`);
+    }
     const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
-    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'SAHI historical 5-minute candles' });
+    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, catalogDate: pair.catalogDate, exactContractSnapshot: pair.exactSnapshot, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? Number(error.statusCode) : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }
   finally { paperBacktestBusy = false; }
 });

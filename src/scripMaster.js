@@ -117,16 +117,46 @@ function toIsoDate(value) {
   return match ? `${match[3]}-${match[2]}-${match[1]}` : value;
 }
 
-async function instrumentsForDate(date) {
+function snapshotForDate(date, underlying) {
+  if (!fs.existsSync(ARCHIVE_DIR)) return null;
+  const targetTime = Date.parse(`${date}T00:00:00Z`);
+  const dates = fs.readdirSync(ARCHIVE_DIR)
+    .map(name => name.match(/^(\d{4}-\d{2}-\d{2})\.csv$/)?.[1])
+    .filter(value => value && validDate(value) && value <= tradingDayIST())
+    .sort((a, b) => {
+      const beforeDate = Number(a > date) - Number(b > date);
+      if (beforeDate) return beforeDate;
+      const delta = Math.abs(Date.parse(`${a}T00:00:00Z`) - targetTime) - Math.abs(Date.parse(`${b}T00:00:00Z`) - targetTime);
+      return delta;
+    });
+  for (const catalogDate of dates) {
+    const filePath = path.join(ARCHIVE_DIR, `${catalogDate}.csv`);
+    let instruments;
+    try { instruments = parseInstrumentCsv(fs.readFileSync(filePath, 'utf8')).instruments; } catch { continue; }
+    const eligiblePairs = pairRows(instruments, underlying).filter(pair => pair.expiry >= date);
+    if (eligiblePairs.length) return { instruments, catalogDate, archived: true, exactSnapshot: catalogDate === date, error: null };
+  }
+  return null;
+}
+
+async function instrumentsForDate(date, underlying = 'NIFTY') {
   const today = tradingDayIST();
   if (!date || date === today) {
     await loadForToday();
-    return { instruments: cache.instruments, catalogDate: cache.day, archived: cache.instruments.length > 0, error: cache.error };
+    return { instruments: cache.instruments, catalogDate: cache.day, archived: cache.instruments.length > 0, exactSnapshot: true, error: cache.error };
   }
   const filePath = archivePath(date);
-  if (!fs.existsSync(filePath)) return { instruments: [], catalogDate: null, archived: false, error: 'No SAHI scrip-master snapshot is archived for this date. Import the saved SAHI instruments CSV for that trading date to list its expired contracts.' };
-  const { instruments } = parseInstrumentCsv(fs.readFileSync(filePath, 'utf8'));
-  return { instruments, catalogDate: date, archived: true, error: null };
+  if (fs.existsSync(filePath)) {
+    const { instruments } = parseInstrumentCsv(fs.readFileSync(filePath, 'utf8'));
+    return { instruments, catalogDate: date, archived: true, exactSnapshot: true, error: null };
+  }
+  // Historical backtests often target dates without an exact daily snapshot.
+  // Load/archive today's master if needed, then use the nearest saved master
+  // containing contracts that were still unexpired on the requested date.
+  await loadForToday();
+  const fallback = snapshotForDate(date, underlying);
+  if (fallback) return fallback;
+  return { instruments: [], catalogDate: null, archived: false, exactSnapshot: false, error: `No saved SAHI contract snapshot contains ${String(underlying).toUpperCase()} options that were unexpired on ${date}.` };
 }
 
 function pairRows(instruments, underlying = 'NIFTY') {
@@ -148,22 +178,35 @@ function pairRows(instruments, underlying = 'NIFTY') {
 }
 
 async function optionPairForDate(underlying, strike, expiry, date) {
-  const catalog = await instrumentsForDate(date);
+  const catalog = await instrumentsForDate(date, underlying);
   if (!catalog.archived) throw new Error(catalog.error);
+  if (expiry < date) throw new Error(`The ${String(underlying).toUpperCase()} option expiry ${expiry} is before the selected backtest date ${date}. Choose an expiry on or after the trading date.`);
   const pairs = pairRows(catalog.instruments, underlying);
   const pair = pairs.find(item => item.strike === Number(strike) && item.expiry === expiry);
   const ce = pair && catalog.instruments.find(item => item.id === pair.ce.id);
   const pe = pair && catalog.instruments.find(item => item.id === pair.pe.id);
-  if (!ce || !pe) throw new Error(`Could not find both ${String(underlying).toUpperCase()} CE and PE contracts for that strike and expiry in the selected date’s SAHI scrip master.`);
+  if (!ce || !pe) {
+    const source = catalog.exactSnapshot ? `the ${date} SAHI scrip master` : `the nearest available SAHI master dated ${catalog.catalogDate}`;
+    throw new Error(`Could not find both ${String(underlying).toUpperCase()} CE and PE contracts for strike ${strike} and expiry ${expiry} in ${source}.`);
+  }
   if (ce.lotSize !== pe.lotSize) throw new Error('The CE and PE contracts have different lot sizes in the scrip master.');
   if (ce.priceMultiplier !== pe.priceMultiplier) throw new Error('The CE and PE contracts have different price multipliers in the scrip master.');
-  return { underlying: pair.underlying, market: pair.market, ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize, priceMultiplier: ce.priceMultiplier };
+  return { underlying: pair.underlying, market: pair.market, ce, pe, lotSize: ce.lotSize, tickSize: ce.tickSize, priceMultiplier: ce.priceMultiplier, catalogDate: catalog.catalogDate, exactSnapshot: catalog.exactSnapshot };
 }
 
 async function optionPairs(underlying = 'NIFTY', date = tradingDayIST()) {
-  const catalog = await instrumentsForDate(date);
+  const market = String(underlying).toUpperCase();
+  const catalog = await instrumentsForDate(date, market);
   if (!catalog.archived) return { pairs: [], catalogDate: null, archived: false, error: catalog.error };
-  return { pairs: pairRows(catalog.instruments, underlying), catalogDate: catalog.catalogDate, archived: true, error: catalog.error };
+  const pairs = pairRows(catalog.instruments, market).filter(pair => pair.expiry >= date);
+  return {
+    pairs,
+    catalogDate: catalog.catalogDate,
+    requestedDate: date,
+    archived: true,
+    exactSnapshot: catalog.exactSnapshot,
+    error: pairs.length ? null : `No ${market} option contracts with expiry on or after ${date} are in the selected SAHI contract snapshot.`
+  };
 }
 
 async function niftyOptionPairForDate(strike, expiry, date) {
@@ -175,7 +218,7 @@ async function niftyOptionPairs(date = tradingDayIST()) {
 }
 
 async function niftyIndexForDate(date = tradingDayIST()) {
-  const catalog = await instrumentsForDate(date);
+  const catalog = await instrumentsForDate(date, 'NIFTY');
   if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
   // The scrip-master CSV encodes the NIFTY 50 index as `IDX` (not `INDEX`).
   const index = catalog.instruments.find(item => item.segment === 'NSE' && ['IDX', 'INDEX'].includes(item.instrumentType.toUpperCase()) && /nifty\s*50/i.test(item.companyName));
@@ -183,7 +226,7 @@ async function niftyIndexForDate(date = tradingDayIST()) {
 }
 
 async function goldMiniFutureForDate(expiry, date = tradingDayIST()) {
-  const catalog = await instrumentsForDate(date);
+  const catalog = await instrumentsForDate(date, 'GOLDM');
   if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
   const optionExpiry = toIsoDate(expiry);
   if (!validDate(optionExpiry)) return { instrumentId: null, archived: true, error: 'Choose a valid GOLDM option expiry.' };
