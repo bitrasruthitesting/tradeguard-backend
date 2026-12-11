@@ -302,10 +302,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       for (let targetIndex = Math.max(0, current.targetIndex); targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
         const target = levels.targets[targetIndex];
         if (targetIndex === 5) {
-          const pnl = money((target - current.entryPrice) * remainingLots * pnlScale);
-          realized += pnl;
-          events.push({ timestamp, type: 'TARGET_FINAL_EXIT', target: 'FINAL', price: target, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `T Final limit was reached; closed all remaining lots at ₹${target.toFixed(2)}.` });
-          remainingLots = 0; trade.exit = { timestamp, price: target, reason: 'T_FINAL' }; exitIndex = i; closed = true; break;
+          // T Final is the final configured trail activation level, not a take-profit.
+          // Require a completed close above it; a wick alone must not move protection.
+          if (bar.close >= target && target > stop) {
+            stop = target;
+            structureTrail = true;
+            events.push({ timestamp, type: 'T_FINAL_TRAIL_ARMED', target: 'FINAL', stop, message: `Completed 5-minute candle closed above T Final ₹${target.toFixed(2)}. The remaining position stays open; the protective trail is raised to T Final and can continue higher as the market advances.` });
+          }
+          continue;
         }
         targetTouchedThisBar = true;
         highestTouchedTarget = Math.max(highestTouchedTarget, targetIndex);
@@ -403,7 +407,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
   }
   result.grossPnl = money(cumulativePnl);
-  if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
+  if (result.entry) result.status = result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
   return result;
 }

@@ -542,12 +542,6 @@ async function manageCompletedBars(candles, orders) {
       await closePosition(`Completed 5-minute close ₹${bar.close.toFixed(2)} fell below confirmed swing trail ₹${plan.trailingStop.toFixed(2)}`, orders);
       return;
     }
-    if (bar.high >= plan.public.targets[finalTargetIndex] && !plan.finalExitAttempted) {
-      plan.managedCandle = bar.time;
-      plan.finalExitAttempted = true;
-      await closePosition('T Final limit was reached on the completed 5-minute candle', orders);
-      return;
-    }
     let touchedTarget = false;
     let rejectedTargetIndex = -1;
     for (let targetIndex = plan.nextTargetIndex; targetIndex < finalTargetIndex; targetIndex += 1) {
@@ -584,6 +578,16 @@ async function manageCompletedBars(candles, orders) {
       plan.nextTargetIndex = confirmedTargetCount;
       if (previousCount < 2 && confirmedTargetCount >= 2) plan.t2ConfirmedAt = bar.time;
       setState('TARGET_CONFIRMED', `Completed 5-minute candle closed above T${confirmedTargetCount} at ₹${bar.close.toFixed(2)}. Broker hard stop remains at breakeven; any swing trail is close-confirmed.`, { lastEvent: { type: 'TARGET_CONFIRMED', at: Date.now(), target: confirmedTargetCount, close: bar.close } });
+    }
+    const finalTarget = plan.public.targets[finalTargetIndex];
+    if (bar.close >= finalTarget && plan.currentStop < finalTarget) {
+      const newStop = roundToTick(finalTarget, plan.public.tickSize, 'up');
+      if (!plan.stopOrderId) throw new Error('Cannot raise the SAHI protective stop to T Final because the active stop order is missing. Check the open position in SAHI immediately.');
+      const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
+      await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
+      plan.currentStop = newStop;
+      plan.trailingStop = Math.max(Number(plan.trailingStop || 0), newStop);
+      setState('T_FINAL_TRAIL_ARMED', `Completed 5-minute candle closed above T Final ₹${finalTarget.toFixed(2)}. The position remains open; SAHI's protective stop is now at T Final and can continue trailing higher.`, { lastEvent: { type: 'T_FINAL_TRAIL_ARMED', at: Date.now(), target: finalTarget, stop: newStop, close: bar.close } });
     }
     if (plan.t2ConfirmedAt != null && index >= 2) {
       const candidate = paperTrading.structureTrailCandidate(candles5m, index, { afterCandleTime: plan.t2ConfirmedAt, entryPrice: plan.entryPrice, existingStop: plan.trailingStop ?? plan.currentStop, tickSize: plan.public.tickSize });
