@@ -609,22 +609,25 @@ async function tick() {
         for (let index = plan.continuationMinTargetIndex; index < plan.public.targets.length; index += 1) if (bar.close >= plan.public.targets[index]) crossed = index;
         plan.lastContinuationCloseTargetIndex = crossed;
         if (crossed < plan.continuationMinTargetIndex) continue;
+        const candleConfirmedTarget = crossed;
         const offset = 5;
+        const liveEntryQuote = paiseToRupees(Number(quoteData[String(plan.entryInstrumentId)]?.last_trade_price || 0));
+        if (!(liveEntryQuote > 0)) { setState('SIGNAL_DATA_UNAVAILABLE', 'A continuation candle qualified, but the live option quote is unavailable. No order sent.'); return; }
+        const projectedLimit = liveEntryQuote + offset;
+        // If the +₹5 continuation limit reaches the next target, treat that
+        // target as consumed and promote the objective to the following one.
+        while (crossed < plan.public.targets.length - 1 && projectedLimit >= plan.public.targets[crossed + 1]) crossed += 1;
         if (crossed >= plan.public.targets.length - 1) {
           setState('CONTINUATION_EXHAUSTED', 'A completed NIFTY candle reached T Final. No higher target is configured, so no continuation order will be sent. Plan remains armed until manual disarm or market close.');
           plan.noMoreEntries = true;
           return;
         }
-        if (bar.close + offset >= plan.public.targets[crossed + 1]) continue;
-        // For a continuation, the reclaimed target becomes the local support
-        // stop. This keeps late T1/T2 entries from inheriting the much wider
-        // original setup Low and being rejected by the old 1:1 filter.
-        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : plan.public.targets[crossed];
+        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : (crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1]);
         plan.entryTrigger = plan.public.targets[crossed];
         plan.nextTargetIndex = crossed + 1;
         const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed 5-minute candle reclaimed T${crossed + 1}. Attempting a live-quote +₹5 limit-trigger entry with stop at reclaimed T${crossed + 1} ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}. The old 1:1 filter does not block this continuation; the actual-fill per-trade stop and shared daily-risk checks still apply.`);
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `The completed candle confirmed T${candleConfirmedTarget + 1}; the live quote +₹5 reaches T${crossed + 1}. Treating T${crossed + 1} as consumed and attempting entry toward T${crossed + 2}; stop reference ₹${plan.currentStop.toFixed(2)}. Per-trade and shared daily-risk checks still apply.`);
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }

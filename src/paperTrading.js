@@ -147,25 +147,27 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         if (bar.close >= levels.targets[index]) crossedTargetIndex = index;
       }
       if (crossedTargetIndex < minTargetIndex) continue;
+      const candleConfirmedTargetIndex = crossedTargetIndex;
       const price = money(bar.close + result.lateEntryOffset);
-      // A projected fill that jumps the next target needs a fresh candle close
-      // above that target; do not promote a price-only cross into a signal.
-      if (crossedTargetIndex >= levels.targets.length - 1 || price >= levels.targets[crossedTargetIndex + 1]) continue;
-      const stop = stopOverride == null ? levels.targets[crossedTargetIndex] : money(stopOverride);
+      // Treat targets reached by the projected offset entry as consumed, then
+      // aim at the next configured target instead of skipping the setup.
+      while (crossedTargetIndex < levels.targets.length - 1 && price >= levels.targets[crossedTargetIndex + 1]) crossedTargetIndex += 1;
+      if (crossedTargetIndex >= levels.targets.length - 1) continue;
+      const stop = stopOverride == null ? (crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1]) : money(stopOverride);
       const risk = price - stop;
       const reward = levels.targets[crossedTargetIndex + 1] - price;
       // Profitable reclaim re-entries retain their 1:1 check. A continuation
-      // after T1/T2 uses that reclaimed target as support and the post-fill
+      // after T1/T2 uses the prior target as support and the post-fill
       // per-trade loss stop; do not miss it solely on the old wide-stop ratio.
       if (risk <= 0 || (stopOverride != null && reward < risk)) continue;
-      return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex };
+      return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex, candleConfirmedTargetIndex };
     }
     return null;
   };
 
   let continuationEntries = 0;
   if (entryPrice >= levels.targets[0]) {
-    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_WAIT', price: entryPrice, message: 'Initial entry was already at/above T1. Checking the completed signal candle for a T1/T2 continuation; the reclaimed target becomes the continuation support stop.' });
+    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_WAIT', price: entryPrice, message: 'Initial entry was already at/above T1. Checking the completed signal candle for continuation; if the offset entry reaches the next target, that target is consumed and the following target becomes the objective.' });
     const candidate = findContinuation(entryIndex, 0);
     if (!candidate) {
       result.status = 'WAITING_FOR_CONTINUATION';
@@ -174,7 +176,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
     startingStop = candidate.stop; startingTargetIndex = candidate.targetIndex; lateEntry = true; continuationEntries = 1;
-    events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.crossedTargetIndex + 1}; paper continuation entry targets the next level with stop at reclaimed T${candidate.crossedTargetIndex + 1} ₹${startingStop.toFixed(2)}. The old 1:1 filter does not block this continuation; the per-market max-loss stop still applies after entry.` });
+    events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Stop reference ₹${startingStop.toFixed(2)}; the per-market max-loss stop still applies after entry.` });
   }
 
   let cumulativePnl = 0;
@@ -317,8 +319,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         if (rejectionReentryAllowed) rejectionReentries.set(rejectedIndex, 1); else continuationEntries += 1;
         const eventType = rejectionReentryAllowed ? 'TARGET_REENTRY_SIGNAL' : 'CONTINUATION_SIGNAL';
         const reentryMessage = rejectionReentryAllowed
-          ? `After a profitable T${rejectedIndex + 1} rejection exit, a later completed candle reclaimed T${candidate.crossedTargetIndex + 1}; re-entry passed the room and 1:1 checks with its buffered stop at ₹${candidate.stop.toFixed(2)}.`
-          : `After a profitable structure-trail exit, a later completed candle reclaimed T${candidate.crossedTargetIndex + 1}; continuation uses that reclaimed target as support with stop at ₹${candidate.stop.toFixed(2)}.`;
+          ? `After a profitable T${rejectedIndex + 1} rejection exit, a later completed candle closed above T${candidate.candleConfirmedTargetIndex + 1}; projected entry reached T${candidate.crossedTargetIndex + 1}. Re-entry passed the room and 1:1 checks with buffered stop ₹${candidate.stop.toFixed(2)}.`
+          : `After a profitable structure-trail exit, a later completed candle closed above T${candidate.candleConfirmedTargetIndex + 1}; projected entry reached T${candidate.crossedTargetIndex + 1}, so the next level becomes the objective with stop reference ₹${candidate.stop.toFixed(2)}.`;
         events.push({ timestamp: times[candidate.index], type: eventType, target: candidate.crossedTargetIndex + 1, price: candidate.price, stop: candidate.stop, message: reentryMessage });
         current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true };
       } else current = null;
