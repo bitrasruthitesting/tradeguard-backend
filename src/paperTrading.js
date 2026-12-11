@@ -228,7 +228,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
     startingStop = candidate.stop; startingTargetIndex = candidate.targetIndex; lateEntry = true; continuationEntries = 1;
-      events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Stop reference ₹${startingStop.toFixed(2)}; the market-specific risk cap is checked before entry and never tightens this stop.` });
+      events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Strategy stop reference ₹${startingStop.toFixed(2)}; if the entry opens, the market-specific per-trade cap sets post-entry protection when needed. Shared daily-risk checks still apply.` });
   }
 
   let cumulativePnl = 0;
@@ -245,14 +245,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     let remainingLots = levels.lots;
     const perTradeLimit = tradeRisk.marketRiskLimits()[String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'GOLDM' : 'NIFTY'];
     const requestedStop = current.stop;
-    const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
-    if (!riskPlan) {
+    const strategyRiskPlan = tradeRisk.estimateStopRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
+    if (!strategyRiskPlan) {
       events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid initial stop below it (planned stop ₹${requestedStop.toFixed(2)}). No simulated entry was opened.` });
       break;
     }
-    if (riskPlan.estimatedRisk > perTradeLimit + 0.01) {
-      events.push({ timestamp: times[current.entryIndex], type: 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', entry: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `${levels.underlying} setup skipped: estimated initial risk ₹${riskPlan.estimatedRisk.toFixed(2)} to the strategy stop ₹${riskPlan.stop.toFixed(2)} exceeds MAX_TRADE_RISK_${String(levels.underlying || 'NIFTY').toUpperCase()}_INR ₹${perTradeLimit.toFixed(2)}. The stop was not tightened and no simulated order was opened.` });
-      current = null;
+    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: perTradeLimit, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
+    if (!riskPlan) {
+      events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid protective stop below it. No simulated entry was opened.` });
       break;
     }
     current = { ...current, stop: riskPlan.stop };
@@ -276,7 +276,12 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     events.push({ timestamp: times[current.entryIndex], type: entryType, price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${entryLabel} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
     const initialRisk = money(riskPlan.estimatedRisk);
     const riskSettingName = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'MAX_TRADE_RISK_GOLDM_INR' : 'MAX_TRADE_RISK_NIFTY_INR';
-    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop remains at the strategy stop/reference ₹${stop.toFixed(2)}. Estimated loss to it, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)} within the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} entry cap. If this risk exceeds the cap, the setup is skipped; the stop is never tightened to force entry.` });
+    const capAdjusted = riskPlan.adjusted;
+    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, strategyStop: strategyRiskPlan.stop, risk: initialRisk, strategyRisk: money(strategyRiskPlan.estimatedRisk), threshold: perTradeLimit, message: !riskPlan.thresholdMet
+      ? `Entry is open. The strategy stop ₹${strategyRiskPlan.stop.toFixed(2)} exceeded the configured ₹${perTradeLimit.toFixed(2)} ${riskSettingName} cap. The nearest valid active stop is ₹${stop.toFixed(2)}, but its estimated loss including the ₹0.50 stop-limit gap is still ₹${initialRisk.toFixed(2)}; this lot size cannot meet the configured cap. Gaps or slippage can increase realized loss further.`
+      : capAdjusted
+        ? `Entry is open. The strategy stop is ₹${strategyRiskPlan.stop.toFixed(2)}, with estimated loss ₹${money(strategyRiskPlan.estimatedRisk).toFixed(2)}. After entry, the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} loss cap sets the active protective stop at ₹${stop.toFixed(2)} (estimated loss ₹${initialRisk.toFixed(2)}, including the ₹0.50 stop-limit gap).`
+        : `Entry is open. The strategy stop ₹${strategyRiskPlan.stop.toFixed(2)} fits within the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} loss cap. The active protective stop remains at ₹${stop.toFixed(2)}; estimated loss including the ₹0.50 stop-limit gap is ₹${initialRisk.toFixed(2)}.` });
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);
@@ -286,8 +291,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         const fill = structureTrail ? money(bar.close) : money(bar.open < stop ? bar.open : Math.max(0.01, stop - 0.5));
         const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
         realized += pnl;
-        const reason = structureTrail ? 'STRUCTURE_TRAIL' : breakevenArmed ? 'BREAKEVEN_STOP' : 'INITIAL_STOP';
-        events.push({ timestamp, type: reason === 'INITIAL_STOP' ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: reason === 'INITIAL_STOP' ? `Initial hard stop hit at ₹${fill.toFixed(2)}.` : reason === 'BREAKEVEN_STOP' ? `Breakeven protection at ₹${stop.toFixed(2)} was hit after a target touch.` : `Completed candle closed at ₹${fill.toFixed(2)} below the confirmed swing trail ₹${stop.toFixed(2)}; exited at candle close.` });
+        const riskCapExit = riskPlan.adjusted && !breakevenArmed && !structureTrail;
+        const reason = structureTrail ? 'STRUCTURE_TRAIL' : breakevenArmed ? 'BREAKEVEN_STOP' : riskCapExit ? 'PER_TRADE_RISK_CAP' : 'INITIAL_STOP';
+        events.push({ timestamp, type: riskCapExit ? 'PER_TRADE_RISK_EXIT' : reason === 'INITIAL_STOP' ? 'STOP_EXIT' : 'TRAIL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: riskCapExit ? `The post-entry ${riskSettingName} protective stop was hit at ₹${fill.toFixed(2)} (configured cap ₹${perTradeLimit.toFixed(2)}; gaps or slippage can change the realized loss).` : reason === 'INITIAL_STOP' ? `Initial hard stop hit at ₹${fill.toFixed(2)}.` : reason === 'BREAKEVEN_STOP' ? `Breakeven protection at ₹${stop.toFixed(2)} was hit after a target touch.` : `Completed candle closed at ₹${fill.toFixed(2)} below the confirmed swing trail ₹${stop.toFixed(2)}; exited at candle close.` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason }; exitIndex = i; closed = true; break;
       }
       const reversalBar = reversalSeries.get(timestamp);

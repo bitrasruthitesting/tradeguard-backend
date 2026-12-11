@@ -486,11 +486,10 @@ function resetAfterLossStop(reason) {
   // first eligible bar must start after the exit and complete before scanning.
   plan.postStopResetPending = true;
   plan.processedCandle = Date.now();
-  setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; waiting for a completed reset candle and then a new full-range break. The proposed entry risk will be checked against MAX_TRADE_RISK_NIFTY_INR before submission; shared daily-risk checks still apply.`);
+  setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; waiting for a completed reset candle and then a new full-range break. A valid setup is not blocked by estimated risk to strategy Low; after fill, the per-trade cap sets the active protective stop. Shared daily-risk and broker checks still apply.`);
 }
 
-function skipEntryForTradeRisk(entryPrice, riskPlan, riskLimit) {
-  const invalidRisk = !riskPlan;
+function skipEntryForTradeRisk(entryPrice) {
   plan.noMoreEntries = false;
   plan.awaitingContinuation = false;
   plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0;
@@ -503,10 +502,8 @@ function skipEntryForTradeRisk(entryPrice, riskPlan, riskLimit) {
   plan.trailingExitAttempted = false; plan.finalExitAttempted = false; plan.reversalExitTriggered = false;
   plan.continuationEntries = 0; plan.freshSignalResetSeen = false;
   plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, latestClosedCandleCursor());
-  const message = invalidRisk
-    ? `NIFTY entry skipped: no valid protective stop can be calculated below proposed entry ₹${Number(entryPrice).toFixed(2)}. No order was sent; waiting for a reset and fresh signal.`
-    : `NIFTY setup skipped: estimated initial risk ₹${riskPlan.estimatedRisk.toFixed(2)} from proposed entry ₹${Number(entryPrice).toFixed(2)} to the strategy stop ₹${riskPlan.stop.toFixed(2)} exceeds MAX_TRADE_RISK_NIFTY_INR ₹${Number(riskLimit).toFixed(2)}. The stop was not tightened and no order was sent. Waiting for a reset and fresh signal.`;
-  const event = { type: invalidRisk ? 'ENTRY_PROTECTION_INVALID' : 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', at: Date.now(), entry: Number(entryPrice), stop: riskPlan?.stop ?? Number(plan.public.low), risk: riskPlan?.estimatedRisk ?? null, threshold: Number(riskLimit) };
+  const message = `NIFTY entry skipped: no valid protective stop can be calculated below proposed entry ₹${Number(entryPrice).toFixed(2)}. No order was sent; waiting for a reset and fresh signal.`;
+  const event = { type: 'ENTRY_PROTECTION_INVALID', at: Date.now(), entry: Number(entryPrice), stop: Number(plan.public.low) };
   setState(event.type, message, { lastEvent: event });
 }
 
@@ -595,11 +592,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const riskLimit = tradeRisk.marketRiskLimits().NIFTY;
   const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
   if (!riskPlan) {
-    skipEntryForTradeRisk(limit, null, riskLimit);
-    return;
-  }
-  if (riskPlan.estimatedRisk > riskLimit + 0.01) {
-    skipEntryForTradeRisk(limit, riskPlan, riskLimit);
+    skipEntryForTradeRisk(limit);
     return;
   }
   const response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
@@ -613,7 +606,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. Estimated risk to the unchanged strategy stop/reference ₹${riskPlan.stop.toFixed(2)} is ₹${riskPlan.estimatedRisk.toFixed(2)}, within MAX_TRADE_RISK_NIFTY_INR ₹${riskLimit.toFixed(2)}. After fill, the protective stop will remain at that strategy level.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. Estimated loss to strategy stop ₹${riskPlan.stop.toFixed(2)} is ₹${riskPlan.estimatedRisk.toFixed(2)} at the limit price. The trade is not blocked by this estimate; after fill, the protective stop is calculated from the actual average fill against MAX_TRADE_RISK_NIFTY_INR ₹${riskLimit.toFixed(2)}.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -688,12 +681,14 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     plan.rejectedTargetExits = []; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
     const riskThreshold = tradeRisk.marketRiskLimits().NIFTY;
     const requestedStop = plan.currentStop;
-    const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
-    if (!riskPlan) {
+    const strategyRiskPlan = tradeRisk.estimateStopRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: riskThreshold, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+    if (!strategyRiskPlan || !riskPlan) {
       setState('PROTECTION_FAILED', 'Entry filled, but the strategy stop is not valid below the actual fill. Protect or exit the position directly in SAHI immediately.');
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY live position needs protection', message: 'Entry filled but no valid strategy stop could be calculated below its average price.', action: 'Check the NIFTY position and place or confirm protection directly in SAHI.' });
       return false;
     }
+    plan.strategyStop = strategyRiskPlan.stop;
     plan.currentStop = riskPlan.stop;
     const trigger = roundToTick(plan.currentStop, plan.public.tickSize, 'up');
     const estimatedTradeRisk = riskPlan.estimatedRisk;
@@ -709,10 +704,10 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       const result = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'S', qty: filled, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(trigger) });
       plan.stopOrderId = String(result.order_ids?.[0] || '');
       if (!plan.stopOrderId) throw new Error('SAHI returned no stop order ID.');
-      const riskExceeded = estimatedTradeRisk > riskThreshold + 0.01;
-      const riskNote = riskExceeded ? ` Actual fill risk estimates ₹${estimatedTradeRisk.toFixed(2)}, above the ₹${riskThreshold.toFixed(2)} entry cap; the protective stop remains at the strategy level and was not tightened.` : ` Estimated loss to this stop, including the ₹0.50 stop-limit gap, is ₹${estimatedTradeRisk.toFixed(2)} within the ₹${riskThreshold.toFixed(2)} entry cap.`;
-      setState('POSITION_PROTECTED', `Entry fill confirmed (${filled} units). Protective SAHI stop set at the unchanged strategy stop ₹${trigger.toFixed(2)}.${riskNote} Verify the stop is active in the broker order book. Stop-limit slippage or a gap can still exceed this estimate.`, { lastEvent: { type: 'STOP_SUBMITTED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger, requestedStop, estimatedRisk: estimatedTradeRisk, riskThreshold, thresholdMet: !riskExceeded } });
-      if (riskExceeded) guardian.pushAlert({ type: 'SYSTEM', priority: 'P1', title: 'NIFTY fill risk exceeded entry estimate', message: `Actual fill estimates ₹${estimatedTradeRisk.toFixed(2)} risk to the unchanged strategy stop, above the ₹${riskThreshold.toFixed(2)} entry cap. The stop was not tightened.`, action: 'Verify the filled quantity, average price and protective stop in SAHI.' });
+      const riskNote = riskPlan.adjusted ? ` The strategy stop ₹${strategyRiskPlan.stop.toFixed(2)} implied ₹${strategyRiskPlan.estimatedRisk.toFixed(2)} risk; after fill, the per-trade cap set the active stop closer at ₹${trigger.toFixed(2)}.` : ` The strategy stop ₹${strategyRiskPlan.stop.toFixed(2)} fits the configured per-trade cap.`;
+      const capNote = riskPlan.thresholdMet ? ` Estimated loss to the active stop, including the ₹0.50 stop-limit gap, is ₹${estimatedTradeRisk.toFixed(2)}.` : ` Even the nearest valid tick leaves estimated loss ₹${estimatedTradeRisk.toFixed(2)}, above the cap; gaps/slippage can increase it further.`;
+      setState('POSITION_PROTECTED', `Entry fill confirmed (${filled} units). Protective SAHI stop is active at ₹${trigger.toFixed(2)}.${riskNote}${capNote} Verify the stop is active in the broker order book.`, { lastEvent: { type: riskPlan.adjusted ? 'RISK_STOP_TIGHTENED' : 'STOP_SUBMITTED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger, requestedStop, strategyRisk: strategyRiskPlan.estimatedRisk, estimatedRisk: estimatedTradeRisk, riskThreshold, thresholdMet: riskPlan.thresholdMet } });
+      if (!riskPlan.thresholdMet) guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY minimum stop risk exceeds cap', message: `At the actual fill and lot size, the nearest valid SAHI stop still estimates ₹${estimatedTradeRisk.toFixed(2)} loss, above the ₹${riskThreshold.toFixed(2)} per-trade cap.`, action: 'Verify the protective stop immediately in SAHI.' });
     } catch (error) {
       setState('PROTECTION_FAILED', `Entry filled but the protective stop was not confirmed: ${error.message}. Check SAHI and protect/exit the position immediately.`);
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY protective stop failed', message: `NIFTY entry filled but stop placement failed: ${error.message}`, action: 'Check SAHI immediately; this app cannot guarantee a stop has been accepted.' });
