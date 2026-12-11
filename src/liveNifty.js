@@ -10,6 +10,7 @@ const IST = 'Asia/Kolkata';
 let plan = null;
 let busy = false;
 let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.' };
+const protectionPreviews = new Map();
 const isoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const rupeesToPaise = value => Math.round(Number(value) * 100);
 const paiseToRupees = value => Number(value) / 100;
@@ -21,6 +22,7 @@ const roundToTick = (value, tick, direction = 'nearest') => {
 };
 const normalizeStatus = order => String(order?.status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
 const activeOrder = order => ['OPEN', 'OPENPARTIAL'].includes(normalizeStatus(order));
+const brokerOrderActive = order => ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING'].includes(normalizeStatus(order));
 const stopOrder = order => Number(order?.trigger_price || 0) > 0 && String(order?.order_type || '').toUpperCase().startsWith('SL');
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0) }));
 
@@ -48,6 +50,120 @@ function keyMatches(candidate) {
   const suppliedBytes = Buffer.from(supplied);
   if (!expectedBytes.length || suppliedBytes.length !== expectedBytes.length) return false;
   return require('node:crypto').timingSafeEqual(suppliedBytes, expectedBytes);
+}
+
+function authorizeProtectionAction(key) {
+  if (!String(key || '').trim()) throw new Error('Enter the backend live-order arm key to restore protection.');
+  if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
+  if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order placement is not enabled or configured on the backend.');
+  if (!plan?.entrySymbol || !plan?.entryInstrumentId || !plan?.entrySide) throw new Error('There is no active NIFTY entry in this live plan to protect.');
+  if (plan.entryOrderIds?.some(Boolean) && Number(plan.fillQty || 0) <= 0) throw new Error('The NIFTY entry is not confirmed filled. Reconcile its entry order in SAHI before restoring a stop.');
+}
+
+async function protectionRestoreContext(key) {
+  authorizeProtectionAction(key);
+  if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try protection preflight again in a few seconds.'); error.status = 409; throw error; }
+  busy = true;
+  try {
+    const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
+    const symbol = plan.entrySymbol.toUpperCase();
+    const position = positions.find(item => String(item.symbol || '').toUpperCase() === symbol && Number(item.net_qty || 0) !== 0);
+    if (!position || Number(position.net_qty) <= 0) throw new Error('SAHI does not show an open long NIFTY position for this contract. No stop was sent; reconcile the position and any pending orders first.');
+    const qty = Number(position.net_qty);
+    const sameSymbolOrders = orders.filter(item => String(item.symbol || '').toUpperCase() === symbol && brokerOrderActive(item));
+    const activeStops = sameSymbolOrders.filter(item => stopOrder(item) && ['S','SELL'].includes(String(item.txn_type || item.transaction_type || '').toUpperCase()));
+    if (activeStops.length) {
+      if (activeStops.length !== 1) throw new Error(`SAHI shows ${activeStops.length} active protective sell orders for ${symbol}. No additional order was sent; reconcile their combined coverage in SAHI.`);
+      const existing = activeStops[0];
+      if (!existing.order_id) throw new Error(`SAHI reports an active protective order for ${symbol} without a readable order ID. No additional stop was submitted; reconcile it in SAHI.`);
+      const coveredQty = Math.max(0, Number(existing.qty || existing.quantity || 0) - Number(existing.filled_qty || existing.filled_quantity || 0));
+      if (coveredQty < qty) throw new Error(`SAHI shows an active stop for ${coveredQty} units but the position is ${qty} units. No duplicate/overlapping stop was sent; reconcile the remaining coverage in SAHI.`);
+      plan.stopOrderId = String(existing.order_id);
+      plan.fillQty = qty;
+      plan.currentStop = paiseToRupees(Number(existing.trigger_price || 0));
+      plan.paused = false;
+      setState('POSITION_PROTECTED', `SAHI already shows active protective stop ${plan.stopOrderId} for ${plan.fillQty} units. No duplicate stop was submitted.`, { lastEvent: { type: 'STOP_RECONCILED', at: Date.now(), stopOrderId: plan.stopOrderId, qty: plan.fillQty } });
+      return { alreadyProtected: true, orderId: plan.stopOrderId, qty: plan.fillQty, symbol };
+    }
+    if (sameSymbolOrders.length) throw new Error(`SAHI has another active ${sameSymbolOrders[0].txn_type || sameSymbolOrders[0].order_type || 'order'} for ${symbol}. No competing stop was submitted; reconcile that order first.`);
+    if (Date.now() - Number(plan.protectionRestoreAttemptAt || 0) < 60_000) throw new Error('A protection submission was attempted within the last 60 seconds but SAHI has not confirmed its status. Check the broker order book before retrying.');
+    const avgPrice = Number(position.net_avg_price || 0) / 100 || Number(plan.entryPrice || 0);
+    if (!(qty > 0 && avgPrice > 0)) throw new Error('SAHI position quantity or average fill price is unavailable. No stop was submitted.');
+    const quotes = await sahi.quotes([plan.entryInstrumentId]);
+    const quotePaise = Number(quotes[String(plan.entryInstrumentId)]?.last_trade_price || 0);
+    const ltp = paiseToRupees(quotePaise);
+    if (!(ltp > 0)) throw new Error('SAHI returned no current quote for the open NIFTY position. No stop was submitted.');
+    const limit = tradeRisk.marketRiskLimits().NIFTY;
+    const multiplier = Number(plan.pair.priceMultiplier || 1);
+    const referenceStop = Number(plan.currentStop || plan.public.low);
+    let trigger; let estimatedRisk;
+    if (referenceStop < avgPrice) {
+      const risk = tradeRisk.limitStopAtRisk({ entryPrice: avgPrice, referenceStop, quantity: qty, multiplier, maxLoss: limit, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+      if (!risk) throw new Error('A valid stop below the actual fill cannot be calculated from the configured Low and NIFTY risk limit. Review or exit the position in SAHI.');
+      trigger = roundToTick(risk.stop, plan.public.tickSize, 'up');
+      estimatedRisk = risk.estimatedRisk;
+    } else {
+      const minimumStopForBudget = avgPrice + 0.5 - limit / (qty * multiplier);
+      trigger = roundToTick(Math.max(referenceStop, minimumStopForBudget), plan.public.tickSize, 'up');
+      estimatedRisk = Number(Math.max(0, (avgPrice - trigger + 0.5) * qty * multiplier).toFixed(2));
+      if (estimatedRisk > limit + 0.01) throw new Error('The active trailing stop cannot meet the configured NIFTY per-trade risk limit. Review the position in SAHI before restoring protection.');
+    }
+    if (!(trigger > 0)) throw new Error('The calculated protection trigger is invalid. No stop was submitted.');
+    if (!(ltp > trigger)) throw new Error(`Current NIFTY premium ₹${ltp.toFixed(2)} is at or below the proposed stop ₹${trigger.toFixed(2)}. The stop may already be breached; no new stop was sent. Reconcile/exit in SAHI.`);
+    const stopLimit = sellStopLimitPrice({ price: trigger }, plan.public.tickSize);
+    if (!(stopLimit > 0 && stopLimit < trigger)) throw new Error('Could not calculate a valid SL-LMT limit price. No stop was submitted.');
+    return { alreadyProtected: false, symbol, qty, avgPrice, ltp, trigger, stopLimit, risk: estimatedRisk, riskLimit: limit, tickSize: plan.public.tickSize };
+  } finally { busy = false; }
+}
+
+async function previewProtectionRestore(key) {
+  const preview = await protectionRestoreContext(key);
+  if (preview.alreadyProtected) return { ...status(), protectionRestore: preview };
+  for (const [id, value] of protectionPreviews) if (value.expiresAt < Date.now()) protectionPreviews.delete(id);
+  const id = require('node:crypto').randomBytes(24).toString('hex');
+  protectionPreviews.set(id, { ...preview, expiresAt: Date.now() + 60_000 });
+  return { ...status(), protectionRestore: { ...preview, previewId: id, expiresInSeconds: 60 } };
+}
+
+async function restoreProtection(key, previewId) {
+  if (!String(previewId || '').trim()) throw new Error('Protection preview expired. Run the preflight again before submitting.');
+  const approved = protectionPreviews.get(String(previewId));
+  protectionPreviews.delete(String(previewId));
+  if (!approved || approved.expiresAt < Date.now()) throw new Error('Protection preview expired. Run the preflight again before submitting.');
+  const current = await protectionRestoreContext(key);
+  if (current.alreadyProtected) return { ...status(), protectionRestore: current };
+  if (current.symbol !== approved.symbol || current.qty !== approved.qty || current.trigger !== approved.trigger || current.stopLimit !== approved.stopLimit) {
+    const error = new Error('The position, orders, or proposed stop changed after confirmation. No order was sent; run the protection preflight again.'); error.status = 409; throw error;
+  }
+  busy = true;
+  try {
+    plan.protectionRestoreAttemptAt = Date.now();
+    let response;
+    try { response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: current.symbol, txn_type: 'S', qty: current.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(current.stopLimit), trigger_price: rupeesToPaise(current.trigger) }); }
+    catch (error) {
+      setState('PROTECTION_FAILED', `SAHI did not confirm the replacement SL-LMT response (${error.message}). The result may be uncertain; check SAHI before retrying.`, { lastEvent: { type: 'STOP_RESTORE_UNCONFIRMED', at: Date.now(), trigger: current.trigger, qty: current.qty } });
+      throw error;
+    }
+    const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
+    if (!ids.length) {
+      setState('PROTECTION_FAILED', 'SAHI returned no order ID for the protection request. The result is uncertain; check SAHI before attempting another stop.', { lastEvent: { type: 'STOP_RESTORE_UNCONFIRMED', at: Date.now(), trigger: current.trigger, qty: current.qty } });
+      throw new Error('SAHI returned no order ID. The stop result is uncertain; check the broker order book before retrying.');
+    }
+    plan.stopOrderId = ids[0];
+    plan.fillQty = current.qty;
+    plan.entryPrice = current.avgPrice;
+    plan.currentStop = current.trigger;
+    plan.stopSubmitStarted = true;
+    const after = await sahi.orders();
+    const stop = after.find(item => String(item.order_id) === plan.stopOrderId);
+    if (!stop || !brokerOrderActive(stop)) {
+      setState('PROTECTION_UNCONFIRMED', `SAHI returned stop order ${plan.stopOrderId}, but an active status is not confirmed yet. Do not retry; check this order in SAHI.`, { lastEvent: { type: 'STOP_RESTORE_UNCONFIRMED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger: current.trigger, qty: current.qty } });
+      return { ...status(), protectionRestore: { submitted: true, confirmed: false, orderId: plan.stopOrderId } };
+    }
+    plan.paused = false;
+    setState('POSITION_PROTECTED', `Protection restored and confirmed in SAHI: SL-LMT ${plan.stopOrderId}, ${current.qty} units, trigger ₹${current.trigger.toFixed(2)} and limit ₹${current.stopLimit.toFixed(2)}. Estimated risk to this stop is ₹${current.risk.toFixed(2)} against the ₹${current.riskLimit.toFixed(2)} per-trade limit; verify the order in SAHI.`, { lastEvent: { type: 'STOP_RESTORED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger: current.trigger, limit: current.stopLimit, qty: current.qty, estimatedRisk: current.risk } });
+    return { ...status(), protectionRestore: { submitted: true, confirmed: true, orderId: plan.stopOrderId } };
+  } finally { busy = false; }
 }
 
 async function arm(input, key) {
@@ -716,4 +832,4 @@ async function tick() {
 setTimeout(tick, 7000);
 setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
 
-module.exports = { status, arm, disarm, keyMatches };
+module.exports = { status, arm, disarm, keyMatches, previewProtectionRestore, restoreProtection };
