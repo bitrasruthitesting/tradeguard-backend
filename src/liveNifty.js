@@ -428,8 +428,7 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     setState('WAITING_FOR_TARGET_REENTRY', `${reason}; SAHI confirmed a profitable target-rejection exit. Waiting for a later completed close back above T${rejectedTargetIndex + 1}, then rechecking entry room and risk.`);
     return;
   }
-  // T Final activates protection; it is not a take-profit exit. The configured
-  // targets remain available as continuation references for any later entry.
+  // Confirmed target exits keep the arm available for another risk-checked setup.
   const remainingTargetExists = plan.nextTargetIndex > 0 && plan.nextTargetIndex < plan.public.targets.length;
   if (plan.structureTrailTriggered && exitAverage > Number(plan.entryPrice || 0) && remainingTargetExists) {
     plan.awaitingContinuation = true;
@@ -854,7 +853,6 @@ async function manageCompletedBars(candles, orders) {
   const ordered = candles5m.filter(bar => bar.volume > 0 && bar.time + 5 * 60_000 > plan.managedCandle && bar.time + 5 * 60_000 <= Date.now());
   for (const bar of ordered) {
     const index = candles5m.findIndex(candle => candle.time === bar.time);
-    const finalTargetIndex = plan.public.targets.length - 1;
     if (plan.trailingStop != null && bar.close <= plan.trailingStop && !plan.trailingExitAttempted) {
       plan.managedCandle = bar.time;
       plan.structureTrailTriggered = true;
@@ -864,7 +862,7 @@ async function manageCompletedBars(candles, orders) {
     }
     let touchedTarget = false;
     let rejectedTargetIndex = -1;
-    for (let targetIndex = plan.nextTargetIndex; targetIndex < finalTargetIndex; targetIndex += 1) {
+    for (let targetIndex = plan.nextTargetIndex; targetIndex < plan.public.targets.length; targetIndex += 1) {
       if (bar.high < plan.public.targets[targetIndex]) continue;
       if (bar.close < plan.public.targets[targetIndex]) {
         if (!plan.rejectedTargetExits.includes(targetIndex)) {
@@ -892,23 +890,25 @@ async function manageCompletedBars(candles, orders) {
       setState('BREAKEVEN_PROTECTED', `A target was touched. SAHI's hard protective stop moved to breakeven ₹${newStop.toFixed(2)} for subsequent candles; target-touch candles do not trigger a stop move mid-candle.`, { lastEvent: { type: 'BREAKEVEN_PROTECTED', at: Date.now(), stop: newStop } });
     }
     let confirmedTargetCount = plan.nextTargetIndex;
-    while (confirmedTargetCount < finalTargetIndex && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
+    while (confirmedTargetCount < plan.public.targets.length && bar.close >= plan.public.targets[confirmedTargetCount]) confirmedTargetCount += 1;
     if (confirmedTargetCount > plan.nextTargetIndex) {
       const previousCount = plan.nextTargetIndex;
       plan.nextTargetIndex = confirmedTargetCount;
       if (previousCount < 2 && confirmedTargetCount >= 2) plan.t2ConfirmedAt = bar.time;
-      const nextObjective = confirmedTargetCount >= finalTargetIndex ? 'T Final' : `T${confirmedTargetCount + 1}`;
+      const nextObjective = confirmedTargetCount >= plan.public.targets.length ? `Trail above T${confirmedTargetCount}` : `T${confirmedTargetCount + 1}`;
       setState('TARGET_CONFIRMED', `Completed 5-minute candle closed above T${confirmedTargetCount} at ₹${bar.close.toFixed(2)}. Next objective is ${nextObjective}. Broker hard stop remains at breakeven; any swing trail is close-confirmed.`, { lastEvent: { type: 'TARGET_CONFIRMED', at: Date.now(), target: confirmedTargetCount, nextObjective, close: bar.close } });
     }
-    const finalTarget = plan.public.targets[finalTargetIndex];
-    if (bar.close >= finalTarget && plan.currentStop < finalTarget) {
-      const newStop = roundToTick(finalTarget, plan.public.tickSize, 'up');
-      if (!plan.stopOrderId) throw new Error('Cannot raise the SAHI protective stop to T Final because the active stop order is missing. Check the open position in SAHI immediately.');
+    const highestConfirmedTarget = confirmedTargetCount - 1;
+    if (highestConfirmedTarget >= 5 && plan.currentStop < plan.public.targets[highestConfirmedTarget]) {
+      const targetNumber = highestConfirmedTarget + 1;
+      const targetPrice = plan.public.targets[highestConfirmedTarget];
+      const newStop = roundToTick(targetPrice, plan.public.tickSize, 'up');
+      if (!plan.stopOrderId) throw new Error(`Cannot raise the SAHI protective stop to T${targetNumber} because the active stop order is missing. Check the open position in SAHI immediately.`);
       const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
       await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
       plan.currentStop = newStop;
       plan.trailingStop = Math.max(Number(plan.trailingStop || 0), newStop);
-      setState('T_FINAL_TRAIL_ARMED', `Completed 5-minute candle closed above T Final ₹${finalTarget.toFixed(2)}. The position remains open; SAHI's protective stop is now at T Final and can continue trailing higher.`, { lastEvent: { type: 'T_FINAL_TRAIL_ARMED', at: Date.now(), target: finalTarget, stop: newStop, close: bar.close } });
+      setState('TARGET_TRAIL_ARMED', `Completed 5-minute candle closed above T${targetNumber} ₹${targetPrice.toFixed(2)}. The position remains open; SAHI's protective stop is now at T${targetNumber} and can continue trailing higher.`, { lastEvent: { type: 'TARGET_TRAIL_ARMED', at: Date.now(), target: targetNumber, stop: newStop, close: bar.close } });
     }
     if (plan.t2ConfirmedAt != null && index >= 2) {
       const candidate = paperTrading.structureTrailCandidate(candles5m, index, { afterCandleTime: plan.t2ConfirmedAt, entryPrice: plan.entryPrice, existingStop: plan.trailingStop ?? plan.currentStop, tickSize: plan.public.tickSize });
@@ -1032,7 +1032,7 @@ async function tick() {
       plan.currentStop = entryConfirmation.stop;
       plan.entryTrigger = plan.public.high;
       plan.nextTargetIndex = plan.public.targets.findIndex(target => target > entryLtp + 5);
-      if (plan.nextTargetIndex < 0) { setState('CONTINUATION_EXHAUSTED', 'The live quote plus the ₹5 entry allowance has reached T Final; no target remains ahead, so no entry order was sent.'); plan.noMoreEntries = true; return; }
+      if (plan.nextTargetIndex < 0) { setState('CONTINUATION_EXHAUSTED', `The live quote plus the ₹5 entry allowance has reached the last configured target T${plan.public.targets.length}; no higher target remains, so no entry order was sent.`); plan.noMoreEntries = true; return; }
       setState('BREAK_REENTRY_SIGNAL', `${breakSide} remains below Low and ${plan.entrySide} has reclaimed High. Completed-candle filters passed: RSI(14) ${entryConfirmation.rsi} rising, premium above session VWAP ₹${entryConfirmation.vwap.toFixed(2)}, volume ${entryConfirmation.volumeRatio}× recent average, and paired OI ${entryConfirmation.oi}${entryConfirmation.oiSkew == null ? '' : ` (${entryConfirmation.oiSkew}pp skew)`}. Submitting the normal risk-checked NIFTY trigger-limit entry with structural stop ₹${entryConfirmation.stop.toFixed(2)}.`, { lastEvent: { type: 'BREAK_REENTRY_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, entryLtp, rsi: entryConfirmation.rsi, vwap: entryConfirmation.vwap, volumeRatio: entryConfirmation.volumeRatio, oi: entryConfirmation.oi, oiSkew: entryConfirmation.oiSkew, stop: entryConfirmation.stop } });
       await placeEntry(entryQuote, quoteData[String(plan.reversalInstrumentId)], orders);
       return;
@@ -1085,7 +1085,7 @@ async function tick() {
         const projectedLimit = liveEntryQuote + 5;
         const nextTargetIndex = plan.public.targets.findIndex(target => target > projectedLimit);
         if (nextTargetIndex < 0) {
-          setState('CONTINUATION_EXHAUSTED', 'The current live quote plus the ₹5 entry allowance has reached T Final. There is no higher configured objective, so no continuation order will be sent.');
+          setState('CONTINUATION_EXHAUSTED', `The current live quote plus the ₹5 entry allowance has reached the last configured target T${plan.public.targets.length}. There is no higher configured objective, so no continuation order will be sent.`);
           plan.noMoreEntries = true;
           return;
         }

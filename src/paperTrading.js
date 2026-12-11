@@ -30,9 +30,10 @@ function validate(input) {
   const lotSize = Number(input.lotSize);
   const high = Number(input.high);
   const low = Number(input.low);
-  const targets = Array.isArray(input.targets) ? input.targets.map(Number) : [];
+  const targets = Array.isArray(input.targets) ? input.targets.map(value => value === '' || value == null ? Number.NaN : Number(value)) : [];
+  if (targets.length === 7 && !Number.isFinite(targets[6])) targets.pop();
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
-  if (targets.length !== 6 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter T1–T5 and a rising T Final premium, each above High.');
+  if (targets.length < 6 || targets.length > 7 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter six rising targets T1–T6 above High; T7 is optional and must be above T6.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
   return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
 }
@@ -301,16 +302,6 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       let rejectedTargetIndex = -1;
       for (let targetIndex = Math.max(0, current.targetIndex); targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
         const target = levels.targets[targetIndex];
-        if (targetIndex === 5) {
-          // T Final is the final configured trail activation level, not a take-profit.
-          // Require a completed close above it; a wick alone must not move protection.
-          if (bar.close >= target && target > stop) {
-            stop = target;
-            structureTrail = true;
-            events.push({ timestamp, type: 'T_FINAL_TRAIL_ARMED', target: 'FINAL', stop, message: `Completed 5-minute candle closed above T Final ₹${target.toFixed(2)}. The remaining position stays open; the protective trail is raised to T Final and can continue higher as the market advances.` });
-          }
-          continue;
-        }
         targetTouchedThisBar = true;
         highestTouchedTarget = Math.max(highestTouchedTarget, targetIndex);
         if (targetIndex > lastBookedTarget && remainingLots > 1) {
@@ -324,6 +315,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
           highestTarget = Math.max(highestTarget, targetIndex);
           events.push({ timestamp, type: 'TARGET_CONFIRMED', target: targetIndex + 1, price: target, message: `Completed 5-minute candle accepted above T${targetIndex + 1} at ₹${bar.close.toFixed(2)}.` });
           if (targetIndex === 1) t2ConfirmedAt = i;
+          if (targetIndex >= 5 && target > stop) {
+            stop = target;
+            structureTrail = true;
+            events.push({ timestamp, type: 'TARGET_TRAIL_ARMED', target: targetIndex + 1, stop, message: `Completed 5-minute candle closed above T${targetIndex + 1} ₹${target.toFixed(2)}. The remaining position stays open; protection is raised to T${targetIndex + 1} and can continue trailing higher.` });
+          }
         } else if (bar.close < target && targetIndex === highestTouchedTarget) {
           rejectedTargetIndex = targetIndex;
         }

@@ -382,7 +382,7 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
         const nextTarget = input.targets.find(target => Number(target) > limit);
         if (!nextTarget) {
           recommendation.state = 'NO_TARGET_ROOM';
-          recommendation.nextStep = 'The live GOLDM quote plus the manual +₹20 allowance has reached T Final. There is no configured target remaining above the entry; no order is recommended.';
+          recommendation.nextStep = `The live GOLDM quote plus the manual +₹20 allowance has reached the last configured target T${input.targets.length}. No higher target remains for this entry; no order is recommended.`;
           return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
         }
         const risk = manualRiskForEntry(limit, Number(signal.stop || input.low));
