@@ -406,6 +406,26 @@ app.post('/api/nifty/live-plan/protection/restore', async (req, res) => {
     res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveNifty.status() });
   }
 });
+app.post('/api/nifty/live-plan/recovery/preview', async (req, res) => {
+  try { res.json(await liveNifty.previewExistingPosition(req.body || {}, req.get('X-Live-Order-Key'))); }
+  catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveNifty.status() });
+  }
+});
+app.post('/api/nifty/live-plan/recovery/confirm', async (req, res) => {
+  try { res.json(await liveNifty.recoverExistingPosition(req.get('X-Live-Order-Key'), req.body?.previewId)); }
+  catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveNifty.status() });
+  }
+});
 app.put('/api/protections/:key', async (req, res) => {
   await poll();
   try { res.json({ protection: guardian.saveProtection(decodeURIComponent(req.params.key), req.body, cache.positions) }); }
