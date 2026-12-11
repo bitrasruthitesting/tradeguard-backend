@@ -307,7 +307,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       }
       let targetTouchedThisBar = false;
       let rejectedTargetIndex = -1;
-      for (let targetIndex = Math.max(0, current.targetIndex); targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
+      // Once a target has been candle-close confirmed, it is consumed for this
+      // trade. Only the next unconfirmed target can produce a rejection exit;
+      // retesting a prior target must not close a still-protected position.
+      for (let targetIndex = Math.max(0, current.targetIndex, highestConfirmedTarget + 1); targetIndex < levels.targets.length && bar.high >= levels.targets[targetIndex]; targetIndex += 1) {
         const target = levels.targets[targetIndex];
         targetTouchedThisBar = true;
         highestTouchedTarget = Math.max(highestTouchedTarget, targetIndex);
