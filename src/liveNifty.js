@@ -853,7 +853,8 @@ async function manageCompletedBars(candles, orders) {
       const previousCount = plan.nextTargetIndex;
       plan.nextTargetIndex = confirmedTargetCount;
       if (previousCount < 2 && confirmedTargetCount >= 2) plan.t2ConfirmedAt = bar.time;
-      setState('TARGET_CONFIRMED', `Completed 5-minute candle closed above T${confirmedTargetCount} at ₹${bar.close.toFixed(2)}. Broker hard stop remains at breakeven; any swing trail is close-confirmed.`, { lastEvent: { type: 'TARGET_CONFIRMED', at: Date.now(), target: confirmedTargetCount, close: bar.close } });
+      const nextObjective = confirmedTargetCount >= finalTargetIndex ? 'T Final' : `T${confirmedTargetCount + 1}`;
+      setState('TARGET_CONFIRMED', `Completed 5-minute candle closed above T${confirmedTargetCount} at ₹${bar.close.toFixed(2)}. Next objective is ${nextObjective}. Broker hard stop remains at breakeven; any swing trail is close-confirmed.`, { lastEvent: { type: 'TARGET_CONFIRMED', at: Date.now(), target: confirmedTargetCount, nextObjective, close: bar.close } });
     }
     if (plan.t2ConfirmedAt != null && index >= 2) {
       const candidate = paperTrading.structureTrailCandidate(candles5m, index, { afterCandleTime: plan.t2ConfirmedAt, entryPrice: plan.entryPrice, existingStop: plan.trailingStop ?? plan.currentStop, tickSize: plan.public.tickSize });
