@@ -129,12 +129,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
     events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ${result.lateEntryOffset}. The next candle is not assumed to close below Low.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
-  } else if (earlyDeepBreak && signalClose.high >= levels.high) {
-    entryPrice = money(signalClose.open > levels.high ? signalClose.open + result.lateEntryOffset : levels.high);
-    lateEntry = signalClose.open > levels.high;
-    events.push({ timestamp: signalTime, type: 'EARLY_DEEP_BREAK_SIGNAL', breakSide, entrySide, message: `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} candle reached High, so paper entry is modeled at ₹${entryPrice.toFixed(2)}${lateEntry ? ` (bar opened above High; +${result.lateEntryOffset} late-entry allowance)` : ''}. OHLC cannot reveal the exact intrabar order of the break and High touch.` });
   } else {
-    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} candle had not reached High in the OHLC proxy; wait for High, or use the live +${result.lateEntryOffset} rule if it is already crossed.` : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
+    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak
+      ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} close was not above High. Any High touch inside this signal candle happened before confirmation or has ambiguous ordering, so no same-bar fill is assumed; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
+      : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length; i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
       if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
