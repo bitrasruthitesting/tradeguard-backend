@@ -531,6 +531,31 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     result.status = result.events.some(event => event.type === 'SKIP') ? 'AMBIGUOUS_SIGNAL' : 'NO_TRADE';
     result.remainingLots = 0;
   }
+  if (result.status === 'NO_TRADE' && !result.events.some(event => event.type !== 'ENTRY_CUTOFF')) {
+    const eligibleTimes = entryCutoff == null ? times : times.filter(timestamp => timestamp + 5 * 60_000 < entryCutoff);
+    let ceBreaks = 0;
+    let peBreaks = 0;
+    let simultaneousBreaks = 0;
+    for (const timestamp of eligibleTimes) {
+      const ce = ceByTime.get(timestamp);
+      const pe = peByTime.get(timestamp);
+      const ceBreak = ce.volume > 0 && ce.high < levels.low;
+      const peBreak = pe.volume > 0 && pe.high < levels.low;
+      if (ceBreak) ceBreaks += 1;
+      if (peBreak) peBreaks += 1;
+      if (ceBreak && peBreak) simultaneousBreaks += 1;
+    }
+    const market = String(levels.underlying || 'NIFTY').toUpperCase();
+    const reason = ceBreaks === 0 && peBreaks === 0
+      ? `No traded CE or PE candle had its full 5-minute range below Low ₹${levels.low.toFixed(2)}.`
+      : simultaneousBreaks > 0
+        ? `${simultaneousBreaks} bar(s) broke below Low in both legs at once, so those signals are ambiguous.`
+        : 'No unique full-range break passed the replay reset and entry rules.';
+    result.events.push({
+      type: 'NO_TRADE_DIAGNOSTIC',
+      message: `${market} replay checked ${eligibleTimes.length} eligible aligned 5-minute bars. ${reason} CE qualifying bars: ${ceBreaks}; PE qualifying bars: ${peBreaks}. No entry was opened.`
+    });
+  }
   if (entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)
       && !result.events.some(event => event.type === 'ENTRY_CUTOFF')) {
     result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST; open positions continue through the normal exit rules.' });
