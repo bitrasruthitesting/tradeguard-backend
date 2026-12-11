@@ -1,0 +1,47 @@
+const fs = require('node:fs');
+const path = require('node:path');
+
+const stateFile = path.join(__dirname, '..', 'data', 'live-plan-history.json');
+const todayIST = () => new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
+}).format(new Date());
+let history = { date: todayIST(), NIFTY: [], GOLDM: [] };
+try {
+  const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  if (saved.date === todayIST()) history = { ...history, ...saved };
+} catch {}
+
+function save() {
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(stateFile, JSON.stringify(history));
+  } catch (error) {
+    console.error(`Could not persist live-plan history: ${error.message}`);
+  }
+}
+
+function currentDay() {
+  const date = todayIST();
+  if (history.date !== date) history = { date, NIFTY: [], GOLDM: [] };
+}
+
+function append(market, state, message, details = {}) {
+  currentDay();
+  const key = String(market).toUpperCase();
+  if (!Array.isArray(history[key])) history[key] = [];
+  const previous = history[key].at(-1);
+  if (previous?.state === state && previous?.message === message) return;
+  history[key].push({
+    at: Date.now(), state, message,
+    ...(details.lastEvent ? { event: details.lastEvent } : {})
+  });
+  history[key] = history[key].slice(-500);
+  save();
+}
+
+function get(market) {
+  currentDay();
+  return [...(history[String(market).toUpperCase()] || [])].reverse();
+}
+
+module.exports = { append, get };

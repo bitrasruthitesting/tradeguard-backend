@@ -3,6 +3,7 @@ const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
+const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const IST = 'Asia/Kolkata';
@@ -30,12 +31,14 @@ function status() {
     plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
-    lastEvent: latest.lastEvent || null
+    lastEvent: latest.lastEvent || null,
+    history: livePlanHistory.get('NIFTY')
   };
 }
 
 function setState(state, message, details = {}) {
   latest = { state, message, updatedAt: Date.now(), ...details };
+  livePlanHistory.append('NIFTY', state, message, details);
 }
 
 function keyMatches(candidate) {
@@ -182,7 +185,10 @@ function resetAfterLossStop(reason) {
 
 async function placeEntry(quote, reversalQuote, orders = []) {
   const ltpPaise = Number(quote?.last_trade_price);
-  if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) return;
+  if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) {
+    setState('SIGNAL_DATA_UNAVAILABLE', 'The setup was confirmed, but SAHI returned no usable entry-option quote. No order was sent; the plan will retry its normal data check.');
+    return;
+  }
   const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
   if (plan.reversalInstrumentId && (!Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0)) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the opposite signal leg before entry. No trigger order was submitted.');
