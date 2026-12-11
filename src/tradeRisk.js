@@ -17,6 +17,21 @@ function maxTradeRiskForSymbol(symbol, limits = marketRiskLimits()) {
   return Number(limits.NIFTY ?? limits.maxTradeRiskNiftyInr ?? limits.maxTradeRiskInr ?? 1000);
 }
 
+function sameContract(position, order) {
+  const positionId = String(position.instrument_id ?? position.instrumentId ?? '').trim();
+  const orderId = String(order.instrument_id ?? order.instrumentId ?? '').trim();
+  if (positionId && orderId) return positionId === orderId;
+  const normalize = value => String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const positionSymbol = normalize(position.symbol || position.tradingsymbol || position.trading_symbol);
+  const orderSymbol = normalize(order.symbol || order.tradingsymbol || order.trading_symbol);
+  return Boolean(positionSymbol && orderSymbol && positionSymbol === orderSymbol);
+}
+
+function isStopType(value) {
+  const type = String(value || '').toUpperCase().replaceAll('-', '').replaceAll('_', '').replaceAll(' ', '');
+  return type.startsWith('SL') || type.includes('STOPLOSS') || type.includes('STOPLIMIT') || type.includes('STOPMARKET');
+}
+
 function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTradeLimits) {
   const realizedPnl = positions.reduce((sum, position) => sum + Number(position.realised_pnl || 0) / 100, 0);
   let reservedOpenRisk = 0;
@@ -36,24 +51,24 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
     }
 
     const stops = orders.filter(order => {
-      const orderSymbol = String(order.symbol || '').toUpperCase();
       const status = String(order.status || order.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
       const side = String(order.txn_type || order.transaction_type || '').toUpperCase();
-      const type = String(order.order_type || '').toUpperCase();
-      return orderSymbol === symbol && ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING'].includes(status)
-        && type.startsWith('SL') && (!side || ['S', 'SELL'].includes(side));
+      return sameContract(position, order) && ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING'].includes(status)
+        && isStopType(order.order_type) && (!side || ['S', 'SELL'].includes(side));
     }).sort((a, b) => Number(a.trigger_price || 0) - Number(b.trigger_price || 0));
 
     let uncovered = quantity;
     for (const order of stops) {
-      const orderQty = Number(order.qty ?? order.quantity);
-      const filled = Number(order.filled_qty ?? order.filledQty ?? 0);
-      const trigger = Number(order.trigger_price || 0) / 100;
-      const limit = Number(order.price || 0) / 100;
+      const orderQty = Number(order.qty ?? order.quantity ?? order.order_quantity);
+      const filled = Number(order.filled_qty ?? order.filledQty ?? order.filled_quantity ?? 0);
+      const trigger = Number(order.trigger_price ?? order.triggerPrice ?? 0) / 100;
+      const limit = Number(order.price ?? order.limit_price ?? 0) / 100;
       if (!(orderQty > 0) || !(trigger > 0)) continue;
       const covered = Math.min(uncovered, Math.max(0, orderQty - filled));
       if (!covered) continue;
       const conservativeFill = limit > 0 ? Math.min(trigger, limit) : trigger;
+      // A sell stop above a long entry is not downside protection.
+      if (conservativeFill >= average) continue;
       reservedOpenRisk += Math.max(0, average - conservativeFill) * covered * multiplier;
       uncovered -= covered;
       if (uncovered <= 0) break;
@@ -70,8 +85,8 @@ function accountRiskBudget(positions, orders, multipliers, dailyLossLimit, perTr
     const filled = Number(order.filled_qty ?? order.filledQty ?? 0);
     const remaining = Math.max(0, quantity - filled);
     if ((symbol.includes('NIFTY') || symbol.includes('GOLDM'))
-      && ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING'].includes(status)
-      && ['B', 'BUY'].includes(side) && type.includes('SL') && quantity > 0 && remaining > 0) {
+      && ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING'].includes(status)
+      && ['B', 'BUY'].includes(side) && isStopType(type) && quantity > 0 && remaining > 0) {
       pendingEntryRisk += maxTradeRiskForSymbol(symbol, perTradeLimits) * (remaining / quantity);
     }
   }
@@ -132,4 +147,4 @@ function limitStopAtRisk({ entryPrice, referenceStop, quantity, multiplier = 1, 
   return { stop, estimatedRisk: actualRisk, adjusted: stop > requestedStop + 0.001, thresholdMet: actualRisk <= budget + 0.01 };
 }
 
-module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk, marketRiskLimits, maxTradeRiskForSymbol };
+module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk, marketRiskLimits, maxTradeRiskForSymbol, sameContract };

@@ -194,7 +194,8 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     return;
   }
   const ltp = paiseToRupees(ltpPaise);
-  const lateEntry = ltp > plan.entryTrigger;
+  const continuationEntry = ['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type);
+  const lateEntry = ltp > plan.entryTrigger || continuationEntry;
   const lateLimit = lateEntry ? ltp + 5 : null;
   const { triggerPrice, limitPrice: limit } = buyTriggerLimitPrices(lateEntry ? lateLimit - 0.5 : plan.entryTrigger, plan.public.tickSize);
   const nextTarget = plan.public.targets[plan.nextTargetIndex];
@@ -208,8 +209,11 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     }
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = 0;
-    plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', 'NIFTY trigger-limit entry would reach T1. No order sent; checking completed candles for a continuation entry with room to the next target.');
+    // Recheck the just-confirmed signal candle once: it may already have
+    // closed above T1/T2, in which case the next poll can submit the +₹5
+    // continuation without waiting for an extra 5-minute candle.
+    plan.processedCandle = Number.isFinite(Number(plan.signal?.time)) ? Number(plan.signal.time) - 1 : latestClosedCandleCursor();
+    setState('WAITING_FOR_CONTINUATION', 'NIFTY is already at/above T1. Checking the just-completed signal candle for a T1/T2 continuation; if the next target still has room, the entry uses the live quote +₹5.');
     return;
   }
   if (plan.currentStop >= triggerPrice) {
@@ -235,11 +239,11 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('DAILY_RISK_LOCK', `New entry paused: realized account P&L is ₹${accountRisk.realizedPnl.toFixed(2)}, confirmed open-position stop risk is ₹${accountRisk.reservedOpenRisk.toFixed(2)}, and pending NIFTY/GOLDM entry risk is ₹${accountRisk.pendingEntryRisk.toFixed(2)} against the ₹${dailyLossLimit.toFixed(2)} shared daily threshold.`);
     return;
   }
-  if (['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type) && nextTarget - limit < limit - plan.currentStop) {
+  if (plan.signal?.type === 'TARGET_REENTRY' && nextTarget - limit < limit - plan.currentStop) {
     plan.awaitingContinuation = true;
     plan.continuationMinTargetIndex = Math.max(0, plan.nextTargetIndex - 1);
     plan.processedCandle = latestClosedCandleCursor();
-    setState('WAITING_FOR_CONTINUATION', `NIFTY continuation does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.`);
+    setState('WAITING_FOR_CONTINUATION', `NIFTY target-reclaim re-entry does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.`);
     return;
   }
   const response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
@@ -612,12 +616,15 @@ async function tick() {
           return;
         }
         if (bar.close + offset >= plan.public.targets[crossed + 1]) continue;
-        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : (crossed === 0 ? plan.public.high : plan.public.targets[crossed - 1]);
+        // For a continuation, the reclaimed target becomes the local support
+        // stop. This keeps late T1/T2 entries from inheriting the much wider
+        // original setup Low and being rejected by the old 1:1 filter.
+        plan.currentStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : plan.public.targets[crossed];
         plan.entryTrigger = plan.public.targets[crossed];
         plan.nextTargetIndex = crossed + 1;
         const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
         plan.signal = { type: isTargetReentry ? 'TARGET_REENTRY' : 'CONTINUATION', time, entrySide: plan.entrySide };
-        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed 5-minute candle reclaimed T${crossed + 1}. Attempting a limit-trigger entry with stop at ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}, subject to the risk and room checks.`);
+        setState(isTargetReentry ? 'TARGET_REENTRY_CONFIRMED' : 'CONTINUATION_CONFIRMED', `Completed 5-minute candle reclaimed T${crossed + 1}. Attempting a live-quote +₹5 limit-trigger entry with stop at reclaimed T${crossed + 1} ₹${plan.currentStop.toFixed(2)} and next target T${crossed + 2}. The old 1:1 filter does not block this continuation; the actual-fill per-trade stop and shared daily-risk checks still apply.`);
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }
