@@ -239,11 +239,12 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       sahi.candles(pair.pe.id, '5m', from, Date.now()),
       sahi.quotes([pair.ce.id, pair.pe.id])
     ]);
-    const monitorSince = Number(req.body?.monitorSince);
-    if (Number.isFinite(monitorSince) && monitorSince > 0) {
-      ceCandles = ceCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
-      peCandles = peCandles.filter(candle => candle[0] + 5 * 60_000 >= monitorSince);
-    }
+    // Replay the full current session for the manual monitor. A valid full-range
+    // break can happen before the user opens this page; trimming candles to
+    // monitorSince made the guide forget that still-valid signal (and show
+    // WAITING_FOR_FIRST_CLOSE) until another setup occurred. simulate() handles
+    // subsequent cycles and invalidates a pending signal if the opposite leg
+    // recovers Low before entry.
     const ceTimes = new Set(ceCandles.map(candle => candle[0]));
     if (!peCandles.some(candle => ceTimes.has(candle[0]))) {
       return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: quoteData[String(pair.ce.id)] || null, pe: quoteData[String(pair.pe.id)] || null }, recommendation: { state: 'WAITING_FOR_FIRST_CLOSE', breakSide: null, entrySide: null, nextStep: 'Waiting for aligned completed 5-minute GOLDM CE and PE candles. No order has been placed.' }, run: { status: 'NO_TRADE', events: [] } });
