@@ -21,10 +21,19 @@ const roundToTick = (value, tick, direction = 'nearest') => {
   const rounded = direction === 'up' ? Math.ceil(units - 1e-8) : direction === 'down' ? Math.floor(units + 1e-8) : Math.round(units);
   return Number((rounded * Number(tick)).toFixed(2));
 };
-const normalizeStatus = order => String(order?.status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
+const normalizeStatus = order => String(order?.status || order?.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
 const activeOrder = order => ['OPEN', 'OPENPARTIAL'].includes(normalizeStatus(order));
-const brokerOrderActive = order => ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING'].includes(normalizeStatus(order));
-const stopOrder = order => Number(order?.trigger_price || 0) > 0 && String(order?.order_type || '').toUpperCase().startsWith('SL');
+const brokerOrderActive = order => ['OPEN', 'OPENPARTIAL', 'OPENPENDING', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'AWAITINGTRIGGER', 'PENDING', 'CANCELPENDING', 'CANCELLATIONPENDING', 'MODIFYPENDING'].includes(normalizeStatus(order));
+const stopOrder = order => Number(order?.trigger_price ?? order?.triggerPrice ?? 0) > 0 && /^(SL|TSL)/.test(String(order?.order_type || order?.orderType || order?.type || '').toUpperCase().replace(/[^A-Z]/g, ''));
+const activeOrderSummary = order => {
+  const type = String(order?.order_type || order?.orderType || order?.type || 'unknown');
+  const side = String(order?.txn_type || order?.transaction_type || 'unknown');
+  const status = normalizeStatus(order) || 'unknown';
+  const qty = Number(order?.qty ?? order?.quantity ?? 0);
+  const filled = Number(order?.filled_qty ?? order?.filledQty ?? order?.filled_quantity ?? 0);
+  const trigger = Number(order?.trigger_price ?? order?.triggerPrice ?? 0);
+  return `${type}/${side}/${status}, ${Math.max(0, qty - filled)} of ${qty} units${trigger > 0 ? `, trigger ${paiseToRupees(trigger).toFixed(2)}` : ''}`;
+};
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0) }));
 
 function status() {
@@ -197,9 +206,10 @@ async function existingPositionContext(input, key) {
     const activePairOrders = orders.filter(order => symbols.includes(String(order.symbol || '').toUpperCase()) && brokerOrderActive(order));
     const stops = active.filter(order => stopOrder(order) && ['S','SELL'].includes(String(order.txn_type || order.transaction_type || '').toUpperCase()));
     if (stops.length > 1) throw new Error('Several active protective sell orders exist for this position. Reconcile them in SAHI before recovery; no order was submitted.');
-    if (stops.length && active.length !== 1) throw new Error('Another active order also exists for this position. Reconcile it in SAHI before recovery; no order was submitted.');
-    if (!stops.length && active.length) throw new Error('An active order exists for this position. Reconcile it in SAHI before recovery; no competing order was submitted.');
-    if (activePairOrders.some(order => String(order.symbol || '').toUpperCase() !== symbol)) throw new Error('Another active order exists on the opposite option leg. Reconcile it in SAHI before recovery; no order was submitted.');
+    if (stops.length && active.length !== 1) throw new Error(`Another active order also exists for this position (${active.filter(order => !stops.includes(order)).map(activeOrderSummary).join('; ')}). Reconcile it in SAHI before recovery; no order was submitted.`);
+    if (!stops.length && active.length) throw new Error(`SAHI reports an active order for this position, but it was not recognized as a protective stop (${active.map(activeOrderSummary).join('; ')}). No competing order was submitted.`);
+    const oppositeOrders = activePairOrders.filter(order => String(order.symbol || '').toUpperCase() !== symbol);
+    if (oppositeOrders.length) throw new Error(`Another active order exists on the opposite option leg (${oppositeOrders.map(activeOrderSummary).join('; ')}). Reconcile it in SAHI before recovery; no order was submitted.`);
     const existingStop = stops[0] || null;
     if (existingStop) {
       const coveredQty = Number(existingStop.qty ?? existingStop.quantity ?? 0) - Number(existingStop.filled_qty ?? existingStop.filled_quantity ?? 0);
