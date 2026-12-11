@@ -1,0 +1,152 @@
+const { MongoClient } = require('mongodb');
+
+const IST = 'Asia/Kolkata';
+let client = null;
+let db = null;
+let available = false;
+
+const todayIST = () => new Intl.DateTimeFormat('en-CA', {
+  timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit'
+}).format(new Date());
+
+function nextMidnightIST(date = todayIST()) {
+  return new Date(new Date(`${date}T00:00:00+05:30`).getTime() + 24 * 60 * 60 * 1000);
+}
+
+function isValidDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(String(value || '')); }
+
+async function initialize() {
+  const uri = String(process.env.MONGODB_URI || '').trim();
+  if (!uri) {
+    console.warn('MongoDB is not configured. Set MONGODB_URI and MONGODB_DB to enable database persistence.');
+    return false;
+  }
+  client = new MongoClient(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 10 });
+  await client.connect();
+  db = client.db(process.env.MONGODB_DB || undefined);
+  await Promise.all([
+    db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
+    db.collection('live_timelines').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection('live_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection('temporary_data').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection('paper_runs').createIndex({ createdAt: -1 }),
+    db.collection('guardian_state').createIndex({ key: 1 }, { unique: true })
+  ]);
+  await db.collection('temporary_data').deleteMany({ expiresAt: { $lte: new Date() } });
+  available = true;
+  return true;
+}
+
+function collection(name) {
+  if (!available || !db) return null;
+  return db.collection(name);
+}
+
+function status() {
+  return { configured: Boolean(process.env.MONGODB_URI), connected: available, database: available ? db.databaseName : null };
+}
+
+async function getInput(scope, market, date) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('strategy_inputs');
+  if (!c) return null;
+  return c.findOne({ scope, market, date }, { projection: { _id: 0, scope: 0, market: 0, date: 0 } });
+}
+
+async function putInput(scope, market, date, value) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('strategy_inputs');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  const safeValue = { ...value };
+  delete safeValue.scope; delete safeValue.market; delete safeValue.date;
+  await c.updateOne({ scope, market, date }, { $set: { ...safeValue, scope, market, date, updatedAt: new Date() } }, { upsert: true });
+  return true;
+}
+
+async function deleteInput(scope, market, date) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('strategy_inputs');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  await c.deleteOne({ scope, market, date });
+}
+
+async function getTimeline(market, date = todayIST()) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('live_timelines');
+  if (!c) return [];
+  const found = await c.findOne({ _id: `${market}:${date}` }, { projection: { events: 1 } });
+  return found?.events || [];
+}
+
+async function putTimeline(market, date = todayIST(), events = []) {
+  if (!isValidDate(date) || !Array.isArray(events)) throw new Error('A valid date and timeline array are required.');
+  const c = collection('live_timelines');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  await c.updateOne({ _id: `${market}:${date}` }, { $set: { market, date, events: events.slice(-500), expiresAt: nextMidnightIST(date), updatedAt: new Date() } }, { upsert: true });
+}
+
+async function appendPlanHistory(market, item) {
+  const c = collection('live_plan_history');
+  if (!c) return;
+  const date = todayIST();
+  await c.updateOne({ _id: `${market}:${date}` }, {
+    $set: { market, date, expiresAt: nextMidnightIST(date) },
+    $push: { events: { $each: [item], $slice: -500 } }
+  }, { upsert: true });
+}
+
+async function getPlanHistory(market, date = todayIST()) {
+  const c = collection('live_plan_history');
+  if (!c) return [];
+  const found = await c.findOne({ _id: `${market}:${date}` }, { projection: { events: 1 } });
+  return found?.events || [];
+}
+
+async function savePaperRun(run) {
+  const c = collection('paper_runs');
+  if (!c) return;
+  await c.insertOne({ ...run, createdAt: new Date() });
+  const old = await c.find({}, { projection: { _id: 1 } }).sort({ createdAt: -1 }).skip(100).toArray();
+  if (old.length) await c.deleteMany({ _id: { $in: old.map(item => item._id) } });
+}
+
+async function recentPaperRuns(limit = 25) {
+  const c = collection('paper_runs');
+  if (!c) return [];
+  return c.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(limit).toArray();
+}
+
+async function loadGuardianState() {
+  const c = collection('guardian_state');
+  if (!c) return null;
+  const saved = await c.findOne({ key: 'main' }, { projection: { _id: 0, key: 0 } });
+  return saved || null;
+}
+
+async function saveGuardianState(state) {
+  const c = collection('guardian_state');
+  if (!c) return;
+  await c.updateOne({ key: 'main' }, { $set: { ...state, key: 'main', updatedAt: new Date() } }, { upsert: true });
+}
+
+async function getTemporary(key) {
+  const c = collection('temporary_data');
+  if (!c) return null;
+  const found = await c.findOne({ _id: String(key), expiresAt: { $gt: new Date() } }, { projection: { _id: 0, value: 1 } });
+  return found?.value ?? null;
+}
+
+async function putTemporary(key, value, date = todayIST()) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD expiry date is required.');
+  const c = collection('temporary_data');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  await c.updateOne({ _id: String(key) }, { $set: { value, expiresAt: nextMidnightIST(date), updatedAt: new Date() } }, { upsert: true });
+}
+
+async function close() { if (client) await client.close(); available = false; db = null; client = null; }
+
+module.exports = {
+  initialize, status, todayIST, getInput, putInput, deleteInput, getTimeline, putTimeline,
+  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns,
+  loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
+};

@@ -172,7 +172,8 @@ function finishOrContinueAfterExit(reason, exitAverage) {
   plan.awaitingContinuation = false;
   plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0;
   plan.entryPrice = null; plan.entryTrigger = plan.public.high; plan.entrySide = null; plan.entrySymbol = null;
-  plan.entryInstrumentId = null; plan.reversalInstrumentId = null; plan.signal = null;
+  plan.entryInstrumentId = null; plan.reversalInstrumentId = null;
+  plan.pendingEntryTrigger = null; plan.pendingEntryLimit = null; plan.signal = null;
   plan.currentStop = plan.public.low; plan.nextTargetIndex = 0;
   plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
   plan.rejectedTargetExits = []; plan.reentriesByTarget = {}; plan.pendingReentry = null; plan.reentryTargetIndex = null;
@@ -182,6 +183,26 @@ function finishOrContinueAfterExit(reason, exitAverage) {
   // was confirmed. Re-arming requires a full post-exit reset candle first.
   plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
   setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; the closed setup is finished. GOLDM will only consider another order after the option legs reset and a fresh full-candle break below Low; entry, trade-risk and daily-loss checks still apply until 11:00 pm IST.`);
+}
+
+function skipEntryForTradeRisk(entryPrice, riskPlan, riskLimit) {
+  plan.noMoreEntries = false;
+  plan.awaitingContinuation = false;
+  plan.entryOrderIds = []; plan.stopOrderId = null; plan.stopSubmitStarted = false; plan.fillQty = 0;
+  plan.entryPrice = null; plan.entryTrigger = plan.public.high; plan.entrySide = null; plan.entrySymbol = null;
+  plan.entryInstrumentId = null; plan.reversalInstrumentId = null; plan.signal = null;
+  plan.currentStop = plan.public.low; plan.nextTargetIndex = 0;
+  plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
+  plan.rejectedTargetExits = []; plan.reentriesByTarget = {}; plan.pendingReentry = null; plan.reentryTargetIndex = null;
+  plan.trailingExitAttempted = false; plan.finalExitAttempted = false; plan.reversalExitTriggered = false;
+  plan.continuationEntries = 0; plan.freshSignalResetSeen = false;
+  plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, latestClosedCandleCursor());
+  const invalidRisk = !riskPlan;
+  const message = invalidRisk
+    ? `GOLDM entry skipped: no valid protective stop can be calculated below proposed entry ₹${Number(entryPrice).toFixed(2)}. No order was sent; waiting for a reset and fresh signal.`
+    : `GOLDM setup skipped: estimated initial risk ₹${riskPlan.estimatedRisk.toFixed(2)} from proposed entry ₹${Number(entryPrice).toFixed(2)} to the strategy stop ₹${riskPlan.stop.toFixed(2)} exceeds MAX_TRADE_RISK_GOLDM_INR ₹${Number(riskLimit).toFixed(2)}. The stop was not tightened and no order was sent. Waiting for a reset and fresh signal.`;
+  const event = { type: invalidRisk ? 'ENTRY_PROTECTION_INVALID' : 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', at: Date.now(), entry: Number(entryPrice), stop: riskPlan?.stop ?? Number(plan.public.low), risk: riskPlan?.estimatedRisk ?? null, threshold: Number(riskLimit) };
+  setState(event.type, message, { lastEvent: event });
 }
 
 async function placeEntry(quote, reversalQuote, orders = []) {
@@ -253,6 +274,12 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('WAITING_FOR_CONTINUATION', 'GOLDM target-reclaim re-entry does not offer at least 1:1 reward-to-risk at its trigger-limit price. No order sent; waiting for a fresh completed candle.');
     return;
   }
+  const riskLimit = tradeRisk.marketRiskLimits().GOLDM;
+  const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+  if (!riskPlan || riskPlan.estimatedRisk > riskLimit + 0.01) {
+    skipEntryForTradeRisk(limit, riskPlan, riskLimit);
+    return;
+  }
   const response = await sahi.placeOrder({ exchange_segment: 'MCX', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
   const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
@@ -264,7 +291,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The ₹0.50 gap caps the permitted entry price. After fill, the protective stop will use the actual average fill and quantity, capped by MAX_TRADE_RISK_GOLDM_INR or strategy Low, whichever is tighter.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: plan.currentStop } });
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy GOLDM ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. Estimated risk to the unchanged strategy stop/reference ₹${riskPlan.stop.toFixed(2)} is ₹${riskPlan.estimatedRisk.toFixed(2)}, within MAX_TRADE_RISK_GOLDM_INR ₹${riskLimit.toFixed(2)}. After fill, the protective stop will remain at that strategy level.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -339,10 +366,10 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     plan.rejectedTargetExits = []; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
     const riskThreshold = tradeRisk.marketRiskLimits().GOLDM;
     const requestedStop = plan.currentStop;
-    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: riskThreshold, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+    const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
     if (!riskPlan) {
-      setState('PROTECTION_FAILED', 'Entry filled, but the planned stop could not be converted to a valid loss-limited stop below the actual fill. Protect or exit the position directly in SAHI immediately.');
-      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM live position needs protection', message: 'Entry filled but no valid loss-limited stop could be calculated below its average price.', action: 'Check the GOLDM position and place or confirm protection directly in SAHI.' });
+      setState('PROTECTION_FAILED', 'Entry filled, but the strategy stop is not valid below the actual fill. Protect or exit the position directly in SAHI immediately.');
+      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM live position needs protection', message: 'Entry filled but no valid strategy stop could be calculated below its average price.', action: 'Check the GOLDM position and place or confirm protection directly in SAHI.' });
       return false;
     }
     plan.currentStop = riskPlan.stop;
@@ -360,8 +387,12 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       const result = await sahi.placeOrder({ exchange_segment: 'MCX', symbol: plan.entrySymbol, txn_type: 'S', qty: filled, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(trigger) });
       plan.stopOrderId = String(result.order_ids?.[0] || '');
       if (!plan.stopOrderId) throw new Error('SAHI returned no stop order ID.');
-      const riskNote = riskPlan.thresholdMet ? ` Estimated loss to this stop, including the ₹0.50 stop-limit gap, is ₹${estimatedTradeRisk.toFixed(2)} within the ₹${riskThreshold.toFixed(2)} per-trade maximum.` : ` The closest valid stop estimates ₹${estimatedTradeRisk.toFixed(2)} loss; one tick plus the stop-limit gap exceeds the ₹${riskThreshold.toFixed(2)} maximum.`;
-      setState('POSITION_PROTECTED', `Entry fill confirmed (${filled} units). Protective SAHI stop set at ₹${trigger.toFixed(2)}${riskPlan.adjusted ? `, tightened from planned stop ₹${requestedStop.toFixed(2)}` : ''}.${riskNote} Verify the stop is active in the broker order book. Stop-limit slippage or a gap can still exceed this estimate.`, { lastEvent: { type: 'STOP_SUBMITTED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger, requestedStop, estimatedRisk: estimatedTradeRisk, riskThreshold, thresholdMet: riskPlan.thresholdMet } });
+      const overCap = estimatedTradeRisk > riskThreshold + 0.01;
+      const riskNote = overCap
+        ? ` Actual-fill risk to the unchanged strategy stop is ₹${estimatedTradeRisk.toFixed(2)}, above the ₹${riskThreshold.toFixed(2)} entry cap; the cap does not move an already-open trade's stop.`
+        : ` Estimated risk to the unchanged strategy stop, including the ₹0.50 stop-limit gap, is ₹${estimatedTradeRisk.toFixed(2)} within the ₹${riskThreshold.toFixed(2)} entry cap.`;
+      setState('POSITION_PROTECTED', `Entry fill confirmed (${filled} units). Protective SAHI stop set at strategy level ₹${trigger.toFixed(2)}.${riskNote} Verify the stop is active in the broker order book. Stop-limit slippage or a gap can still exceed this estimate.`, { lastEvent: { type: 'STOP_SUBMITTED', at: Date.now(), stopOrderId: plan.stopOrderId, trigger, requestedStop, estimatedRisk: estimatedTradeRisk, riskThreshold, thresholdMet: !overCap } });
+      if (overCap) guardian.pushAlert({ type: 'SYSTEM', priority: 'P1', title: 'GOLDM fill risk exceeds entry cap', message: `Actual fill estimates ₹${estimatedTradeRisk.toFixed(2)} risk to the strategy stop, above the ₹${riskThreshold.toFixed(2)} entry cap. Stop remains at the strategy level.`, action: 'Verify the stop in SAHI and manage the open position.' });
     } catch (error) {
       setState('PROTECTION_FAILED', `Entry filled but the protective stop was not confirmed: ${error.message}. Check SAHI and protect/exit the position immediately.`);
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'GOLDM protective stop failed', message: `GOLDM entry filled but stop placement failed: ${error.message}`, action: 'Check SAHI immediately; this app cannot guarantee a stop has been accepted.' });

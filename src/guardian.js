@@ -2,11 +2,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const tradeRisk = require('./tradeRisk');
+const mongoStore = require('./mongoStore');
 
 const stateFile = path.join(__dirname, '..', 'data', 'guardian-state.json');
 let state = { protections: {}, alerts: [], seen: {}, dailyRealizedPnl: 0 };
 try { state = { ...state, ...JSON.parse(fs.readFileSync(stateFile, 'utf8')) }; } catch {}
 function save() {
+  if (mongoStore.status().connected) {
+    mongoStore.saveGuardianState(state).catch(error => console.error(`Could not persist guardian state to MongoDB: ${error.message}`));
+    return;
+  }
   fs.mkdirSync(path.dirname(stateFile), { recursive: true });
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
 }
@@ -153,4 +158,11 @@ function saveProtection(positionKey, body, positions) {
 }
 function acknowledge(id) { const alert = state.alerts.find(a => a.id === id); if (alert) { alert.acknowledged = true; save(); } return alert; }
 
-module.exports = { evaluate, getState, saveProtection, acknowledge, pushAlert };
+async function initializeMongo() {
+  if (!mongoStore.status().connected) return;
+  const saved = await mongoStore.loadGuardianState();
+  if (saved) state = { ...state, ...saved };
+  else await mongoStore.saveGuardianState(state);
+}
+
+module.exports = { evaluate, getState, saveProtection, acknowledge, pushAlert, initializeMongo };

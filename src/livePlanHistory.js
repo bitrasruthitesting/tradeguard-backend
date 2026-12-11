@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const mongoStore = require('./mongoStore');
 
 const stateFile = path.join(__dirname, '..', 'data', 'live-plan-history.json');
 const todayIST = () => new Intl.DateTimeFormat('en-CA', {
@@ -12,6 +13,7 @@ try {
 } catch {}
 
 function save() {
+  if (mongoStore.status().connected) return;
   try {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true });
     fs.writeFileSync(stateFile, JSON.stringify(history));
@@ -36,7 +38,9 @@ function append(market, state, message, details = {}) {
     ...(details.lastEvent ? { event: details.lastEvent } : {})
   });
   history[key] = history[key].slice(-500);
-  save();
+  const item = history[key].at(-1);
+  if (mongoStore.status().connected) mongoStore.appendPlanHistory(key, item).catch(error => console.error(`Could not persist live-plan history to MongoDB: ${error.message}`));
+  else save();
 }
 
 function get(market) {
@@ -44,4 +48,15 @@ function get(market) {
   return [...(history[String(market).toUpperCase()] || [])].reverse();
 }
 
-module.exports = { append, get };
+async function initializeMongo() {
+  if (!mongoStore.status().connected) return;
+  const date = todayIST();
+  for (const market of ['NIFTY', 'GOLDM']) {
+    const saved = await mongoStore.getPlanHistory(market, date);
+    if (saved.length) history[market] = saved;
+    else for (const item of history[market] || []) await mongoStore.appendPlanHistory(market, item);
+  }
+  history.date = date;
+}
+
+module.exports = { append, get, initializeMongo };

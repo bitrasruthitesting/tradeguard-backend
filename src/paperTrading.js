@@ -2,11 +2,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const tradeRisk = require('./tradeRisk');
+const mongoStore = require('./mongoStore');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
 try { runs = JSON.parse(fs.readFileSync(storePath, 'utf8')); if (!Array.isArray(runs)) runs = []; } catch {}
 function save() {
+  if (mongoStore.status().connected) return;
   fs.mkdirSync(path.dirname(storePath), { recursive: true });
   fs.writeFileSync(storePath, JSON.stringify(runs.slice(0, 100), null, 2));
 }
@@ -151,10 +153,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   }
   const qty = levels.lotSize;
   const pnlScale = qty * multiplier;
+  let continuationSearchReason = 'No later completed candle reclaimed the rejected target.';
   const findContinuation = (fromIndex, minTargetIndex, stopOverride = null) => {
     for (let i = fromIndex; i < times.length; i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) return null;
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
+        continuationSearchReason = `The opposite leg recovered to Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
+        return null;
+      }
       const bar = entrySeries.get(times[i]);
       if (!bar || bar.volume <= 0) continue;
       let crossedTargetIndex = -1;
@@ -167,14 +173,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       // Treat targets reached by the projected offset entry as consumed, then
       // aim at the next configured target instead of skipping the setup.
       while (crossedTargetIndex < levels.targets.length - 1 && price >= levels.targets[crossedTargetIndex + 1]) crossedTargetIndex += 1;
-      if (crossedTargetIndex >= levels.targets.length - 1) continue;
+      if (crossedTargetIndex >= levels.targets.length - 1) { continuationSearchReason = 'The reclaim candle left no configured target ahead for a new entry.'; continue; }
       const stop = stopOverride == null ? (crossedTargetIndex === 0 ? levels.high : levels.targets[crossedTargetIndex - 1]) : money(stopOverride);
       const risk = price - stop;
       const reward = levels.targets[crossedTargetIndex + 1] - price;
       // Profitable reclaim re-entries retain their 1:1 check. A continuation
       // after T1/T2 uses the prior target as support and the post-fill
       // per-trade loss stop; do not miss it solely on the old wide-stop ratio.
-      if (risk <= 0 || (stopOverride != null && reward < risk)) continue;
+      if (risk <= 0 || (stopOverride != null && reward < risk)) { continuationSearchReason = 'A reclaim occurred, but it failed the stop/room or 1:1 reward-to-risk check.'; continue; }
       return { index: i, price, stop, targetIndex: crossedTargetIndex + 1, crossedTargetIndex, candleConfirmedTargetIndex };
     }
     return null;
@@ -191,7 +197,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
     startingStop = candidate.stop; startingTargetIndex = candidate.targetIndex; lateEntry = true; continuationEntries = 1;
-    events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Stop reference ₹${startingStop.toFixed(2)}; the per-market max-loss stop still applies after entry.` });
+      events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Stop reference ₹${startingStop.toFixed(2)}; the market-specific risk cap is checked before entry and never tightens this stop.` });
   }
 
   let cumulativePnl = 0;
@@ -209,9 +215,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     let remainingLots = levels.lots;
     const perTradeLimit = tradeRisk.marketRiskLimits()[String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'GOLDM' : 'NIFTY'];
     const requestedStop = current.stop;
-    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: perTradeLimit, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
+    const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
     if (!riskPlan) {
       events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid initial stop below it (planned stop ₹${requestedStop.toFixed(2)}). No simulated entry was opened.` });
+      break;
+    }
+    if (riskPlan.estimatedRisk > perTradeLimit + 0.01) {
+      events.push({ timestamp: times[current.entryIndex], type: 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', entry: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `${levels.underlying} setup skipped: estimated initial risk ₹${riskPlan.estimatedRisk.toFixed(2)} to the strategy stop ₹${riskPlan.stop.toFixed(2)} exceeds MAX_TRADE_RISK_${String(levels.underlying || 'NIFTY').toUpperCase()}_INR ₹${perTradeLimit.toFixed(2)}. The stop was not tightened and no simulated order was opened.` });
+      current = null;
       break;
     }
     current = { ...current, stop: riskPlan.stop };
@@ -233,7 +244,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     events.push({ timestamp: times[current.entryIndex], type: current.continuation ? 'CONTINUATION_ENTRY' : 'ENTRY', price: current.entryPrice, lots: levels.lots, quantity: levels.lotSize * levels.lots, message: `${current.continuation ? 'Continuation paper BUY' : 'Paper BUY'} ${entrySide} at ₹${current.entryPrice.toFixed(2)}; stop ₹${stop.toFixed(2)}.` });
     const initialRisk = money(riskPlan.estimatedRisk);
     const riskSettingName = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'MAX_TRADE_RISK_GOLDM_INR' : 'MAX_TRADE_RISK_NIFTY_INR';
-    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop is ₹${stop.toFixed(2)}${riskPlan.adjusted ? `, tightened from planned level ₹${requestedStop.toFixed(2)}` : ''}. Estimated loss to the stop, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)}${riskPlan.thresholdMet ? ` within the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} limit` : `; the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} cap is not achievable with this contract's minimum tick and stop-limit gap`}.` });
+    events.push({ timestamp: times[current.entryIndex], type: 'TRADE_RISK_ESTIMATE', price: current.entryPrice, stop, risk: initialRisk, threshold: perTradeLimit, message: `Entry is open. Initial protective stop remains at the strategy stop/reference ₹${stop.toFixed(2)}. Estimated loss to it, including the ₹0.50 stop-limit gap, is ₹${initialRisk.toFixed(2)} within the ₹${perTradeLimit.toFixed(2)} ${riskSettingName} entry cap. If this risk exceeds the cap, the setup is skipped; the stop is never tightened to force entry.` });
     let exitIndex = -1;
     for (let i = current.manageFromIndex; i < times.length && !closed; i += 1) {
       const timestamp = times[i]; const bar = entrySeries.get(timestamp);
@@ -338,8 +349,24 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
           : `After a profitable structure-trail exit, a later completed candle closed above T${candidate.candleConfirmedTargetIndex + 1}; projected entry reached T${candidate.crossedTargetIndex + 1}, so the next level becomes the objective with stop reference ₹${candidate.stop.toFixed(2)}.`;
         events.push({ timestamp: times[candidate.index], type: eventType, target: candidate.crossedTargetIndex + 1, price: candidate.price, stop: candidate.stop, message: reentryMessage });
         current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true };
-      } else current = null;
-    } else current = null;
+      } else {
+        current = null;
+        if (rejectionReentryAllowed) {
+          const lastChecked = times.at(-1) ?? trade.exit.timestamp;
+          events.push({ timestamp: lastChecked, type: 'TARGET_REENTRY_WAIT', target: rejectedIndex + 1, price: levels.targets[rejectedIndex], message: `After the profitable T${rejectedIndex + 1} rejection exit, no later completed candle qualified for re-entry. ${continuationSearchReason} Waiting for a new completed reclaim above T${rejectedIndex + 1}; the opposite-leg, room/1:1 and risk checks still apply.` });
+        }
+      }
+    } else {
+      current = null;
+      if (rejectedIndex != null && trade.exit?.reason === 'TARGET_REJECTION') {
+        const lastChecked = times.at(-1) ?? trade.exit.timestamp;
+        let reason = trade.grossPnl <= 0 ? 'The rejection exit was not profitable, so this target-reclaim re-entry is disabled.'
+          : rejectedIndex >= levels.targets.length - 1 ? 'The rejected level is the final configured target, so no target remains ahead.'
+            : (rejectionReentries.get(rejectedIndex) || 0) >= 1 ? 'The one re-entry allowed for this target has already been used.'
+              : 'The shared daily-loss lock prevents another entry.';
+        events.push({ timestamp: lastChecked, type: 'TARGET_REENTRY_SKIPPED', target: rejectedIndex + 1, message: `No T${rejectedIndex + 1} re-entry will be taken. ${reason}` });
+      }
+    }
   }
   result.grossPnl = money(cumulativePnl);
   if (result.entry) result.status = result.exit?.reason === 'T_FINAL' ? 'TARGET_FINAL' : result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
@@ -440,7 +467,20 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   return result;
 }
 
-function saveRun(run) { runs.unshift(run); runs = runs.slice(0, 100); save(); return run; }
+function saveRun(run) {
+  const savedRun = { ...run, createdAt: new Date().toISOString() };
+  runs.unshift(savedRun); runs = runs.slice(0, 100);
+  if (mongoStore.status().connected) mongoStore.savePaperRun(savedRun).catch(error => console.error(`Could not persist paper run to MongoDB: ${error.message}`));
+  else save();
+  return run;
+}
 function recentRuns() { return runs.slice(0, 25); }
 
-module.exports = { validate, simulate, istTimestamp, saveRun, recentRuns, structureTrailCandidate, volatilityBuffer };
+async function initializeMongo() {
+  if (!mongoStore.status().connected) return;
+  const saved = await mongoStore.recentPaperRuns(100);
+  if (saved.length) runs = saved;
+  else for (const run of runs.slice().reverse()) await mongoStore.savePaperRun(run);
+}
+
+module.exports = { validate, simulate, istTimestamp, saveRun, recentRuns, initializeMongo, structureTrailCandidate, volatilityBuffer };

@@ -150,4 +150,19 @@ function limitStopAtRisk({ entryPrice, referenceStop, quantity, multiplier = 1, 
   return { stop, estimatedRisk: actualRisk, adjusted: stop > requestedStop + 0.001, thresholdMet: actualRisk <= budget + 0.01 };
 }
 
-module.exports = { accountRiskBudget, adjustStopToRisk, limitStopAtRisk, marketRiskLimits, maxTradeRiskForSymbol, sameContract };
+// Preserve the strategy's stop reference; use the configured risk amount only
+// as an entry gate. The protective sell stop rounds upward to a valid tick.
+function estimateStopRisk({ entryPrice, referenceStop, quantity, multiplier = 1, tickSize = 0.05, exitBufferPrice = 0.5 }) {
+  const entry = Number(entryPrice);
+  const requestedStop = Number(referenceStop);
+  const units = Number(quantity) * Number(multiplier);
+  const tick = Number(tickSize);
+  const buffer = Math.max(0, Number(exitBufferPrice) || 0);
+  if (!(entry > 0 && requestedStop > 0 && units > 0 && tick > 0) || requestedStop >= entry) return null;
+  const stop = Number((Math.ceil((requestedStop / tick) - 1e-8) * tick).toFixed(2));
+  if (!(stop > 0 && stop < entry)) return null;
+  const estimatedRisk = Number(((entry - stop + buffer) * units).toFixed(2));
+  return { stop, estimatedRisk, requestedStop, adjusted: stop > requestedStop + 0.001 };
+}
+
+module.exports = { accountRiskBudget, adjustStopToRisk, estimateStopRisk, limitStopAtRisk, marketRiskLimits, maxTradeRiskForSymbol, sameContract };
