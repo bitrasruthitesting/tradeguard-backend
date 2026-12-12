@@ -11,6 +11,7 @@ const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const liveGoldm = require('./liveGoldm');
 const mongoStore = require('./mongoStore');
+const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
 
@@ -48,7 +49,24 @@ async function refreshPositions() {
   cache.multipliers = result.multipliers;
   cache.errors.scripMaster = result.error;
 }
-async function refreshOrders() { cache.orders = await sahi.orders(); }
+async function refreshOrders() {
+  cache.orders = await sahi.orders();
+  try {
+    const records = cache.orders.map(order => niftyOrderLedger.normalizeOrder(order)).filter(Boolean);
+    const changed = await mongoStore.saveNiftyOrderRecords(records);
+    if (changed) {
+      for (const date of new Set(records.map(item => item.date))) {
+        const dayOrders = await mongoStore.getNiftyOrderRecords(date, date);
+        const { matches } = niftyOrderLedger.summarize(dayOrders);
+        await mongoStore.saveNiftyOrderRealizedPnl(dayOrders, matches);
+      }
+    }
+    cache.niftyLedgerSaveError = null;
+  } catch (error) {
+    cache.niftyLedgerSaveError = error.message;
+    console.error(`Could not persist the NIFTY SAHI order snapshot: ${error.message}`);
+  }
+}
 async function refreshQuotes() {
   const ids = [...new Set(cache.positions.filter(p => Number(p.net_qty)).map(p => Number(p.instrument_id)).filter(Number.isInteger))];
   cache.quotes = { ...cache.quotes, ...await sahi.quotes(ids) };
@@ -142,6 +160,25 @@ app.get('/api/storage/timeline/:market', async (req, res) => {
     const market = String(req.params.market || '').toUpperCase(); const date = String(req.query.date || mongoStore.todayIST());
     if (!['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Market must be NIFTY or GOLDM.' });
     res.json({ market, date, events: await mongoStore.getTimeline(market, date) });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.get('/api/storage/nifty-trades', async (req, res) => {
+  try {
+    const from = String(req.query.from || '');
+    const to = String(req.query.to || '');
+    await poll();
+    const orders = await mongoStore.getNiftyOrderRecords(from, to);
+    const analytics = niftyOrderLedger.summarize(orders);
+    const current = snapshot().positions.filter(position => /^NIFTY/i.test(String(position.symbol || ''))).map(position => ({
+      symbol: position.symbol,
+      quantity: Number(position.net_qty || 0),
+      entryPrice: position.entryPrice ?? null,
+      lastPrice: position.ltp ?? null,
+      openPnl: position.pnl ?? null,
+      product: position.product ?? null,
+      quoteTime: position.quoteTime ?? null
+    }));
+    res.json({ ...analytics, orders, currentPositions: current, lastOrderSync: cache.times.orders || null, saveWarning: cache.niftyLedgerSaveError || null });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 app.put('/api/storage/timeline/:market', async (req, res) => {
@@ -591,6 +628,15 @@ async function start() {
   if (mongoConnected) {
     await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo()]);
   }
-  app.listen(port, host, () => console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`));
+  app.listen(port, host, () => {
+    console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`);
+    if (mongoConnected && sahi.configured()) {
+      const ledgerPollMs = Math.max(60000, Number(process.env.NIFTY_LEDGER_POLL_MS || 60000));
+      poll().catch(error => console.error(`Initial SAHI order sync failed: ${error.message}`));
+      const ledgerTimer = setInterval(() => poll().catch(error => console.error(`Background SAHI order sync failed: ${error.message}`)), ledgerPollMs);
+      ledgerTimer.unref();
+      console.log(`MongoDB NIFTY order ledger enabled; background SAHI refresh every ${ledgerPollMs}ms.`);
+    }
+  });
 }
 start().catch(error => { console.error(`Backend startup failed: ${error.message}`); process.exit(1); });
