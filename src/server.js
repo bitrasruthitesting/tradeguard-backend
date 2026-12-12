@@ -384,6 +384,13 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     const signalAfterExit = Boolean(signal && activeExit?.timestamp != null && Number(signal.timestamp) > Number(activeExit.timestamp));
     const pendingFreshEntry = Boolean(signalAfterExit && (!activeEntry || Number(activeEntry.timestamp) <= Number(signal.timestamp)));
     const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
+    const simulatedPositionOpen = Boolean(activeEntry && !activeExit);
+    const brokerGoldmPositionOpen = cache.positions.some(position => [pair.ce.symbol, pair.pe.symbol].some(symbol => String(position.symbol || '').toUpperCase() === String(symbol).toUpperCase()) && Number(position.net_qty || 0) !== 0);
+    if (paperTrading.isEntryCutoffReached('GOLDM') && !signalCycleAlreadyEntered && !simulatedPositionOpen && !brokerGoldmPositionOpen) {
+      recommendation.state = 'ENTRY_CUTOFF';
+      recommendation.nextStep = 'GOLDM new entries and re-entries are closed after 11:15 pm IST. No new order is recommended; manage any existing position and protection in SAHI.';
+      return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+    }
     const riskBlock = [...run.events].reverse().find(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'FRESH_SIGNAL_BLOCKED_TRADE_RISK', 'RISK_BUDGET_TOO_SMALL'].includes(event.type));
     const targetReentryWait = [...run.events].reverse().find(event => ['TARGET_REENTRY_WAIT', 'TARGET_REENTRY_SKIPPED'].includes(event.type));
     const breakReentryWait = [...run.events].reverse().find(event => event.type === 'BREAK_REENTRY_WAIT');

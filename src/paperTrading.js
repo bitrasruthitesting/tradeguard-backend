@@ -15,6 +15,14 @@ function save() {
 }
 
 const istTimestamp = (date, time) => new Date(`${date}T${time}+05:30`).getTime();
+const entryCutoffTime = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '23:15:00' : '15:25:00';
+const entryCutoffLabel = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '11:15 pm' : '3:25 pm';
+function isEntryCutoffReached(underlying, timestamp = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(timestamp)).split(':').map(Number);
+  const currentMinute = parts[0] * 60 + parts[1];
+  const [hour, minute] = entryCutoffTime(underlying).split(':').map(Number);
+  return currentMinute >= hour * 60 + minute;
+}
 const parse = candle => ({ timestamp: candle[0], open: candle[1] / 100, high: candle[2] / 100, low: candle[3] / 100, close: candle[4] / 100, volume: candle[5] || 0, openInterest: Number(candle[6]) > 0 ? Number(candle[6]) : null });
 const money = value => Math.round(value * 100) / 100;
 
@@ -71,9 +79,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
   if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
-  const entryCutoff = String(levels.underlying || 'NIFTY').toUpperCase() === 'NIFTY'
-    ? istTimestamp(levels.date, '15:25:00')
-    : null;
+  const entryCutoff = istTimestamp(levels.date, entryCutoffTime(levels.underlying));
   const mayConfirmEntry = timestamp => entryCutoff == null || timestamp + 5 * 60_000 < entryCutoff;
   const mayTriggerEntry = timestamp => entryCutoff == null || timestamp < entryCutoff;
   const fullCe = new Map(vwapCeCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
@@ -157,8 +163,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (entryPrice == null) {
       result.status = 'SIGNAL_NO_ENTRY';
-      if (entryCutoff != null && times.some(timestamp => timestamp >= entryCutoff)) {
-        events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY entry trigger was not reached before the 3:25 pm IST order cutoff. No order was opened.' });
+      if (times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)) {
+        events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: `${levels.underlying || 'NIFTY'} entry trigger was not reached before the ${entryCutoffLabel(levels.underlying)} IST order cutoff. No order was opened.` });
       } else {
         events.push({ type: 'INFO', message: `${entrySide} did not cross High after the confirmed signal.` });
       }
@@ -412,15 +418,15 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         : `After the profitable T${reentryTargetIndex + 1} exit, ${entrySide} reclaimed that level with a positive completed candle, premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}; the opposite leg remained below Low. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}. Repeat entries are allowed only on a new qualifying candle and after fresh risk checks.` });
       current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true, sameSignalReentry: true };
     } else if (breakReentry.signalStillValid) {
-      const lastChecked = times.at(-1) ?? trade.exit.timestamp;
+      const lastChecked = times.filter(mayConfirmEntry).at(-1) ?? trade.exit.timestamp;
       const roomMessage = breakReentry.reason === 'The entry price left no configured target ahead.'
         ? 'There is no configured target above the current entry price, so no new order is eligible under this target plan.'
         : `Waiting for another valid ${entrySide} entry at High ₹${levels.high.toFixed(2)}.`;
       events.push({ timestamp: lastChecked, type: 'BREAK_REENTRY_WAIT', breakSide, entrySide, message: `${breakSide} remains fully below Low ₹${levels.low.toFixed(2)} after the exit. ${breakReentry.reason} ${roomMessage} A separate target-continuation entry also needs a completed bullish reclaim above session VWAP with rising RSI(14) and adequate volume; every attempt repeats the per-trade and shared daily-risk checks.` });
       current = null;
     } else if (trendReentryAllowed) {
-      const lastChecked = times.at(-1) ?? trade.exit.timestamp;
-      events.push({ timestamp: lastChecked, type: 'MOMENTUM_REENTRY_WAIT', breakSide, entrySide, target: reentryTargetIndex + 1, price: levels.targets[reentryTargetIndex], message: `Still scanning after the profitable T${reentryTargetIndex + 1} exit. ${continuationSearchReason} No time-of-day entry window is used; each new aligned completed candle is checked against opposite-leg status, session VWAP, RSI(14), relative volume, remaining target room, and fresh risk limits.` });
+      const lastChecked = times.filter(mayConfirmEntry).at(-1) ?? trade.exit.timestamp;
+      events.push({ timestamp: lastChecked, type: 'MOMENTUM_REENTRY_WAIT', breakSide, entrySide, target: reentryTargetIndex + 1, price: levels.targets[reentryTargetIndex], message: `Still scanning after the profitable T${reentryTargetIndex + 1} exit. ${continuationSearchReason} New entries and re-entries are only considered before the ${entryCutoffLabel(levels.underlying)} IST cutoff; each eligible aligned completed candle is checked against opposite-leg status, session VWAP, RSI(14), relative volume, remaining target room, and fresh risk limits.` });
       current = null;
     } else {
       current = null;
@@ -452,9 +458,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let requireReset = false;
   let cumulativePnl = 0;
   const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
-  const entryCutoff = String(levels.underlying || 'NIFTY').toUpperCase() === 'NIFTY'
-    ? istTimestamp(levels.date, '15:25:00')
-    : null;
+  const entryCutoff = istTimestamp(levels.date, entryCutoffTime(levels.underlying));
 
   while (cursor < times.length) {
     let signalIndex = -1;
@@ -478,7 +482,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     }
     if (signalIndex < 0) {
       if (entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)) {
-        result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST; later candles are not used to open trades.' });
+        result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: `${levels.underlying || 'NIFTY'} new entries and re-entries stop at the ${entryCutoffLabel(levels.underlying)} IST cutoff; later candles are not used to open trades.` });
       }
       break;
     }
@@ -532,7 +536,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     result.remainingLots = 0;
   }
   if (result.status === 'NO_TRADE' && !result.events.some(event => event.type !== 'ENTRY_CUTOFF')) {
-    const eligibleTimes = entryCutoff == null ? times : times.filter(timestamp => timestamp + 5 * 60_000 < entryCutoff);
+    const eligibleTimes = times.filter(timestamp => timestamp + 5 * 60_000 < entryCutoff);
     let ceBreaks = 0;
     let peBreaks = 0;
     let simultaneousBreaks = 0;
@@ -556,9 +560,9 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       message: `${market} replay checked ${eligibleTimes.length} eligible aligned 5-minute bars. ${reason} CE qualifying bars: ${ceBreaks}; PE qualifying bars: ${peBreaks}. No entry was opened.`
     });
   }
-  if (entryCutoff != null && times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)
+  if (times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)
       && !result.events.some(event => event.type === 'ENTRY_CUTOFF')) {
-    result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: 'NIFTY new entries and re-entries stop at 3:25 pm IST; open positions continue through the normal exit rules.' });
+    result.events.push({ timestamp: entryCutoff, type: 'ENTRY_CUTOFF', message: `${levels.underlying || 'NIFTY'} new entries and re-entries stop at the ${entryCutoffLabel(levels.underlying)} IST cutoff; open positions continue through the normal exit rules.` });
   }
   result.events = result.events
     .map((event, index) => ({ event, index }))
@@ -583,4 +587,4 @@ async function initializeMongo() {
   else for (const run of runs.slice().reverse()) await mongoStore.savePaperRun(run);
 }
 
-module.exports = { validate, simulate, istTimestamp, saveRun, recentRuns, initializeMongo, structureTrailCandidate, volatilityBuffer };
+module.exports = { validate, simulate, istTimestamp, isEntryCutoffReached, entryCutoffTime, saveRun, recentRuns, initializeMongo, structureTrailCandidate, volatilityBuffer };

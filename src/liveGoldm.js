@@ -9,6 +9,7 @@ const continuationRules = require('./continuationRules');
 
 const IST = 'Asia/Kolkata';
 const GOLDM_CLOSE_MINUTES = 23 * 60;
+const GOLDM_ENTRY_CUTOFF_MINUTES = 23 * 60 + 15;
 const GOLDM_MANUAL_ONLY = true;
 const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
 let plan = null;
@@ -202,6 +203,12 @@ function skipEntryForTradeRisk(entryPrice) {
 }
 
 async function placeEntry(quote, reversalQuote, orders = []) {
+  if (paperTrading.isEntryCutoffReached('GOLDM')) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    setState('ENTRY_CUTOFF', 'GOLDM new entries and re-entries stop at 11:15 pm IST. No order was sent; existing positions remain subject to their normal exit and protection rules.');
+    return;
+  }
   const ltpPaise = Number(quote?.last_trade_price);
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'The setup was confirmed, but SAHI returned no usable entry-option quote. No order was sent; the manual monitor will retry on its next refresh.');
@@ -307,7 +314,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const reversalDataMissing = !Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0;
     const reversalLtp = reversalDataMissing ? null : paiseToRupees(reversalLtpPaise);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
-    const atCloseCutoff = minuteOfDay >= GOLDM_CLOSE_MINUTES - 5;
+    const atCloseCutoff = minuteOfDay >= GOLDM_ENTRY_CUTOFF_MINUTES;
     const reversalInvalidated = reversalLtp != null && reversalLtp >= plan.public.low;
     const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
@@ -334,7 +341,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
         setState('SIGNAL_INVALIDATED', reversalInvalidated ? 'Opposite signal leg recovered to Low before the trigger filled. Pending entry cancelled; no retry will be sent.' : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
       } else if (atCloseCutoff) {
         plan.noMoreEntries = true;
-        setState('SESSION_CLOSING', 'Pending GOLDM trigger order cancelled before the 11:00 pm market close; no new entry will be sent.');
+        setState('ENTRY_CUTOFF', 'Pending GOLDM trigger order cancelled at the 11:15 pm IST entry cutoff; no new entry will be sent.');
       } else {
         plan.awaitingContinuation = true;
         plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
@@ -618,9 +625,9 @@ async function tick() {
     }
     if (GOLDM_MANUAL_ONLY || plan.paused || process.env.LIVE_ORDERS_ENABLED !== 'true' || process.env.LIVE_GOLDM_ORDERS_ENABLED !== 'true' || process.env.SAHI_GOLDM_LIVE_CONFIRMED !== 'true') return;
     if (minuteOfDay < 9 * 60) return;
-    if (!plan.entryOrderIds.length && minuteOfDay >= GOLDM_CLOSE_MINUTES - 5) {
+    if (!plan.entryOrderIds.length && minuteOfDay >= GOLDM_ENTRY_CUTOFF_MINUTES) {
       plan.noMoreEntries = true;
-      setState('SESSION_CLOSING', 'No new GOLDM entry will be started after 10:55 pm IST. The plan remains armed until the hard 11:00 pm close.');
+      setState('ENTRY_CUTOFF', 'GOLDM new entries and re-entries stop at 11:15 pm IST. Existing positions remain subject to normal exit and protection rules.');
       return;
     }
     const retryRiskReservation = latest.state === 'RISK_RESERVATION_BLOCKED';
@@ -642,7 +649,8 @@ async function tick() {
     if (plan.awaitingContinuation) {
       const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
       const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
-      const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
+      const cutoff = paperTrading.istTimestamp(today, '23:15:00');
+      const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time + 5 * 60_000 < cutoff && time > plan.processedCandle).sort((a, b) => a - b);
       const alignedCompletedTimes = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now()).sort((a, b) => a - b);
       const entryBars = alignedCompletedTimes.map(time => (plan.entrySide === 'CE' ? ceBars : peBars).get(time));
       const oppositeBars = alignedCompletedTimes.map(time => (plan.reversalInstrumentId === plan.pair.ce.id ? ceBars : peBars).get(time));
@@ -704,7 +712,8 @@ async function tick() {
     }
     const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
     const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
-    const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
+    const cutoff = paperTrading.istTimestamp(today, '23:15:00');
+    const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time + 5 * 60_000 < cutoff && time > plan.processedCandle).sort((a, b) => a - b);
     for (const time of times) {
       const ceBar = ceBars.get(time); const peBar = peBars.get(time);
       const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
