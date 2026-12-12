@@ -169,15 +169,24 @@ app.get('/api/storage/nifty-trades', async (req, res) => {
     await poll();
     const orders = await mongoStore.getNiftyOrderRecords(from, to);
     const analytics = niftyOrderLedger.summarize(orders);
-    const current = snapshot().positions.filter(position => /^NIFTY/i.test(String(position.symbol || ''))).map(position => ({
-      symbol: position.symbol,
-      quantity: Number(position.net_qty || 0),
-      entryPrice: position.entryPrice ?? null,
-      lastPrice: position.ltp ?? null,
-      openPnl: position.pnl ?? null,
-      product: position.product ?? null,
-      quoteTime: position.quoteTime ?? null
-    }));
+    const current = cache.positions.filter(position => /^NIFTY/i.test(String(position.symbol || '')) && Number(position.net_qty || 0) !== 0).map(position => {
+      const instrumentId = String(position.instrument_id || '');
+      const quote = cache.quotes[instrumentId];
+      const averagePaise = Number(position.net_avg_price || 0);
+      const quantity = Number(position.net_qty || 0);
+      const ltpPaise = Number(quote?.last_trade_price);
+      const multiplier = Number(cache.multipliers[instrumentId]);
+      return {
+        symbol: position.symbol,
+        quantity,
+        entryPrice: averagePaise / 100,
+        lastPrice: Number.isFinite(ltpPaise) ? ltpPaise / 100 : null,
+        openPnl: Number.isFinite(ltpPaise) && Number.isFinite(multiplier) ? ((ltpPaise - averagePaise) * quantity * multiplier) / 100 : null,
+        brokerRealizedPnl: Number(position.realised_pnl || 0) / 100,
+        product: position.product ?? null,
+        quoteTime: quote?.last_trade_time ?? null
+      };
+    });
     res.json({ ...analytics, orders, currentPositions: current, lastOrderSync: cache.times.orders || null, saveWarning: cache.niftyLedgerSaveError || null });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
