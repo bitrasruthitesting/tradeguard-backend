@@ -89,6 +89,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
   const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; contract price multiplier applied; no brokerage or taxes.' };
+  const isGoldm = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM';
+  const goldmT5EntryBlocked = price => isGoldm && Number(price) >= Number(levels.targets[4]);
   if (initializeOnly) return result;
 
   let breakSide = null;
@@ -171,6 +173,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       return result;
     }
   }
+  if (goldmT5EntryBlocked(entryPrice)) {
+    result.status = 'ENTRY_SKIPPED_T5';
+    events.push({ timestamp: times[entryIndex], type: 'GOLDM_ENTRY_BLOCKED_T5', price: entryPrice, target: 5, message: `Proposed GOLDM entry ₹${entryPrice.toFixed(2)} is at/above T5 ₹${Number(levels.targets[4]).toFixed(2)}. No trade was opened; GOLDM entries are skipped once T5 has already been reached.` });
+    return result;
+  }
   const qty = levels.lotSize;
   const pnlScale = qty * multiplier;
   let continuationSearchReason = 'No later completed candle reclaimed the rejected target.';
@@ -196,6 +203,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         quantity: levels.lotSize * levels.lots, multiplier
       });
       if (!confirmation.ok) { continuationSearchReason = confirmation.reason; continue; }
+      if (goldmT5EntryBlocked(confirmation.price)) {
+        continuationSearchReason = `The proposed GOLDM entry ₹${confirmation.price.toFixed(2)} is at/above T5 ₹${Number(levels.targets[4]).toFixed(2)}; GOLDM entries are skipped once T5 is reached.`;
+        return null;
+      }
       const crossedTargetIndex = confirmation.targetIndex - 1;
       return { index: i, price: confirmation.price, stop: confirmation.stop, targetIndex: confirmation.targetIndex, crossedTargetIndex, candleConfirmedTargetIndex: crossedTargetIndex, indicators: confirmation };
     }
@@ -225,12 +236,18 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         : entryBar.open > levels.high
           ? entryBar.open + result.lateEntryOffset
           : levels.high);
+      if (goldmT5EntryBlocked(price)) {
+        return { candidate: null, signalStillValid: true, reason: `The proposed GOLDM re-entry ₹${price.toFixed(2)} is at/above T5 ₹${Number(levels.targets[4]).toFixed(2)}; no GOLDM entry is taken after T5 is reached.` };
+      }
       const targetIndex = levels.targets.findIndex(target => target > price);
       if (targetIndex < 0) {
         return { candidate: null, signalStillValid: true, reason: 'The entry price left no configured target ahead.' };
       }
       const confirmation = continuationRules.assessContinuation({ candles: sessionEntryBars, oppositeCandles: sessionOppositeBars, entrySide, index: sessionIndexByTime.get(timestamp), oppositeBar: breakBar, low: levels.low, reference: levels.high, targets: levels.targets, entryOffset: Math.max(0, price - entryBar.close), tickSize: instruments.tickSize || 0.05, fixedStop: levels.low });
       if (!confirmation.ok) { signalReason = confirmation.reason; continue; }
+      if (goldmT5EntryBlocked(confirmation.price)) {
+        return { candidate: null, signalStillValid: true, reason: `The confirmed GOLDM re-entry ₹${confirmation.price.toFixed(2)} is at/above T5 ₹${Number(levels.targets[4]).toFixed(2)}; no GOLDM entry is taken after T5 is reached.` };
+      }
       return { candidate: { index: i, price: confirmation.price, stop: confirmation.stop, targetIndex: confirmation.targetIndex, indicators: confirmation }, signalStillValid: true, reason: null };
     }
     return { candidate: null, signalStillValid, reason: signalStillValid ? signalReason : 'No active breakout remains.' };
@@ -242,7 +259,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     const candidate = findContinuation(entryIndex, 0);
     if (!candidate) {
       result.status = 'WAITING_FOR_CONTINUATION';
-      events.push({ type: 'INFO', message: 'No later completed candle confirmed a continuation entry with room to the next target.' });
+      events.push({ type: 'INFO', message: `No continuation entry was opened. ${continuationSearchReason}` });
       return result;
     }
     entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
@@ -532,7 +549,9 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   }
 
   if (result.cycleCount === 0) {
-    result.status = result.events.some(event => event.type === 'SKIP') ? 'AMBIGUOUS_SIGNAL' : 'NO_TRADE';
+    result.status = result.events.some(event => event.type === 'GOLDM_ENTRY_BLOCKED_T5')
+      ? 'ENTRY_SKIPPED_T5'
+      : result.events.some(event => event.type === 'SKIP') ? 'AMBIGUOUS_SIGNAL' : 'NO_TRADE';
     result.remainingLots = 0;
   }
   if (result.status === 'NO_TRADE' && !result.events.some(event => event.type !== 'ENTRY_CUTOFF')) {

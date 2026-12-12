@@ -414,6 +414,7 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       if (!strategyStopPlan || !stopPlan) return { error: 'STOP_RISK_CALCULATION_FAILED', message: 'Could not calculate a valid protective stop below the proposed entry. Recheck the entry and Low before placing an order.' };
       return { budget, account, stopPlan, strategyStopPlan, riskLimit: perTradeLimit };
     };
+    const goldmT5BlockMessage = proposedEntry => `Proposed GOLDM entry ₹${Number(proposedEntry).toFixed(2)} is at/above T5 ₹${Number(input.targets[4]).toFixed(2)}. No manual entry is recommended once T5 has already been reached; T6/T7 do not override this entry cutoff.`;
     if (riskBlock && (!signal || Number(riskBlock.timestamp || 0) >= Number(signal.timestamp || 0))) {
       recommendation.state = 'RISK_BLOCKED';
       recommendation.nextStep = `${riskBlock.message} No order was placed by this monitor.`;
@@ -441,6 +442,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
           return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
         }
         const limit = Math.round((entryLtp + 20) * 100) / 100;
+        if (limit >= Number(input.targets[4])) {
+          recommendation.state = 'T5_ENTRY_BLOCKED';
+          recommendation.nextStep = goldmT5BlockMessage(limit);
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
         const nextTarget = input.targets.find(target => Number(target) > limit);
         if (!nextTarget) {
           recommendation.state = 'NO_TARGET_ROOM';
@@ -466,6 +472,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
       } else if (entryLtp >= input.high) {
         const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
         const trigger = Math.round((limit - 0.5) * 100) / 100;
+        if (limit >= Number(input.targets[4])) {
+          recommendation.state = 'T5_ENTRY_BLOCKED';
+          recommendation.nextStep = goldmT5BlockMessage(limit);
+          return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+        }
         const risk = manualRiskForEntry(limit);
         if (risk.error) {
           recommendation.state = risk.error;
@@ -508,6 +519,11 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     } else if (!activeEntry && signal && entryLtp != null && entryLtp >= input.high) {
       recommendation.state = 'ENTRY_REVIEW';
       const limit = entryLtp > input.high ? Math.round((entryLtp + 20) * 100) / 100 : Math.round((input.high + 0.5) * 100) / 100;
+      if (limit >= Number(input.targets[4])) {
+        recommendation.state = 'T5_ENTRY_BLOCKED';
+        recommendation.nextStep = goldmT5BlockMessage(limit);
+        return res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
+      }
       const risk = manualRiskForEntry(limit);
       if (risk.error) {
         recommendation.state = risk.error;

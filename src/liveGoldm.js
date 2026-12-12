@@ -229,6 +229,12 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const lateEntry = ltp > plan.entryTrigger || continuationEntry;
   const lateLimit = lateEntry ? ltp + 20 : null;
   const { triggerPrice, limitPrice: limit } = buyTriggerLimitPrices(lateEntry ? lateLimit - 0.5 : plan.entryTrigger, plan.public.tickSize);
+  if (Number(plan.public.targets?.[4]) > 0 && limit >= Number(plan.public.targets[4])) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    setState('T5_ENTRY_BLOCKED', `Proposed GOLDM entry ₹${limit.toFixed(2)} is at/above T5 ₹${Number(plan.public.targets[4]).toFixed(2)}. No entry order was sent; T6/T7 do not override this rule.`);
+    return;
+  }
   const nextTarget = plan.public.targets[plan.nextTargetIndex];
   if (nextTarget == null || limit >= nextTarget) {
     if (plan.signal?.type === 'CONTINUATION' || plan.nextTargetIndex > 0) {
