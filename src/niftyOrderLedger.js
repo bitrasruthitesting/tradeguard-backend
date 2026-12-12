@@ -17,7 +17,7 @@ function toDate(value) {
 
 function istDate(date) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
-}
+} 
 
 function normalizeOrder(order, capturedAt = new Date()) {
   const symbol = String(order.symbol || order.trading_symbol || order.tradingsymbol || '').trim().toUpperCase();
