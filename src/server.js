@@ -15,6 +15,7 @@ const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
 const dhanApi = require('./dhanApi');
 const dhanRoutes = require('./dhanRoutes');
+const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
 
 const app = express();
@@ -77,7 +78,7 @@ async function refreshQuotes() {
 }
 async function poll() {
   const readPause = sahi.readPauseStatus();
-  if (!sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
+  if (!sahiPollingEnabled() || !sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
   cache.polling = true;
   try {
     const now = Date.now();
@@ -112,7 +113,7 @@ function snapshot() {
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiAuth: sahi.authStatus(), dhan: dhanApi.status(), liveOrdersEnabled: liveNifty.status().enabled || liveGoldm.status().enabled, readPause });
+  res.json({ ok: true, mode: 'Dhan monitoring, strategy replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
 });
 app.use('/api/storage', (req, res, next) => {
   const expected = String(process.env.APP_DATA_KEY || '');
@@ -676,7 +677,7 @@ async function start() {
   }
   app.listen(port, host, () => {
     console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`);
-    if (mongoConnected && sahi.configured()) {
+    if (mongoConnected && sahiPollingEnabled() && sahi.configured()) {
       const ledgerPollMs = Math.max(60000, Number(process.env.NIFTY_LEDGER_POLL_MS || 60000));
       poll().catch(error => console.error(`Initial SAHI order sync failed: ${error.message}`));
       const ledgerTimer = setInterval(() => poll().catch(error => console.error(`Background SAHI order sync failed: ${error.message}`)), ledgerPollMs);

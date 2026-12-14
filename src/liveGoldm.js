@@ -30,7 +30,7 @@ const stopOrder = order => Number(order?.trigger_price || 0) > 0 && String(order
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0), openInterest: Number(c[6]) > 0 ? Number(c[6]) : null }));
 
 function status() {
-  const enabled = !GOLDM_MANUAL_ONLY && process.env.LIVE_ORDERS_ENABLED === 'true' && process.env.LIVE_GOLDM_ORDERS_ENABLED === 'true' && process.env.SAHI_GOLDM_LIVE_CONFIRMED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured();
+  const enabled = process.env.SAHI_POLLING_ENABLED === 'true' && !GOLDM_MANUAL_ONLY && process.env.LIVE_ORDERS_ENABLED === 'true' && process.env.LIVE_GOLDM_ORDERS_ENABLED === 'true' && process.env.SAHI_GOLDM_LIVE_CONFIRMED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured();
   const lockedReason = GOLDM_MANUAL_ONLY ? 'GOLDM broker automation is disabled. Use the manual signal monitor and place GoldM orders directly in SAHI.'
     : !sahi.configured() ? 'SAHI API credentials are not configured.'
     : process.env.LIVE_ORDERS_ENABLED !== 'true' ? 'Global live orders are disabled on the backend.'
@@ -616,7 +616,7 @@ async function checkOppositeLegReversal(quote, orders) {
 }
 
 async function tick() {
-  if (!plan || busy) return;
+  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !plan || busy) return;
   busy = true;
   try {
     const today = isoToday();
@@ -756,8 +756,10 @@ async function tick() {
   } finally { busy = false; }
 }
 
-const livePollInterval = Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000));
-setTimeout(tick, 7000);
-setTimeout(() => setInterval(tick, livePollInterval), Math.ceil(livePollInterval / 2));
+if (process.env.SAHI_POLLING_ENABLED === 'true') {
+  const livePollInterval = Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000));
+  setTimeout(tick, 7000);
+  setTimeout(() => setInterval(tick, livePollInterval), Math.ceil(livePollInterval / 2));
+}
 
 module.exports = { status, arm, disarm, keyMatches };

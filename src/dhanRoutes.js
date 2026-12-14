@@ -22,10 +22,10 @@ function requireAppDataKey(req, res, next) {
 }
 
 function requireDhanAppKey(req, res, next) {
-  const expected = Buffer.from(String(process.env.DHAN_APP_ACCESS_KEY || ''));
-  const supplied = Buffer.from(String(req.get('X-Dhan-App-Key') || ''));
-  if (!expected.length) return res.status(503).json({ error: 'Set DHAN_APP_ACCESS_KEY on the backend to protect Dhan account data.' });
-  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) return res.status(401).json({ error: 'Dhan app access key is missing or incorrect.' });
+  const expected = [process.env.DHAN_APP_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
+  const supplied = [req.get('X-Dhan-App-Key'), req.get('X-App-Data-Key')].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
+  if (!expected.length) return res.status(503).json({ error: 'Set APP_DATA_KEY (or DHAN_APP_ACCESS_KEY) on the backend to protect Dhan account data.' });
+  if (!expected.some(key => supplied.some(candidate => key.length === candidate.length && crypto.timingSafeEqual(key, candidate)))) return res.status(401).json({ error: 'Dhan account data key is missing or incorrect.' });
   next();
 }
 
@@ -55,6 +55,13 @@ router.get('/positions', requireDhanAppKey, async (_req, res) => {
 router.get('/super-orders', requireDhanAppKey, async (_req, res) => {
   try { res.json({ superOrders: await dhan.superOrders() }); }
   catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.get('/account-snapshot', requireDhanAppKey, async (_req, res) => {
+  try {
+    const [orders, positions, superOrders] = await Promise.all([dhan.orders(), dhan.positions(), dhan.superOrders()]);
+    res.json({ orders, positions, superOrders, polledAt: Date.now(), source: 'Dhan API' });
+  } catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code || 'DHAN_ACCOUNT_POLL_ERROR' }); }
 });
 
 router.post('/options/expiries', requireDhanAppKey, async (req, res) => {

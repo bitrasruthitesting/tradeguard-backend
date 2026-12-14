@@ -50,7 +50,7 @@ const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1
 
 function status() {
   return {
-    enabled: process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
+    enabled: process.env.SAHI_POLLING_ENABLED === 'true' && process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
     plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
@@ -987,7 +987,7 @@ async function checkOppositeLegReversal(quote, orders) {
 }
 
 async function tick() {
-  if (!plan || busy) return;
+  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !plan || busy) return;
   busy = true;
   const writeAttemptCountAtStart = sahi.orderWriteCount();
   try {
@@ -1232,7 +1232,9 @@ async function tick() {
   } finally { busy = false; }
 }
 
-setTimeout(tick, 7000);
-setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
+if (process.env.SAHI_POLLING_ENABLED === 'true') {
+  setTimeout(tick, 7000);
+  setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
+}
 
 module.exports = { status, arm, disarm, keyMatches, previewProtectionRestore, restoreProtection, previewExistingPosition, recoverExistingPosition, listRecoveryOrders };
