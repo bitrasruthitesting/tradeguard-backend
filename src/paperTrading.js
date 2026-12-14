@@ -196,27 +196,6 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const sessionEntryBars = sessionTimes.map(timestamp => (entrySide === 'CE' ? fullCe : fullPe).get(timestamp));
   const sessionOppositeBars = sessionTimes.map(timestamp => (entrySide === 'CE' ? fullPe : fullCe).get(timestamp));
   const sessionIndexByTime = new Map(sessionTimes.map((timestamp, index) => [timestamp, index]));
-  const stopSessionIndex = sessionIndexByTime.get(times[entryIndex]);
-  const tickSize = Number(instruments.tickSize) > 0 ? Number(instruments.tickSize) : 0.05;
-  const recentEntryBars = Number.isInteger(stopSessionIndex)
-    ? sessionEntryBars.slice(Math.max(0, stopSessionIndex - 2), stopSessionIndex + 1).filter(bar => bar?.volume > 0)
-    : [];
-  const structurePivotLow = recentEntryBars.length ? Math.min(...recentEntryBars.map(bar => Number(bar.low))) : Number.NaN;
-  const structureBuffer = Number.isInteger(stopSessionIndex) ? Math.max(tickSize * 4, volatilityBuffer(sessionEntryBars, stopSessionIndex, tickSize) * 2.5) : Number.NaN;
-  const structuralStop = Number.isFinite(structurePivotLow) ? Math.floor(structurePivotLow - structureBuffer) : Number.NaN;
-  const minimumStopDistance = Math.max(tickSize * 10, structureBuffer * 1.25);
-  if (!(structuralStop > 0 && structuralStop < structurePivotLow) || entryPrice - structuralStop < minimumStopDistance) {
-    result.status = 'ENTRY_SKIPPED_NO_STRUCTURAL_STOP';
-    events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_NO_STRUCTURAL_STOP', price: entryPrice, message: `No safe stop could be placed below the recent 5-minute swing low with adequate volatility room. The trade was skipped instead of using a stop only a few ticks below entry.` });
-    return result;
-  }
-  // Keep the configured Low stop when it already allows enough room. If it is
-  // too close, use the entry leg's recent swing low plus a volatility buffer.
-  startingStop = Math.min(Number(startingStop), structuralStop);
-  let structureStopContext = { structurePivotLow, minimumStopDistance };
-  if (startingStop < Number(levels.low)) {
-    events.push({ timestamp: times[entryIndex], type: 'STRUCTURAL_STOP_SELECTED', price: entryPrice, stop: startingStop, message: `The configured Low was too close to the fill for a stable stop. Protection is based on the recent option swing low ₹${structurePivotLow.toFixed(2)} minus a volatility buffer ₹${structureBuffer.toFixed(2)}, rounded down to a whole premium point.` });
-  }
   const findContinuation = (fromIndex, minTargetIndex, stopOverride = null, targetReclaim = false) => {
     for (let i = fromIndex; i < times.length; i += 1) {
       if (!mayConfirmEntry(times[i])) break;
@@ -287,6 +266,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   };
 
   let continuationEntries = 0;
+  let lateEntryStopContext = null;
   if (entryPrice >= levels.targets[0]) {
     const nextTargetIndex = levels.targets.findIndex(target => Number(target) > entryPrice);
     const takeProfitAhead = Number(levels.takeProfit) > entryPrice;
@@ -301,8 +281,22 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       return result;
     }
     startingTargetIndex = nextTargetIndex < 0 ? levels.targets.length : nextTargetIndex;
+    const tickSize = Number(instruments.tickSize) > 0 ? Number(instruments.tickSize) : 0.05;
+    const signalSessionIndex = sessionIndexByTime.get(signalTime) ?? signalIndex;
+    const recentEntryBars = sessionEntryBars.slice(Math.max(0, signalSessionIndex - 2), signalSessionIndex + 1).filter(bar => bar?.volume > 0);
+    const structurePivotLow = recentEntryBars.length ? Math.min(...recentEntryBars.map(bar => Number(bar.low))) : Number.NaN;
+    const atrBuffer = volatilityBuffer(sessionEntryBars, signalSessionIndex, tickSize);
+    const structureBuffer = Math.max(tickSize * 4, atrBuffer * 2.5);
+    startingStop = Number.isFinite(structurePivotLow) ? Math.floor(structurePivotLow - structureBuffer) : Number.NaN;
+    const minimumStopDistance = Math.max(tickSize * 10, structureBuffer * 1.25);
+    if (!(startingStop > 0 && startingStop < structurePivotLow) || entryPrice - startingStop < minimumStopDistance) {
+      result.status = 'ENTRY_SKIPPED_NO_STRUCTURAL_STOP';
+      events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_NO_STRUCTURAL_STOP', price: entryPrice, message: `No safe late-entry stop could be placed below the recent 5-minute swing low with adequate volatility room. The trade was skipped instead of using a stop only a few ticks below entry.` });
+      return result;
+    }
+    lateEntryStopContext = { structurePivotLow, minimumStopDistance };
     const nextObjective = startingTargetIndex < levels.targets.length ? `T${startingTargetIndex + 1} ₹${Number(levels.targets[startingTargetIndex]).toFixed(2)}` : `fixed TP ₹${Number(levels.takeProfit).toFixed(2)}`;
-    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_SETUP_VALIDATED', price: entryPrice, target: startingTargetIndex + 1, stop: startingStop, message: `Setup is valid at ₹${entryPrice.toFixed(2)}: the signal candle closed above High and the ${breakSide} break leg remained fully below Low ₹${levels.low.toFixed(2)}. Targets already at/below entry are treated as consumed; next objective ${nextObjective}. Protection is based on the recent option swing low ₹${structurePivotLow.toFixed(2)} minus a volatility buffer ₹${structureBuffer.toFixed(2)}, rounded down to a whole premium point. Risk-cap validation still applies before entry.` });
+    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_SETUP_VALIDATED', price: entryPrice, target: startingTargetIndex + 1, stop: startingStop, message: `Setup is valid at ₹${entryPrice.toFixed(2)}: the signal candle closed above High and the ${breakSide} break leg remained fully below Low ₹${levels.low.toFixed(2)}. Targets already at/below entry are treated as consumed; next objective ${nextObjective}. Planned stop uses the recent swing low ₹${structurePivotLow.toFixed(2)} minus a volatility buffer ₹${structureBuffer.toFixed(2)}, rounded down to a whole premium point. Risk-cap validation still applies before entry.` });
   }
   if (Number(levels.takeProfit) > 0 && entryPrice >= Number(levels.takeProfit)) {
     result.status = 'ENTRY_SKIPPED_TP_PASSED';
@@ -334,14 +328,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid protective stop below it. No simulated entry was opened.` });
       break;
     }
-    if (structureStopContext) {
+    if (lateEntryStopContext) {
       const remainingDistance = current.entryPrice - riskPlan.stop;
-      if (!riskPlan.thresholdMet || riskPlan.stop >= structureStopContext.structurePivotLow || remainingDistance < structureStopContext.minimumStopDistance) {
+      if (!riskPlan.thresholdMet || riskPlan.stop >= lateEntryStopContext.structurePivotLow || remainingDistance < lateEntryStopContext.minimumStopDistance) {
         result.status = 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT';
-        events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT', price: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `A stable stop below the recent swing needs more room than the configured ₹${perTradeLimit.toFixed(2)} per-trade risk cap allows. No trade was opened with a squeezed stop; reduce lots or review the risk setting before entering.` });
+        events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT', price: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `The structural stop is ₹${requestedStop.toFixed(2)} below the recent swing, but the configured per-trade cap ₹${perTradeLimit.toFixed(2)} would force protection to ₹${riskPlan.stop.toFixed(2)} (₹${remainingDistance.toFixed(2)} room), inside the required structure/volatility buffer. No trade was opened with an unstable stop; lower lots or revise the risk setting before entering.` });
         break;
       }
-      structureStopContext = null;
+      lateEntryStopContext = null;
     }
     current = { ...current, stop: riskPlan.stop };
     let stop = current.stop;
