@@ -46,9 +46,9 @@ function status() {
     connected: false,
     dataPlan: 'unverified',
     liveOrdersEnabled: String(process.env.DHAN_LIVE_ORDERS_ENABLED || '').toLowerCase() === 'true',
-    liveOrderWritesImplemented: false,
+    liveOrderWritesImplemented: true,
     liveReady: false,
-    executionBlockers: ['Dhan strategy runner and broker order reconciliation are not implemented yet.'],
+    executionBlockers: ['Dhan strategy plan is not armed.'],
     missing
   };
 }
@@ -168,6 +168,13 @@ async function placeSuperOrder({ correlationId, transactionType, exchangeSegment
     stopLossPrice: stop, trailingJump: jump
   } });
 }
+async function placeMarketExit({ correlationId, exchangeSegment, securityId, quantity }) {
+  const auth = credentials();
+  const qty = Number(quantity);
+  const segment = String(exchangeSegment || '').toUpperCase();
+  if (!auth.clientId || !['NSE_FNO', 'MCX_COMM'].includes(segment) || !/^\d+$/.test(String(securityId || '')) || !Number.isSafeInteger(qty) || qty <= 0) throw new DhanApiError('Dhan exit order requires a valid option contract, segment and whole-unit quantity.', 400, 'DHAN_EXIT_INVALID');
+  return api('/orders', { method: 'POST', body: { dhanClientId: auth.clientId, ...(correlationId ? { correlationId: String(correlationId).slice(0, 30) } : {}), transactionType: 'SELL', exchangeSegment: segment, productType: 'INTRADAY', orderType: 'MARKET', validity: 'DAY', securityId: String(securityId), quantity: qty, price: 0, triggerPrice: 0, afterMarketOrder: false } });
+}
 async function modifySuperOrder(orderId, { legName, targetPrice, stopLossPrice, trailingJump }) {
   const auth = credentials();
   const leg = String(legName || '').toUpperCase();
@@ -202,4 +209,4 @@ async function expiredOptionCandles({ securityId, exchangeSegment, instrument, e
   } });
 }
 
-module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, placeSuperOrder, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
+module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };

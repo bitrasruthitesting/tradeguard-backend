@@ -7,6 +7,8 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
+const dhanMaster = require('./dhanInstrumentMaster');
+const dhanLive = require('./dhanLive');
 
 const router = express.Router();
 let backtestBusy = false;
@@ -29,10 +31,12 @@ function requireDhanAppKey(req, res, next) {
 
 router.get('/status', async (_req, res) => {
   const result = dhan.status();
+  const live = dhanLive.status();
   if (!result.configured) return res.json({ ...result, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
   try {
     const profile = await dhan.profile();
-    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches: String(profile?.dhanClientId || '') === dhan.credentials().clientId, liveReady: false, message: 'Dhan login is connected, but automatic strategy execution is not implemented in this deployment. Do not enable live-order flags yet.' });
+    const clientIdMatches = String(profile?.dhanClientId || '') === dhan.credentials().clientId;
+    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches, liveOrdersEnabled: live.enabled, liveOrderWritesImplemented: true, liveReady: Boolean(live.enabled && live.armed && clientIdMatches), livePlan: live, message: !clientIdMatches ? 'Connected Dhan profile does not match the configured client ID.' : live.enabled ? (live.armed ? 'Dhan strategy plan is armed and monitoring broker state.' : 'Dhan order path is implemented. Configure the VPS live gates and arm a market-specific plan to enable it.') : 'Dhan account is connected. Live order placement is locked by the VPS gates; no order can be sent.' });
   } catch (error) {
     res.status(error.statusCode || 502).json({ ...result, error: error.message, code: error.code || 'DHAN_API_ERROR' });
   }
@@ -74,6 +78,30 @@ router.post('/options/chain', requireDhanAppKey, async (req, res) => {
 router.post('/quotes', requireDhanAppKey, async (req, res) => {
   try { res.json(await dhan.quotes(req.body?.instruments)); }
   catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.get('/contracts', requireAppDataKey, async (req, res) => {
+  try {
+    const underlying = String(req.query.market || '').toUpperCase();
+    const pairs = await dhanMaster.pairs(underlying);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const activePairs = pairs.filter(pair => pair.expiry >= today);
+    res.json({ underlying, expiries: [...new Set(activePairs.map(pair => pair.expiry))], pairs: activePairs, source: 'Dhan security master' });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+router.get('/live-plan', (_req, res) => res.json(dhanLive.status()));
+router.post('/live-plan/arm', requireAppDataKey, async (req, res) => {
+  try { res.json(await dhanLive.arm(req.body || {}, req.get('X-Dhan-Live-Order-Key'))); }
+  catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message, livePlan: dhanLive.status() }); }
+});
+router.post('/live-plan/disarm', requireAppDataKey, async (req, res) => {
+  try { res.json(await dhanLive.disarm(req.get('X-Dhan-Live-Order-Key'))); }
+  catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message }); }
+});
+router.post('/live-plan/resume', requireAppDataKey, async (req, res) => {
+  try { res.json(await dhanLive.resume(req.get('X-Dhan-Live-Order-Key'))); }
+  catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message }); }
 });
 
 router.post('/strategy/backtest', requireAppDataKey, async (req, res) => {

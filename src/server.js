@@ -30,7 +30,7 @@ app.use(cors({
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key', 'X-Dhan-App-Key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key', 'X-Dhan-App-Key', 'X-Dhan-Live-Order-Key'],
   exposedHeaders: ['Retry-After']
 }));
 app.use(express.json({ limit: '2mb' }));
