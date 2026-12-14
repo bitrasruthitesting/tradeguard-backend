@@ -64,6 +64,18 @@ router.get('/account-snapshot', requireDhanAppKey, async (_req, res) => {
   } catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code || 'DHAN_ACCOUNT_POLL_ERROR' }); }
 });
 
+router.get('/trade-history/:from/:to/:page?', requireDhanAppKey, async (req, res) => {
+  const { from, to } = req.params;
+  const page = Number(req.params.page || 0);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to || !Number.isInteger(page) || page < 0 || page > 100) {
+    return res.status(400).json({ error: 'Provide a valid date range and a trade-history page from 0 to 100.' });
+  }
+  try {
+    const trades = await dhan.tradeHistory(from, to, page);
+    res.json({ trades: Array.isArray(trades) ? trades : trades?.data || [], from, to, page, source: 'Dhan trade history' });
+  } catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code || 'DHAN_TRADE_HISTORY_ERROR' }); }
+});
+
 router.post('/options/expiries', requireDhanAppKey, async (req, res) => {
   const { underlyingSecurityId, exchangeSegment } = req.body || {};
   if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['IDX_I', 'NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || ''))) {

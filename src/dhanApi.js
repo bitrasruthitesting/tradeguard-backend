@@ -138,6 +138,9 @@ async function profile() { return api('/profile'); }
 async function orders() { return api('/orders'); }
 async function positions() { return api('/positions'); }
 async function superOrders() { return api('/super/orders'); }
+async function tradeHistory(fromDate, toDate, page = 0) {
+  return api(`/trades/${encodeURIComponent(fromDate)}/${encodeURIComponent(toDate)}/${encodeURIComponent(String(page))}`);
+}
 function marketFeedGroups(instruments) {
   const groups = {};
   for (const item of Array.isArray(instruments) ? instruments : []) {
@@ -212,4 +215,4 @@ async function expiredOptionCandles({ securityId, exchangeSegment, instrument, e
   } });
 }
 
-module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, ltp, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
+module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, tradeHistory, quotes, ltp, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };

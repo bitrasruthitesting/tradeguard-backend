@@ -127,7 +127,7 @@ app.get('/api/storage/status', (_req, res) => res.json(mongoStore.status()));
 app.get('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.query.scope || ''); const market = String(req.query.market || '').toUpperCase(); const date = String(req.query.date || '');
-    if (!['paper', 'live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use scope paper/live and market NIFTY/GOLDM.' });
+    if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
     const input = await mongoStore.getInput(scope, market, date);
     res.json({ scope, market, date, input });
   } catch (error) { res.status(503).json({ error: error.message }); }
@@ -135,7 +135,7 @@ app.get('/api/storage/inputs', async (req, res) => {
 app.put('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.body?.scope || ''); const market = String(req.body?.market || '').toUpperCase(); const date = String(req.body?.date || '');
-    if (!['paper', 'live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market) || !req.body?.input || typeof req.body.input !== 'object' || Array.isArray(req.body.input)) return res.status(400).json({ error: 'Supply scope, market, date, and an input object.' });
+    if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market) || !req.body?.input || typeof req.body.input !== 'object' || Array.isArray(req.body.input)) return res.status(400).json({ error: 'Supply scope, market, date, and an input object.' });
     await mongoStore.putInput(scope, market, date, req.body.input);
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
@@ -155,7 +155,7 @@ app.post('/api/storage/inputs/import', async (req, res) => {
 app.delete('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.query.scope || ''); const market = String(req.query.market || '').toUpperCase(); const date = String(req.query.date || '');
-    if (!['paper', 'live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use scope paper/live and market NIFTY/GOLDM.' });
+    if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
     await mongoStore.deleteInput(scope, market, date);
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
