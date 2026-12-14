@@ -116,11 +116,11 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, mode: 'Dhan monitoring, strategy replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
 });
 app.use('/api/storage', (req, res, next) => {
-  const expected = String(process.env.APP_DATA_KEY || '');
+  const expected = [process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   const supplied = String(req.get('X-App-Data-Key') || '');
-  const expectedBytes = Buffer.from(expected); const suppliedBytes = Buffer.from(supplied);
-  if (!expectedBytes.length) return res.status(503).json({ error: 'Set APP_DATA_KEY on the backend before using private database storage.' });
-  if (expectedBytes.length !== suppliedBytes.length || !crypto.timingSafeEqual(expectedBytes, suppliedBytes)) return res.status(401).json({ error: 'Database access key is missing or incorrect.' });
+  const suppliedBytes = Buffer.from(supplied);
+  if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or APP_DATA_KEY) on the backend before using private database storage.' });
+  if (!expected.some(key => key.length === suppliedBytes.length && crypto.timingSafeEqual(key, suppliedBytes))) return res.status(401).json({ error: 'Database access key is missing or incorrect.' });
   next();
 });
 app.get('/api/storage/status', (_req, res) => res.json(mongoStore.status()));

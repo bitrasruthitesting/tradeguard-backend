@@ -14,17 +14,17 @@ const router = express.Router();
 let backtestBusy = false;
 
 function requireAppDataKey(req, res, next) {
-  const expected = Buffer.from(String(process.env.APP_DATA_KEY || ''));
+  const expected = [process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   const supplied = Buffer.from(String(req.get('X-App-Data-Key') || ''));
-  if (!expected.length) return res.status(503).json({ error: 'Set APP_DATA_KEY on the backend to protect strategy and trade data.' });
-  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) return res.status(401).json({ error: 'Database access key is missing or incorrect.' });
+  if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or APP_DATA_KEY) on the backend to protect strategy and trade data.' });
+  if (!expected.some(key => key.length === supplied.length && crypto.timingSafeEqual(key, supplied))) return res.status(401).json({ error: 'Database access key is missing or incorrect.' });
   next();
 }
 
 function requireDhanAppKey(req, res, next) {
-  const expected = [process.env.DHAN_APP_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
+  const expected = [process.env.DHAN_APP_ACCESS_KEY, process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   const supplied = [req.get('X-Dhan-App-Key'), req.get('X-App-Data-Key')].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
-  if (!expected.length) return res.status(503).json({ error: 'Set APP_DATA_KEY (or DHAN_APP_ACCESS_KEY) on the backend to protect Dhan account data.' });
+  if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or DHAN_APP_ACCESS_KEY) on the backend to protect Dhan account data.' });
   if (!expected.some(key => supplied.some(candidate => key.length === candidate.length && crypto.timingSafeEqual(key, candidate)))) return res.status(401).json({ error: 'Dhan account data key is missing or incorrect.' });
   next();
 }
