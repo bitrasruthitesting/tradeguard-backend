@@ -41,6 +41,8 @@ function validate(input) {
   const takeProfit = input.takeProfit == null || input.takeProfit === '' ? null : Number(input.takeProfit);
   const targets = Array.isArray(input.targets) ? input.targets.map(value => value === '' || value == null ? Number.NaN : Number(value)) : [];
   if (targets.length === 7 && !Number.isFinite(targets[6])) targets.pop();
+  const enteredPrices = [high, low, ...targets, takeProfit].filter(value => Number.isFinite(value));
+  if (enteredPrices.some(value => Math.abs(value * 100 - Math.round(value * 100)) > 1e-6)) throw new Error('Option prices may have up to 2 decimal places.');
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
   if (takeProfit != null && (!Number.isFinite(takeProfit) || takeProfit <= high)) throw new Error('Separate take-profit price must be greater than High.');
   if (targets.length < 6 || targets.length > 7 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter six rising targets T1–T6 above High; T7 is optional and must be above T6.');
