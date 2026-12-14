@@ -1,7 +1,7 @@
 'use strict';
 
 const express = require('express');
-const crypto = require('node:crypto');
+const appAuth = require('./appAuth');
 const dhan = require('./dhanApi');
 const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
@@ -14,6 +14,7 @@ const router = express.Router();
 let backtestBusy = false;
 
 function requireAppDataKey(req, res, next) {
+  if (appAuth.isOwnerSession(req, true)) { req.ownerAuthenticated = true; return next(); }
   const expected = [process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   const supplied = Buffer.from(String(req.get('X-App-Data-Key') || ''));
   if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or APP_DATA_KEY) on the backend to protect strategy and trade data.' });
@@ -22,6 +23,7 @@ function requireAppDataKey(req, res, next) {
 }
 
 function requireDhanAppKey(req, res, next) {
+  if (appAuth.isOwnerSession(req, true)) { req.ownerAuthenticated = true; return next(); }
   const expected = [process.env.DHAN_APP_ACCESS_KEY, process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   const supplied = [req.get('X-Dhan-App-Key'), req.get('X-App-Data-Key')].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
   if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or DHAN_APP_ACCESS_KEY) on the backend to protect Dhan account data.' });
@@ -29,7 +31,7 @@ function requireDhanAppKey(req, res, next) {
   next();
 }
 
-router.get('/status', async (_req, res) => {
+router.get('/status', requireAppDataKey, async (_req, res) => {
   const result = dhan.status();
   const live = dhanLive.status();
   if (!result.configured) return res.json({ ...result, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
@@ -115,7 +117,7 @@ router.get('/contracts', requireAppDataKey, async (req, res) => {
   } catch (error) { res.status(error.statusCode || 503).json({ error: error.message, code: error.code || 'DHAN_CONTRACTS_ERROR' }); }
 });
 
-router.get('/live-plan', (_req, res) => res.json(dhanLive.status()));
+router.get('/live-plan', requireAppDataKey, (_req, res) => res.json(dhanLive.status()));
 router.post('/live-plan/arm', requireAppDataKey, async (req, res) => {
   try { res.json(await dhanLive.arm(req.body || {}, req.get('X-Dhan-Live-Order-Key'))); }
   catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message, livePlan: dhanLive.status() }); }

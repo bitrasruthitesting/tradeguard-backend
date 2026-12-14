@@ -1,7 +1,6 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const crypto = require('node:crypto');
 const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
@@ -15,6 +14,7 @@ const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
 const dhanApi = require('./dhanApi');
 const dhanRoutes = require('./dhanRoutes');
+const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
 
@@ -30,9 +30,10 @@ app.use(cors({
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
     return callback(null, false);
   },
-  methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key', 'X-Dhan-App-Key', 'X-Dhan-Live-Order-Key'],
-  exposedHeaders: ['Retry-After']
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key', 'X-App-CSRF', 'X-Dhan-App-Key', 'X-Dhan-Live-Order-Key'],
+  exposedHeaders: ['Retry-After'],
+  credentials: true
 }));
 app.use(express.json({ limit: '2mb' }));
 // Dhan endpoints live in their own namespace and do not route through SAHI.
@@ -115,12 +116,37 @@ app.get('/api/health', (_req, res) => {
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
   res.json({ ok: true, mode: 'Dhan monitoring, strategy replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
 });
-app.use('/api/storage', (req, res, next) => {
-  const expected = [process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].map(value => Buffer.from(String(value || ''))).filter(value => value.length);
-  const supplied = String(req.get('X-App-Data-Key') || '');
-  const suppliedBytes = Buffer.from(supplied);
-  if (!expected.length) return res.status(503).json({ error: 'Set DATABASE_ACCESS_KEY (or APP_DATA_KEY) on the backend before using private database storage.' });
-  if (!expected.some(key => key.length === suppliedBytes.length && crypto.timingSafeEqual(key, suppliedBytes))) return res.status(401).json({ error: 'Database access key is missing or incorrect.' });
+const loginAttempts = new Map();
+app.get('/api/auth/session', (req, res) => {
+  const configured = Boolean(process.env.APP_OWNER_PASSWORD && (process.env.APP_SESSION_SECRET || process.env.DATABASE_ACCESS_KEY || process.env.APP_DATA_KEY));
+  if (!configured) return res.status(503).json({ authenticated: false, configured: false, error: 'Private owner sign-in is not configured on the backend.' });
+  const session = appAuth.sessionFromRequest(req);
+  if (!session) return res.json({ authenticated: false, configured: true });
+  res.json({ authenticated: true, configured: true, csrfToken: session.csrf, expiresAt: session.exp });
+});
+app.post('/api/auth/login', (req, res) => {
+  const configured = Boolean(process.env.APP_OWNER_PASSWORD && (process.env.APP_SESSION_SECRET || process.env.DATABASE_ACCESS_KEY || process.env.APP_DATA_KEY));
+  if (!configured) return res.status(503).json({ error: 'Private owner sign-in is not configured. Set APP_OWNER_PASSWORD and APP_SESSION_SECRET on the backend.' });
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+  const now = Date.now();
+  const recent = (loginAttempts.get(ip) || []).filter(timestamp => now - timestamp < 15 * 60 * 1000);
+  if (recent.length >= 10) return res.status(429).json({ error: 'Too many sign-in attempts. Wait 15 minutes and try again.' });
+  if (!appAuth.safeEqual(process.env.APP_OWNER_PASSWORD, req.body?.password)) {
+    recent.push(now); loginAttempts.set(ip, recent);
+    return res.status(401).json({ error: 'Password is incorrect.' });
+  }
+  loginAttempts.delete(ip);
+  try {
+    const session = appAuth.issueSession();
+    appAuth.setCookie(res, session.token, session.maxAge);
+    res.json({ authenticated: true, csrfToken: session.csrf, expiresAt: Date.now() + session.maxAge * 1000 });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.post('/api/auth/logout', appAuth.requireOwnerSession, (req, res) => {
+  appAuth.clearCookie(res);
+  res.json({ ok: true });
+});
+app.use('/api/storage', appAuth.requireOwnerSession, (req, res, next) => {
   next();
 });
 app.get('/api/storage/status', (_req, res) => res.json(mongoStore.status()));
