@@ -48,6 +48,7 @@ function status() {
     liveOrdersEnabled: String(process.env.DHAN_LIVE_ORDERS_ENABLED || '').toLowerCase() === 'true',
     liveOrderWritesImplemented: false,
     liveReady: false,
+    executionBlockers: ['Dhan strategy runner and broker order reconciliation are not implemented yet.'],
     missing
   };
 }
@@ -135,6 +136,55 @@ async function api(path, { method = 'GET', body } = {}) {
 async function profile() { return api('/profile'); }
 async function orders() { return api('/orders'); }
 async function positions() { return api('/positions'); }
+async function superOrders() { return api('/super/orders'); }
+async function quotes(instruments) {
+  const groups = {};
+  for (const item of Array.isArray(instruments) ? instruments : []) {
+    const segment = String(item?.exchangeSegment || '').toUpperCase();
+    const securityId = String(item?.securityId || '');
+    if (!['IDX_I', 'NSE_EQ', 'NSE_FNO', 'MCX_COMM', 'BSE_EQ', 'BSE_FNO'].includes(segment) || !/^\d+$/.test(securityId)) continue;
+    groups[segment] ||= [];
+    if (!groups[segment].includes(securityId)) groups[segment].push(securityId);
+  }
+  if (!Object.keys(groups).length) throw new DhanApiError('Provide at least one valid Dhan security ID and exchange segment.', 400, 'DHAN_QUOTES_INVALID');
+  return api('/marketfeed/quote', { method: 'POST', body: groups });
+}
+async function placeSuperOrder({ correlationId, transactionType, exchangeSegment, productType, orderType, securityId, quantity, price, targetPrice, stopLossPrice, trailingJump = 0 }) {
+  const auth = credentials();
+  const side = String(transactionType || '').toUpperCase();
+  const segment = String(exchangeSegment || '').toUpperCase();
+  const product = String(productType || '').toUpperCase();
+  const type = String(orderType || '').toUpperCase();
+  const qty = Number(quantity);
+  const entry = Number(price); const target = Number(targetPrice); const stop = Number(stopLossPrice); const jump = Number(trailingJump);
+  if (!auth.clientId) throw new DhanApiError('DHAN_CLIENT_ID is not configured.', 503, 'DHAN_NOT_CONFIGURED');
+  if (!['BUY', 'SELL'].includes(side) || !['NSE_FNO', 'MCX_COMM'].includes(segment) || !['INTRADAY', 'MARGIN'].includes(product) || !['LIMIT', 'MARKET'].includes(type)) throw new DhanApiError('Invalid Dhan super-order side, segment, product, or order type.', 400, 'DHAN_ORDER_INVALID');
+  if (!/^\d+$/.test(String(securityId || '')) || !Number.isSafeInteger(qty) || qty <= 0 || ![entry, target, stop, jump].every(Number.isFinite) || entry <= 0 || target <= 0 || stop <= 0 || jump < 0 || (side === 'BUY' && !(stop < entry && target > entry)) || (side === 'SELL' && !(target < entry && stop > entry))) throw new DhanApiError('Dhan super-order quantity and entry/target/stop prices are invalid for the order side.', 400, 'DHAN_ORDER_INVALID');
+  return api('/super/orders', { method: 'POST', body: {
+    dhanClientId: auth.clientId,
+    ...(correlationId ? { correlationId: String(correlationId).slice(0, 30) } : {}),
+    transactionType: side, exchangeSegment: segment, productType: product, orderType: type,
+    securityId: String(securityId), quantity: qty, price: entry, targetPrice: target,
+    stopLossPrice: stop, trailingJump: jump
+  } });
+}
+async function modifySuperOrder(orderId, { legName, targetPrice, stopLossPrice, trailingJump }) {
+  const auth = credentials();
+  const leg = String(legName || '').toUpperCase();
+  if (!auth.clientId || !/^\d+$/.test(String(orderId || '')) || !['TARGET_LEG', 'STOP_LOSS_LEG'].includes(leg)) throw new DhanApiError('Dhan super-order modification requires an order ID and target or stop-loss leg.', 400, 'DHAN_ORDER_MODIFY_INVALID');
+  const body = { dhanClientId: auth.clientId, orderId: String(orderId), legName: leg };
+  if (targetPrice != null) body.targetPrice = Number(targetPrice);
+  if (stopLossPrice != null) body.stopLossPrice = Number(stopLossPrice);
+  if (trailingJump != null) body.trailingJump = Number(trailingJump);
+  const values = [body.targetPrice, body.stopLossPrice, body.trailingJump].filter(value => value != null);
+  if (!values.length || values.some(value => !Number.isFinite(value) || value < 0) || (body.targetPrice != null && body.targetPrice <= 0) || (body.stopLossPrice != null && body.stopLossPrice <= 0)) throw new DhanApiError('Provide a valid positive target/stop price or nonnegative trailing jump.', 400, 'DHAN_ORDER_MODIFY_INVALID');
+  return api(`/super/orders/${encodeURIComponent(String(orderId))}`, { method: 'PUT', body });
+}
+async function cancelSuperOrderLeg(orderId, legName) {
+  const leg = String(legName || '').toUpperCase();
+  if (!/^\d+$/.test(String(orderId || '')) || !['ENTRY_LEG', 'TARGET_LEG', 'STOP_LOSS_LEG'].includes(leg)) throw new DhanApiError('Provide a valid Dhan super-order ID and leg name.', 400, 'DHAN_ORDER_CANCEL_INVALID');
+  return api(`/super/orders/${encodeURIComponent(String(orderId))}/${encodeURIComponent(leg)}`, { method: 'DELETE' });
+}
 async function optionExpiryList({ underlyingSecurityId, exchangeSegment }) {
   return api('/optionchain/expirylist', { method: 'POST', body: { UnderlyingScrip: Number(underlyingSecurityId), UnderlyingSeg: exchangeSegment } });
 }
@@ -152,4 +202,4 @@ async function expiredOptionCandles({ securityId, exchangeSegment, instrument, e
   } });
 }
 
-module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
+module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, placeSuperOrder, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };

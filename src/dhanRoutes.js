@@ -19,7 +19,7 @@ router.get('/status', async (_req, res) => {
   if (!result.configured) return res.json({ ...result, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
   try {
     const profile = await dhan.profile();
-    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches: String(profile?.dhanClientId || '') === dhan.credentials().clientId, liveReady: false, message: 'Dhan account is reachable. Dhan order automation is not armed.' });
+    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches: String(profile?.dhanClientId || '') === dhan.credentials().clientId, liveReady: false, message: 'Dhan login is connected, but automatic strategy execution is not implemented in this deployment. Do not enable live-order flags yet.' });
   } catch (error) {
     res.status(error.statusCode || 502).json({ ...result, error: error.message, code: error.code || 'DHAN_API_ERROR' });
   }
@@ -35,9 +35,14 @@ router.get('/positions', requireDhanAppKey, async (_req, res) => {
   catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
 });
 
+router.get('/super-orders', requireDhanAppKey, async (_req, res) => {
+  try { res.json({ superOrders: await dhan.superOrders() }); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
 router.post('/options/expiries', requireDhanAppKey, async (req, res) => {
   const { underlyingSecurityId, exchangeSegment } = req.body || {};
-  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || ''))) {
+  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['IDX_I', 'NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || ''))) {
     return res.status(400).json({ error: 'Provide a Dhan underlying security ID and a supported derivative segment.' });
   }
   try { res.json(await dhan.optionExpiryList({ underlyingSecurityId, exchangeSegment })); }
@@ -46,10 +51,15 @@ router.post('/options/expiries', requireDhanAppKey, async (req, res) => {
 
 router.post('/options/chain', requireDhanAppKey, async (req, res) => {
   const { underlyingSecurityId, exchangeSegment, expiry } = req.body || {};
-  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(expiry || ''))) {
+  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['IDX_I', 'NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(expiry || ''))) {
     return res.status(400).json({ error: 'Provide a Dhan underlying security ID, derivative segment and expiry date.' });
   }
   try { res.json(await dhan.optionChain({ underlyingSecurityId, exchangeSegment, expiry })); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.post('/quotes', requireDhanAppKey, async (req, res) => {
+  try { res.json(await dhan.quotes(req.body?.instruments)); }
   catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
 });
 
