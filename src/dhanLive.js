@@ -245,10 +245,6 @@ async function tickPlan() {
   try {
     if (plan.public.date !== todayIST()) { plan.paused = true; setState('PLAN_DATE_EXPIRED', 'The armed Dhan plan is from a previous IST trading day. It was paused; reconcile broker orders before arming a new day.'); return; }
     const [candles, quoteData] = await Promise.all([candlePair(), dhan.quotes([{ exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.CE.securityId }, { exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.PE.securityId }])]);
-    const apiAt = new Date().toISOString();
-    history.append(marketName(plan.public.underlying), 'API_HISTORICAL_CE_OK', `Dhan historicalCandles(CE) succeeded at ${apiAt}.`);
-    history.append(marketName(plan.public.underlying), 'API_HISTORICAL_PE_OK', `Dhan historicalCandles(PE) succeeded at ${apiAt}.`);
-    history.append(marketName(plan.public.underlying), 'API_QUOTES_OK', `Dhan quotes(CE,PE) succeeded at ${apiAt}.`);
     const now = Date.now();
     const ce = candles.ce.filter(c => c[0] + 5 * 60_000 <= now); const pe = candles.pe.filter(c => c[0] + 5 * 60_000 <= now);
     const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t));
@@ -273,7 +269,7 @@ async function tickPlan() {
     if (ltp > Number(entry.price)) { setState('ENTRY_PRICE_NOT_AVAILABLE', `Current ${side} quote ₹${ltp.toFixed(2)} is above strategy limit ₹${Number(entry.price).toFixed(2)}. No chase order was sent; waiting for an eligible price/signal.`); return; }
     await sendEntry(run, entry, ltp);
   } catch (error) {
-    if (plan) { history.append(marketName(plan.public.underlying), 'API_POLL_FAILED', `Dhan live API poll failed: ${error.message}`, { lastEvent: { at: Date.now(), apiCall: 'live strategy poll' } }); plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
+    if (plan) { plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
   }
 }
 
