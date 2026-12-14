@@ -29,7 +29,7 @@ function addCandleScanTimeline(run, ceCandles, peCandles, levels, sessionStart, 
     scans.push({
       timestamp,
       type: 'CANDLE_SCAN',
-      message: `Completed 5-minute bar checked. CE close ₹${ceClose.toFixed(2)} (range ₹${ceLow.toFixed(2)}–₹${ceHigh.toFixed(2)}); PE close ₹${peClose.toFixed(2)} (range ₹${peLow.toFixed(2)}–₹${peHigh.toFixed(2)}). Full-range break below Low ₹${Number(levels.low).toFixed(2)}: CE ${ceBroke ? 'yes' : 'no'}, PE ${peBroke ? 'yes' : 'no'}. Deep-break threshold (Low − ₹${deepThreshold.toFixed(2)}): CE ${Number(ce[5]) > 0 && ceLow <= Number(levels.low) - deepThreshold ? 'yes' : 'no'}, PE ${Number(pe[5]) > 0 && peLow <= Number(levels.low) - deepThreshold ? 'yes' : 'no'}.`
+      message: `Completed 5-minute bar checked. CE close ₹${ceClose.toFixed(2)} (range ₹${ceLow.toFixed(2)}–₹${ceHigh.toFixed(2)}); PE close ₹${peClose.toFixed(2)} (range ₹${peLow.toFixed(2)}–₹${peHigh.toFixed(2)}). Full-range break below Low ₹${Number(levels.low).toFixed(2)}: CE ${ceBroke ? 'yes' : 'no'}, PE ${peBroke ? 'yes' : 'no'}. Deep break more than ₹${deepThreshold.toFixed(2)} below Low: CE ${Number(ce[5]) > 0 && ceLow < Number(levels.low) - deepThreshold ? 'yes' : 'no'}, PE ${Number(pe[5]) > 0 && peLow < Number(levels.low) - deepThreshold ? 'yes' : 'no'}.`
     });
   }
   run.events = [...(run.events || []), ...scans]
