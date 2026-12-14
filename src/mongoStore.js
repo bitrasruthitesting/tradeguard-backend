@@ -25,6 +25,10 @@ async function initialize() {
   client = new MongoClient(uri, { serverSelectionTimeoutMS: 10000, maxPoolSize: 10 });
   await client.connect();
   db = client.db(process.env.MONGODB_DB || undefined);
+  const strategyInputs = db.collection('strategy_inputs');
+  // Backtest inputs are keyed by replay date and remain saved. Only live inputs
+  // carry a midnight IST TTL.
+  await strategyInputs.updateMany({ scope: { $in: ['paper', 'dhan-paper'] }, expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
   await Promise.all([
     db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
     db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
@@ -38,8 +42,8 @@ async function initialize() {
     db.collection('nifty_order_ledger').createIndex({ symbol: 1, date: -1 }),
     db.collection('guardian_state').createIndex({ key: 1 }, { unique: true })
   ]);
-  await db.collection('strategy_inputs').deleteMany({ expiresAt: { $lte: new Date() } });
-  await db.collection('strategy_inputs').updateMany({ expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
+  await strategyInputs.deleteMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $lte: new Date() } });
+  await strategyInputs.updateMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
   await db.collection('temporary_data').deleteMany({ expiresAt: { $lte: new Date() } });
   available = true;
   scheduleInputCleanup();
@@ -51,7 +55,7 @@ function scheduleInputCleanup() {
   if (!available || !db) return;
   const midnight = nextMidnightIST(todayIST()).getTime();
   inputCleanupTimer = setTimeout(async () => {
-    try { await db.collection('strategy_inputs').deleteMany({ expiresAt: { $lte: new Date() } }); }
+    try { await db.collection('strategy_inputs').deleteMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $lte: new Date() } }); }
     catch (error) { console.error(`Could not clear expired strategy inputs: ${error.message}`); }
     scheduleInputCleanup();
   }, Math.max(1, midnight - Date.now() + 25));
@@ -71,7 +75,7 @@ async function getInput(scope, market, date) {
   if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
   const c = collection('strategy_inputs');
   if (!c) return null;
-  return c.findOne({ scope, market, date, expiresAt: { $gt: new Date() } }, { projection: { _id: 0, scope: 0, market: 0, date: 0, expiresAt: 0 } });
+  return c.findOne({ scope, market, date, $or: [{ expiresAt: { $gt: new Date() } }, { expiresAt: { $exists: false } }] }, { projection: { _id: 0, scope: 0, market: 0, date: 0, expiresAt: 0 } });
 }
 
 async function putInput(scope, market, date, value) {
@@ -80,7 +84,10 @@ async function putInput(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  await c.updateOne({ scope, market, date }, { $set: { ...safeValue, scope, market, date, expiresAt: nextMidnightIST(), updatedAt: new Date() } }, { upsert: true });
+  const persists = ['paper', 'dhan-paper'].includes(scope);
+  const set = { ...safeValue, scope, market, date, updatedAt: new Date() };
+  if (!persists) set.expiresAt = nextMidnightIST();
+  await c.updateOne({ scope, market, date }, { $set: set, ...(persists ? { $unset: { expiresAt: '' } } : {}) }, { upsert: true });
   return true;
 }
 
@@ -90,7 +97,8 @@ async function importInputIfMissing(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, scope, market, date, expiresAt: nextMidnightIST(), createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
+  const expires = ['paper', 'dhan-paper'].includes(scope) ? {} : { expiresAt: nextMidnightIST() };
+  await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, ...expires, scope, market, date, createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
   return true;
 }
 

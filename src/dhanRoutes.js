@@ -11,6 +11,32 @@ const dhanMaster = require('./dhanInstrumentMaster');
 const dhanLive = require('./dhanLive');
 
 const router = express.Router();
+
+function addCandleScanTimeline(run, ceCandles, peCandles, levels, sessionStart, sessionClose) {
+  const peByTimestamp = new Map(peCandles.map(candle => [Number(candle[0]), candle]));
+  const scans = [];
+  const eligibleTimes = new Set();
+  for (const ce of ceCandles) {
+    const timestamp = Number(ce[0]);
+    const pe = peByTimestamp.get(timestamp);
+    if (!pe || timestamp < sessionStart || timestamp + 5 * 60_000 > sessionClose) continue;
+    eligibleTimes.add(timestamp);
+    const ceHigh = Number(ce[2]) / 100; const ceLow = Number(ce[3]) / 100; const ceClose = Number(ce[4]) / 100;
+    const peHigh = Number(pe[2]) / 100; const peLow = Number(pe[3]) / 100; const peClose = Number(pe[4]) / 100;
+    const ceBroke = Number(ce[5]) > 0 && ceHigh < levels.low;
+    const peBroke = Number(pe[5]) > 0 && peHigh < levels.low;
+    scans.push({
+      timestamp,
+      type: 'CANDLE_SCAN',
+      message: `Completed 5-minute bar checked. CE close ₹${ceClose.toFixed(2)} (range ₹${ceLow.toFixed(2)}–₹${ceHigh.toFixed(2)}); PE close ₹${peClose.toFixed(2)} (range ₹${peLow.toFixed(2)}–₹${peHigh.toFixed(2)}). Full-range break below Low ₹${Number(levels.low).toFixed(2)}: CE ${ceBroke ? 'yes' : 'no'}, PE ${peBroke ? 'yes' : 'no'}.`
+    });
+  }
+  run.events = [...(run.events || []), ...scans]
+    .map((event, index) => ({ event, index }))
+    .sort((left, right) => (Number(left.event.timestamp) || Number.POSITIVE_INFINITY) - (Number(right.event.timestamp) || Number.POSITIVE_INFINITY) || left.index - right.index)
+    .map(item => item.event);
+  run.timelineCandleCount = eligibleTimes.size;
+}
 let backtestBusy = false;
 const contractSnapshotCache = new Map();
 const contractSnapshotRequests = new Map();
@@ -178,13 +204,14 @@ router.post('/strategy/backtest', requireAppDataKey, async (req, res) => {
     const pair = await scripMaster.optionPair(input.underlying, input.strike, input.expiry, input.date);
     const isNifty = input.underlying === 'NIFTY';
     const from = paperTrading.istTimestamp(input.date, isNifty ? '09:15:00' : '09:00:00');
-    const to = paperTrading.istTimestamp(input.date, isNifty ? '15:30:00' : '23:59:59');
+    const to = paperTrading.istTimestamp(input.date, isNifty ? '15:30:00' : '23:30:00');
     const [ceCandles, peCandles] = await Promise.all([
       sahi.candles(pair.ce.id, '5m', from, to, true),
       sahi.candles(pair.pe.id, '5m', from, to, true)
     ]);
     if (!ceCandles.some(candle => Number(candle[5]) > 0) || !peCandles.some(candle => Number(candle[5]) > 0)) throw new Error(`No archived 5-minute option candles were found for both selected ${input.underlying} legs on ${input.date}.`);
     const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    addCandleScanTimeline(run, ceCandles, peCandles, input, from, to);
     run.mode = 'DHAN_STRATEGY_BACKTEST';
     run.levels.takeProfit = input.takeProfit ?? null;
     paperTrading.saveRun(run);
