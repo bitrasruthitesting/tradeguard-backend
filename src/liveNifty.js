@@ -6,6 +6,7 @@ const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
 const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
+const { modifyProtectiveStop } = require('./liveStopModification');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
@@ -901,7 +902,7 @@ async function manageCompletedBars(candles, orders) {
       const newStop = roundToTick(Math.max(plan.currentStop, Number(plan.entryPrice)), plan.public.tickSize, 'up');
       if (!plan.stopOrderId || newStop < Number(plan.entryPrice)) throw new Error('Cannot confirm a valid breakeven protective stop; check the open position in SAHI immediately.');
       const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
-      await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
+      if (!await modifyProtectiveStop({ sahi, market: 'NIFTY', plan, orderId: plan.stopOrderId, trigger: newStop, limit: stopLimit, setState, guardian })) return;
       plan.currentStop = newStop;
       plan.breakevenArmed = true;
       setState('BREAKEVEN_PROTECTED', `A target was touched. SAHI's hard protective stop moved to breakeven ₹${newStop.toFixed(2)} for subsequent candles; target-touch candles do not trigger a stop move mid-candle.`, { lastEvent: { type: 'BREAKEVEN_PROTECTED', at: Date.now(), stop: newStop } });
@@ -922,7 +923,7 @@ async function manageCompletedBars(candles, orders) {
       const newStop = roundToTick(targetPrice, plan.public.tickSize, 'up');
       if (!plan.stopOrderId) throw new Error(`Cannot raise the SAHI protective stop to T${targetNumber} because the active stop order is missing. Check the open position in SAHI immediately.`);
       const stopLimit = sellStopLimitPrice({ price: newStop }, plan.public.tickSize);
-      await sahi.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: rupeesToPaise(stopLimit), trigger_price: rupeesToPaise(newStop) });
+      if (!await modifyProtectiveStop({ sahi, market: 'NIFTY', plan, orderId: plan.stopOrderId, trigger: newStop, limit: stopLimit, setState, guardian })) return;
       plan.currentStop = newStop;
       plan.trailingStop = Math.max(Number(plan.trailingStop || 0), newStop);
       setState('TARGET_TRAIL_ARMED', `Completed 5-minute candle closed above T${targetNumber} ₹${targetPrice.toFixed(2)}. The position remains open; SAHI's protective stop is now at T${targetNumber} and can continue trailing higher.`, { lastEvent: { type: 'TARGET_TRAIL_ARMED', at: Date.now(), target: targetNumber, stop: newStop, close: bar.close } });
