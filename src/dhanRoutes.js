@@ -87,13 +87,13 @@ router.get('/contracts', requireAppDataKey, async (req, res) => {
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     const activePairs = pairs.filter(pair => pair.expiry >= today);
     const referenceContract = await dhanMaster.referenceContract(underlying);
-    const quoteResult = await dhan.quotes([referenceContract]);
+    const quoteResult = await dhan.ltp([referenceContract]);
     const quote = quoteResult?.data?.[referenceContract.exchangeSegment]?.[referenceContract.securityId]
       || quoteResult?.[referenceContract.exchangeSegment]?.[referenceContract.securityId];
     const referencePrice = Number(quote?.last_price ?? quote?.lastPrice ?? quote?.LTP);
     if (!Number.isFinite(referencePrice) || referencePrice <= 0) throw new Error(`Dhan did not return a valid ${underlying} underlying quote to locate ATM strikes.`);
     res.json({ underlying, expiries: [...new Set(activePairs.map(pair => pair.expiry))], pairs: activePairs, reference: { price: referencePrice, securityId: referenceContract.securityId, exchangeSegment: referenceContract.exchangeSegment }, source: 'Dhan security master and live underlying quote' });
-  } catch (error) { res.status(503).json({ error: error.message }); }
+  } catch (error) { res.status(error.statusCode || 503).json({ error: error.message, code: error.code || 'DHAN_CONTRACTS_ERROR' }); }
 });
 
 router.get('/live-plan', (_req, res) => res.json(dhanLive.status()));

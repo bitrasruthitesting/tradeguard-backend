@@ -88,7 +88,8 @@ async function requestJson(url, options = {}) {
     let body;
     try { body = text ? JSON.parse(text) : {}; } catch { body = { error: 'Dhan returned an unreadable response.' }; }
     if (!response.ok) {
-      const reason = String(body?.error || body?.message || body?.remarks || `Dhan API returned HTTP ${response.status}.`).slice(0, 300);
+      const detail = body?.error || body?.message || body?.remarks || body?.errorMessage || body?.error_message || body?.error_description || body?.errors;
+      const reason = String(typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : Object.keys(body || {}).length ? JSON.stringify(body) : `Dhan API returned HTTP ${response.status}.`).slice(0, 500);
       throw new DhanApiError(reason, response.status >= 400 && response.status < 500 ? response.status : 502, 'DHAN_API_REJECTED');
     }
     return body;
@@ -137,18 +138,20 @@ async function profile() { return api('/profile'); }
 async function orders() { return api('/orders'); }
 async function positions() { return api('/positions'); }
 async function superOrders() { return api('/super/orders'); }
-async function quotes(instruments) {
+function marketFeedGroups(instruments) {
   const groups = {};
   for (const item of Array.isArray(instruments) ? instruments : []) {
     const segment = String(item?.exchangeSegment || '').toUpperCase();
-    const securityId = String(item?.securityId || '');
-    if (!['IDX_I', 'NSE_EQ', 'NSE_FNO', 'MCX_COMM', 'BSE_EQ', 'BSE_FNO'].includes(segment) || !/^\d+$/.test(securityId)) continue;
+    const securityId = Number(item?.securityId);
+    if (!['IDX_I', 'NSE_EQ', 'NSE_FNO', 'MCX_COMM', 'BSE_EQ', 'BSE_FNO'].includes(segment) || !Number.isSafeInteger(securityId) || securityId <= 0) continue;
     groups[segment] ||= [];
     if (!groups[segment].includes(securityId)) groups[segment].push(securityId);
   }
   if (!Object.keys(groups).length) throw new DhanApiError('Provide at least one valid Dhan security ID and exchange segment.', 400, 'DHAN_QUOTES_INVALID');
-  return api('/marketfeed/quote', { method: 'POST', body: groups });
+  return groups;
 }
+async function quotes(instruments) { return api('/marketfeed/quote', { method: 'POST', body: marketFeedGroups(instruments) }); }
+async function ltp(instruments) { return api('/marketfeed/ltp', { method: 'POST', body: marketFeedGroups(instruments) }); }
 async function placeSuperOrder({ correlationId, transactionType, exchangeSegment, productType, orderType, securityId, quantity, price, targetPrice, stopLossPrice, trailingJump = 0 }) {
   const auth = credentials();
   const side = String(transactionType || '').toUpperCase();
@@ -209,4 +212,4 @@ async function expiredOptionCandles({ securityId, exchangeSegment, instrument, e
   } });
 }
 
-module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
+module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, quotes, ltp, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
