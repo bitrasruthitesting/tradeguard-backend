@@ -4,6 +4,7 @@ const IST = 'Asia/Kolkata';
 let client = null;
 let db = null;
 let available = false;
+let inputCleanupTimer = null;
 
 const todayIST = () => new Intl.DateTimeFormat('en-CA', {
   timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit'
@@ -26,6 +27,7 @@ async function initialize() {
   db = client.db(process.env.MONGODB_DB || undefined);
   await Promise.all([
     db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
+    db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_timelines').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('temporary_data').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
@@ -35,9 +37,24 @@ async function initialize() {
     db.collection('nifty_order_ledger').createIndex({ symbol: 1, date: -1 }),
     db.collection('guardian_state').createIndex({ key: 1 }, { unique: true })
   ]);
+  await db.collection('strategy_inputs').deleteMany({ expiresAt: { $lte: new Date() } });
+  await db.collection('strategy_inputs').updateMany({ expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
   await db.collection('temporary_data').deleteMany({ expiresAt: { $lte: new Date() } });
   available = true;
+  scheduleInputCleanup();
   return true;
+}
+
+function scheduleInputCleanup() {
+  clearTimeout(inputCleanupTimer);
+  if (!available || !db) return;
+  const midnight = nextMidnightIST(todayIST()).getTime();
+  inputCleanupTimer = setTimeout(async () => {
+    try { await db.collection('strategy_inputs').deleteMany({ expiresAt: { $lte: new Date() } }); }
+    catch (error) { console.error(`Could not clear expired strategy inputs: ${error.message}`); }
+    scheduleInputCleanup();
+  }, Math.max(1, midnight - Date.now() + 25));
+  inputCleanupTimer.unref?.();
 }
 
 function collection(name) {
@@ -53,7 +70,7 @@ async function getInput(scope, market, date) {
   if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
   const c = collection('strategy_inputs');
   if (!c) return null;
-  return c.findOne({ scope, market, date }, { projection: { _id: 0, scope: 0, market: 0, date: 0 } });
+  return c.findOne({ scope, market, date, expiresAt: { $gt: new Date() } }, { projection: { _id: 0, scope: 0, market: 0, date: 0, expiresAt: 0 } });
 }
 
 async function putInput(scope, market, date, value) {
@@ -62,7 +79,7 @@ async function putInput(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  await c.updateOne({ scope, market, date }, { $set: { ...safeValue, scope, market, date, updatedAt: new Date() } }, { upsert: true });
+  await c.updateOne({ scope, market, date }, { $set: { ...safeValue, scope, market, date, expiresAt: nextMidnightIST(), updatedAt: new Date() } }, { upsert: true });
   return true;
 }
 
@@ -72,7 +89,7 @@ async function importInputIfMissing(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, scope, market, date, createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
+  await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, scope, market, date, expiresAt: nextMidnightIST(), createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
   return true;
 }
 
@@ -205,7 +222,7 @@ async function putTemporary(key, value, date = todayIST()) {
   await c.updateOne({ _id: String(key) }, { $set: { value, expiresAt: nextMidnightIST(date), updatedAt: new Date() } }, { upsert: true });
 }
 
-async function close() { if (client) await client.close(); available = false; db = null; client = null; }
+async function close() { clearTimeout(inputCleanupTimer); if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
