@@ -213,7 +213,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   // Keep the configured Low stop when it already allows enough room. If it is
   // too close, use the entry leg's recent swing low plus a volatility buffer.
   startingStop = Math.min(Number(startingStop), structuralStop);
-  let structureStopContext = { structurePivotLow, minimumStopDistance };
+  let structureStopContext = { plannedStop: startingStop, minimumStopDistance };
   if (startingStop < Number(levels.low)) {
     events.push({ timestamp: times[entryIndex], type: 'STRUCTURAL_STOP_SELECTED', price: entryPrice, stop: startingStop, message: `The configured Low was too close to the fill for a stable stop. Protection is based on the recent option swing low ₹${structurePivotLow.toFixed(2)} minus a volatility buffer ₹${structureBuffer.toFixed(2)}, rounded down to a whole premium point.` });
   }
@@ -301,8 +301,20 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       return result;
     }
     startingTargetIndex = nextTargetIndex < 0 ? levels.targets.length : nextTargetIndex;
+    const lastPassedTargetIndex = levels.targets.findIndex((target, index) => Number(target) <= entryPrice && (index === levels.targets.length - 1 || Number(levels.targets[index + 1]) > entryPrice));
+    if (lastPassedTargetIndex >= 0) {
+      const checkpointStop = Math.floor(Number(levels.targets[lastPassedTargetIndex]) - structureBuffer);
+      startingStop = Math.max(startingStop, checkpointStop);
+      if (entryPrice - startingStop < minimumStopDistance) {
+        result.status = 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT';
+        events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT', price: entryPrice, stop: startingStop, threshold: tradeRisk.marketRiskLimits()[String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 'GOLDM' : 'NIFTY'], message: `Entry is already above T${lastPassedTargetIndex + 1}, but there is not enough room between the entry and a volatility-buffered stop below that checkpoint. No trade was opened with a squeezed stop.` });
+        return result;
+      }
+      structureStopContext.plannedStop = startingStop;
+    }
     const nextObjective = startingTargetIndex < levels.targets.length ? `T${startingTargetIndex + 1} ₹${Number(levels.targets[startingTargetIndex]).toFixed(2)}` : `fixed TP ₹${Number(levels.takeProfit).toFixed(2)}`;
-    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_SETUP_VALIDATED', price: entryPrice, target: startingTargetIndex + 1, stop: startingStop, message: `Setup is valid at ₹${entryPrice.toFixed(2)}: the signal candle closed above High and the ${breakSide} break leg remained fully below Low ₹${levels.low.toFixed(2)}. Targets already at/below entry are treated as consumed; next objective ${nextObjective}. Protection is based on the recent option swing low ₹${structurePivotLow.toFixed(2)} minus a volatility buffer ₹${structureBuffer.toFixed(2)}, rounded down to a whole premium point. Risk-cap validation still applies before entry.` });
+    const stopBasis = lastPassedTargetIndex >= 0 ? `below passed T${lastPassedTargetIndex + 1} ₹${Number(levels.targets[lastPassedTargetIndex]).toFixed(2)}` : `below the recent option swing low ₹${structurePivotLow.toFixed(2)}`;
+    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_SETUP_VALIDATED', price: entryPrice, target: startingTargetIndex + 1, stop: startingStop, message: `Setup is valid at ₹${entryPrice.toFixed(2)}: the signal candle closed above High and the ${breakSide} break leg remained fully below Low ₹${levels.low.toFixed(2)}. Targets already at/below entry are treated as consumed; next objective ${nextObjective}. Protection is set ${stopBasis} with a ₹${structureBuffer.toFixed(2)} volatility cushion, rounded down to a whole premium point. Risk-cap validation still applies before entry.` });
   }
   if (Number(levels.takeProfit) > 0 && entryPrice >= Number(levels.takeProfit)) {
     result.status = 'ENTRY_SKIPPED_TP_PASSED';
@@ -336,9 +348,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (structureStopContext) {
       const remainingDistance = current.entryPrice - riskPlan.stop;
-      if (!riskPlan.thresholdMet || riskPlan.stop >= structureStopContext.structurePivotLow || remainingDistance < structureStopContext.minimumStopDistance) {
+      if (!riskPlan.thresholdMet || riskPlan.stop > structureStopContext.plannedStop + (tickSize / 2) || remainingDistance < structureStopContext.minimumStopDistance) {
         result.status = 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT';
-        events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT', price: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `A stable stop below the recent swing needs more room than the configured ₹${perTradeLimit.toFixed(2)} per-trade risk cap allows. No trade was opened with a squeezed stop; reduce lots or review the risk setting before entering.` });
+        events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_SKIPPED_RISK_STOP_TOO_TIGHT', price: current.entryPrice, stop: riskPlan.stop, risk: riskPlan.estimatedRisk, threshold: perTradeLimit, message: `The volatility-buffered strategy stop is ₹${structureStopContext.plannedStop.toFixed(2)}, but the configured ₹${perTradeLimit.toFixed(2)} per-trade risk cap would require a tighter stop at ₹${riskPlan.stop.toFixed(2)}. No trade was opened with a squeezed stop.` });
         break;
       }
       structureStopContext = null;
