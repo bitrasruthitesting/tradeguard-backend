@@ -12,6 +12,44 @@ const dhanLive = require('./dhanLive');
 
 const router = express.Router();
 let backtestBusy = false;
+const contractSnapshotCache = new Map();
+const contractSnapshotRequests = new Map();
+let contractQuoteQueue = Promise.resolve();
+let lastContractQuoteAt = 0;
+
+function queuedContractQuote(contract) {
+  const request = contractQuoteQueue.then(async () => {
+    const waitMs = Math.max(0, 1100 - (Date.now() - lastContractQuoteAt));
+    if (waitMs) await new Promise(resolve => setTimeout(resolve, waitMs));
+    lastContractQuoteAt = Date.now();
+    return dhan.ltp([contract]);
+  });
+  contractQuoteQueue = request.catch(() => {});
+  return request;
+}
+
+async function getDhanContractSnapshot(underlying) {
+  const cached = contractSnapshotCache.get(underlying);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (contractSnapshotRequests.has(underlying)) return contractSnapshotRequests.get(underlying);
+  const request = (async () => {
+    const pairs = await dhanMaster.pairs(underlying);
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    const activePairs = pairs.filter(pair => pair.expiry >= today);
+    const referenceContract = await dhanMaster.referenceContract(underlying);
+    const quoteResult = await queuedContractQuote(referenceContract);
+    const quote = quoteResult?.data?.[referenceContract.exchangeSegment]?.[referenceContract.securityId]
+      || quoteResult?.[referenceContract.exchangeSegment]?.[referenceContract.securityId];
+    const referencePrice = Number(quote?.last_price ?? quote?.lastPrice ?? quote?.LTP);
+    if (!Number.isFinite(referencePrice) || referencePrice <= 0) throw new Error(`Dhan did not return a valid ${underlying} underlying quote to locate ATM strikes.`);
+    const value = { underlying, expiries: [...new Set(activePairs.map(pair => pair.expiry))], pairs: activePairs, reference: { price: referencePrice, securityId: referenceContract.securityId, exchangeSegment: referenceContract.exchangeSegment }, source: 'Dhan security master and live underlying quote' };
+    contractSnapshotCache.set(underlying, { value, expiresAt: Date.now() + 30000 });
+    return value;
+  })();
+  contractSnapshotRequests.set(underlying, request);
+  try { return await request; }
+  finally { if (contractSnapshotRequests.get(underlying) === request) contractSnapshotRequests.delete(underlying); }
+}
 
 function requireAppDataKey(req, res, next) {
   if (appAuth.isOwnerSession(req, true)) { req.ownerAuthenticated = true; return next(); }
@@ -104,17 +142,13 @@ router.post('/quotes', requireDhanAppKey, async (req, res) => {
 router.get('/contracts', requireAppDataKey, async (req, res) => {
   try {
     const underlying = String(req.query.market || '').toUpperCase();
-    const pairs = await dhanMaster.pairs(underlying);
-    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-    const activePairs = pairs.filter(pair => pair.expiry >= today);
-    const referenceContract = await dhanMaster.referenceContract(underlying);
-    const quoteResult = await dhan.ltp([referenceContract]);
-    const quote = quoteResult?.data?.[referenceContract.exchangeSegment]?.[referenceContract.securityId]
-      || quoteResult?.[referenceContract.exchangeSegment]?.[referenceContract.securityId];
-    const referencePrice = Number(quote?.last_price ?? quote?.lastPrice ?? quote?.LTP);
-    if (!Number.isFinite(referencePrice) || referencePrice <= 0) throw new Error(`Dhan did not return a valid ${underlying} underlying quote to locate ATM strikes.`);
-    res.json({ underlying, expiries: [...new Set(activePairs.map(pair => pair.expiry))], pairs: activePairs, reference: { price: referencePrice, securityId: referenceContract.securityId, exchangeSegment: referenceContract.exchangeSegment }, source: 'Dhan security master and live underlying quote' });
-  } catch (error) { res.status(error.statusCode || 503).json({ error: error.message, code: error.code || 'DHAN_CONTRACTS_ERROR' }); }
+    if (!['NIFTY', 'GOLDM'].includes(underlying)) return res.status(400).json({ error: 'Choose NIFTY or GOLDM.', code: 'INVALID_MARKET' });
+    res.json(await getDhanContractSnapshot(underlying));
+  } catch (error) {
+    const rateLimited = /805|too many requests/i.test(String(error.message || ''));
+    if (rateLimited) res.set('Retry-After', '5');
+    res.status(rateLimited ? 429 : (error.statusCode || 503)).json({ error: rateLimited ? 'Dhan is rate-limiting contract quotes. Wait briefly, then retry; the app will avoid parallel duplicate quote requests.' : error.message, code: rateLimited ? 'DHAN_RATE_LIMITED' : (error.code || 'DHAN_CONTRACTS_ERROR'), retryAfterSeconds: rateLimited ? 5 : undefined });
+  }
 });
 
 router.get('/live-plan', requireAppDataKey, (_req, res) => res.json(dhanLive.status()));
