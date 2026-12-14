@@ -7,7 +7,8 @@ const dhan = require('./dhanApi');
 const master = require('./dhanInstrumentMaster');
 const paper = require('./paperTrading');
 const risk = require('./tradeRisk');
-const history = require('./livePlanHistory');
+// Keep Dhan live strategy events separate from the legacy SAHI monitor history.
+const history = require('./dhanPlanHistory');
 
 const file = path.join(__dirname, '..', 'data', 'dhan-live-plan.json');
 const IST = 'Asia/Kolkata';

@@ -30,6 +30,7 @@ async function initialize() {
     db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_timelines').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    db.collection('dhan_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('temporary_data').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('paper_runs').createIndex({ createdAt: -1 }),
     db.collection('nifty_order_ledger').createIndex({ orderId: 1 }, { unique: true }),
@@ -132,6 +133,23 @@ async function getPlanHistory(market, date = todayIST()) {
   return found?.events || [];
 }
 
+async function appendDhanPlanHistory(market, item) {
+  const c = collection('dhan_plan_history');
+  if (!c) return;
+  const date = todayIST();
+  await c.updateOne({ _id: `${market}:${date}` }, {
+    $set: { market, date, expiresAt: nextMidnightIST(date) },
+    $push: { events: { $each: [item], $slice: -500 } }
+  }, { upsert: true });
+}
+
+async function getDhanPlanHistory(market, date = todayIST()) {
+  const c = collection('dhan_plan_history');
+  if (!c) return [];
+  const found = await c.findOne({ _id: `${market}:${date}` }, { projection: { events: 1 } });
+  return found?.events || [];
+}
+
 async function savePaperRun(run) {
   const c = collection('paper_runs');
   if (!c) return;
@@ -226,6 +244,6 @@ async function close() { clearTimeout(inputCleanupTimer); if (client) await clie
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
-  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, saveNiftyOrderRealizedPnl,
+  appendPlanHistory, getPlanHistory, appendDhanPlanHistory, getDhanPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, saveNiftyOrderRealizedPnl,
   loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
 };

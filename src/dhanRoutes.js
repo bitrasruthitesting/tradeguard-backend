@@ -171,7 +171,7 @@ router.post('/strategy/backtest', requireAppDataKey, async (req, res) => {
   if (backtestBusy) return res.status(429).json({ error: 'A Dhan strategy backtest is already running. Wait for it to finish.', code: 'BACKTEST_ALREADY_RUNNING' });
   backtestBusy = true;
   try {
-    if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI historical-data credentials to replay the selected expired option contracts.' });
+    if (!sahi.configured()) return res.status(503).json({ error: 'Archived historical option-candle data is not configured on the backend for expired-contract replay.' });
     const input = paperTrading.validate(req.body || {});
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     if (input.date > today) return res.status(400).json({ error: 'A backtest date cannot be in the future.' });
@@ -183,13 +183,13 @@ router.post('/strategy/backtest', requireAppDataKey, async (req, res) => {
       sahi.candles(pair.ce.id, '5m', from, to, true),
       sahi.candles(pair.pe.id, '5m', from, to, true)
     ]);
-    if (!ceCandles.some(candle => Number(candle[5]) > 0) || !peCandles.some(candle => Number(candle[5]) > 0)) throw new Error(`No archived SAHI 5-minute candles were found for both selected ${input.underlying} option legs on ${input.date}.`);
+    if (!ceCandles.some(candle => Number(candle[5]) > 0) || !peCandles.some(candle => Number(candle[5]) > 0)) throw new Error(`No archived 5-minute option candles were found for both selected ${input.underlying} legs on ${input.date}.`);
     const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     run.mode = 'DHAN_STRATEGY_BACKTEST';
     run.levels.takeProfit = input.takeProfit ?? null;
     paperTrading.saveRun(run);
-    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'Archived SAHI candles; Dhan broker orders are not involved in replay.' });
-  } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? error.statusCode : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }
+    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'Archived option candles; broker orders are not used in replay.' });
+  } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? error.statusCode : 400).json({ error: String(error.message || 'Backtest failed.').replace(/\bSAHI\b/gi, 'historical data service'), ...(error.code ? { code: error.code } : {}) }); }
   finally { backtestBusy = false; }
 });
 

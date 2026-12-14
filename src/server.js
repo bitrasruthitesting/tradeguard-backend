@@ -1,4 +1,7 @@
 require('dotenv').config();
+// Live order polling and execution are Dhan-only. Keep SAHI available solely
+// as an archived candle source for backtests; never start its legacy live workers.
+process.env.SAHI_POLLING_ENABLED = 'false';
 const express = require('express');
 const cors = require('cors');
 const sahi = require('./sahi');
@@ -12,6 +15,7 @@ const liveGoldm = require('./liveGoldm');
 const mongoStore = require('./mongoStore');
 const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
+const dhanPlanHistory = require('./dhanPlanHistory');
 const dhanApi = require('./dhanApi');
 const dhanRoutes = require('./dhanRoutes');
 const appAuth = require('./appAuth');
@@ -699,7 +703,7 @@ async function start() {
   const mongoConnected = await mongoStore.initialize();
   if (process.env.MONGODB_URI && !mongoConnected) throw new Error('MongoDB was configured but could not be initialized.');
   if (mongoConnected) {
-    await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo()]);
+    await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo(), dhanPlanHistory.initializeMongo()]);
   }
   app.listen(port, host, () => {
     console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`);
