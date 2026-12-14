@@ -1,7 +1,7 @@
 'use strict';
 
 const URL = 'https://images.dhan.co/api-data/api-scrip-master.csv';
-let cache = { loadedAt: 0, rows: [], pending: null };
+let cache = { loadedAt: 0, rows: [], futures: [], pending: null };
 
 function parseCsv(text) {
   const rows = []; let row = []; let field = ''; let quoted = false;
@@ -59,15 +59,39 @@ function parseMaster(text) {
   return contracts;
 }
 
+function parseReferenceContracts(text) {
+  const rows = parseCsv(text);
+  const headers = (rows.shift() || []).map(value => value.trim().toUpperCase());
+  const idx = (...names) => names.map(name => headers.indexOf(name)).find(value => value >= 0) ?? -1;
+  const col = { id: idx('SEM_SMST_SECURITY_ID'), exchange: idx('SEM_EXM_EXCH_ID'), segment: idx('SEM_SEGMENT'), kind: idx('SEM_INSTRUMENT_NAME'), symbol: idx('SEM_TRADING_SYMBOL'), custom: idx('SEM_CUSTOM_SYMBOL'), expiry: idx('SEM_EXPIRY_DATE') };
+  if ([col.id, col.exchange, col.segment, col.kind, col.expiry].some(value => value < 0)) return [];
+  const references = [];
+  for (const row of rows) {
+    const get = key => col[key] < 0 ? '' : String(row[col[key]] || '').trim();
+    const name = `${get('symbol')} ${get('custom')}`.toUpperCase();
+    const exchange = get('exchange').toUpperCase(); const segment = get('segment').toUpperCase(); const kind = get('kind').toUpperCase();
+    const securityId = get('id'); const expiry = isoDate(get('expiry'));
+    if (!/^\d+$/.test(securityId)) continue;
+    if (exchange === 'NSE' && segment === 'I' && name.includes('NIFTY') && (name.includes('50') || get('symbol').toUpperCase() === 'NIFTY')) {
+      references.push({ underlying: 'NIFTY', securityId, exchangeSegment: 'IDX_I', expiry: '' });
+    }
+    if (exchange === 'MCX' && kind === 'FUTCOM' && name.includes('GOLDM') && expiry) {
+      references.push({ underlying: 'GOLDM', securityId, expiry, exchangeSegment: 'MCX_COMM' });
+    }
+  }
+  return references.sort((a, b) => a.expiry.localeCompare(b.expiry));
+}
+
 async function load(force = false) {
   if (!force && cache.rows.length && Date.now() - cache.loadedAt < 6 * 60 * 60 * 1000) return cache.rows;
   if (cache.pending) return cache.pending;
   cache.pending = (async () => {
     const response = await fetch(URL, { signal: AbortSignal.timeout(15000) });
     if (!response.ok) throw new Error(`Dhan security master returned HTTP ${response.status}.`);
-    const rows = parseMaster(await response.text());
+    const text = await response.text();
+    const rows = parseMaster(text);
     if (!rows.length) throw new Error('Dhan security master contains no supported NIFTY/GOLDM option contracts.');
-    cache = { loadedAt: Date.now(), rows, pending: null };
+    cache = { loadedAt: Date.now(), rows, futures: parseReferenceContracts(text), pending: null };
     return rows;
   })();
   try { return await cache.pending; } finally { cache.pending = null; }
@@ -87,4 +111,14 @@ async function pairs(underlying) {
   return [...groups.values()].filter(pair => pair.CE && pair.PE).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
 }
 
-module.exports = { load, pairs, parseMaster };
+async function referenceContract(underlying) {
+  const market = String(underlying || '').toUpperCase();
+  if (!['NIFTY', 'GOLDM'].includes(market)) throw new Error('Choose NIFTY or GOLDM.');
+  await load();
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+  const reference = market === 'NIFTY' ? cache.futures.find(item => item.underlying === 'NIFTY') : cache.futures.find(item => item.underlying === 'GOLDM' && item.expiry >= today);
+  if (!reference) throw new Error(`Could not find an active ${market} underlying in the Dhan security master to locate ATM.`);
+  return { securityId: reference.securityId, exchangeSegment: reference.exchangeSegment };
+}
+
+module.exports = { load, pairs, parseMaster, referenceContract };
