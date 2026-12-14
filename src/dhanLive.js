@@ -14,6 +14,16 @@ const IST = 'Asia/Kolkata';
 const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const marketName = market => String(market).replace(/^DHAN_/, '').toUpperCase();
 const markets = ['NIFTY', 'GOLDM'];
+const closedMarketChecks = { NIFTY: 0, GOLDM: 0 };
+const marketClock = (at = Date.now()) => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
+function orderWindow(market, at = Date.now()) {
+  const clock = marketClock(at);
+  if (clock.weekday === 'Sat' || clock.weekday === 'Sun') return { open: false, label: String(market).toUpperCase() === 'GOLDM' ? '11:30 pm' : '3:30 pm' };
+  const minute = Number(clock.hour) * 60 + Number(clock.minute);
+  const start = String(market).toUpperCase() === 'GOLDM' ? 9 * 60 : 9 * 60 + 15;
+  const close = String(market).toUpperCase() === 'GOLDM' ? 23 * 60 + 30 : 15 * 60 + 30;
+  return { open: minute >= start && minute < close, label: String(market).toUpperCase() === 'GOLDM' ? '11:30 pm' : '3:30 pm' };
+}
 let plans = { NIFTY: null, GOLDM: null };
 // The monitor processes plans sequentially through this context pointer. All
 // mutating API actions are rejected while a monitor tick is in progress.
@@ -141,6 +151,7 @@ async function candlePair() {
 }
 
 async function sendEntry(run, entry, liveQuote) {
+  if (!orderWindow(plan.public.underlying).open) { setState('ENTRY_CUTOFF', `${plan.public.underlying} order placement is closed for today. No Dhan order was sent.`); return; }
   const timestamp = Number(entry.timestamp || 0);
   if (timestamp <= plan.lastEntryHandledAt) return;
   plan.lastEntryHandledAt = timestamp; persist();
@@ -165,6 +176,7 @@ async function sendEntry(run, entry, liveQuote) {
   if (positionQty(positions, contract.securityId) !== 0 || (Array.isArray(superOrders) && superOrders.some(row => String(row.securityId) === contract.securityId && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))))) {
     setState('BROKER_STATE_BLOCKED', 'Dhan reports an existing position or active order for this option. The strategy paused without placing a duplicate.'); return;
   }
+  if (!orderWindow(plan.public.underlying).open) { setState('ENTRY_CUTOFF', `${plan.public.underlying} order placement closed while broker state was being checked. No Dhan order was sent.`); return; }
   plan.pendingCorrelationId = `TG${plan.public.underlying}${timestamp}`.slice(0, 30); persist();
   const response = await dhan.placeSuperOrder({ correlationId: plan.pendingCorrelationId, transactionType: 'BUY', exchangeSegment: plan.pair.exchangeSegment, productType: 'INTRADAY', orderType: 'LIMIT', securityId: contract.securityId, quantity: plan.public.quantity, price: entryPrice, targetPrice: plan.public.takeProfit, stopLossPrice: stopPlan.stop, trailingJump: 0 });
   plan.activeOrderId = String(response.orderId || response.order_id || '');
@@ -244,6 +256,11 @@ async function tickPlan() {
   if (!plan || plan.paused || !liveEnabled()) return;
   try {
     if (plan.public.date !== todayIST()) { plan.paused = true; setState('PLAN_DATE_EXPIRED', 'The armed Dhan plan is from a previous IST trading day. It was paused; reconcile broker orders before arming a new day.'); return; }
+    const window = orderWindow(plan.public.underlying);
+    if (!window.open) {
+      await reconcileOutsideOrderWindow(window);
+      return;
+    }
     const [candles, quoteData] = await Promise.all([candlePair(), dhan.quotes([{ exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.CE.securityId }, { exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.PE.securityId }])]);
     const now = Date.now();
     const ce = candles.ce.filter(c => c[0] + 5 * 60_000 <= now); const pe = candles.pe.filter(c => c[0] + 5 * 60_000 <= now);
@@ -271,6 +288,61 @@ async function tickPlan() {
   } catch (error) {
     if (plan) { plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
   }
+}
+
+async function reconcileOutsideOrderWindow(window) {
+  const market = plan.public.underlying;
+  const now = Date.now();
+  if (!plan.activeOrderId && !plan.pendingCorrelationId) {
+    if (plan.state !== 'MARKET_CLOSED') setState('MARKET_CLOSED', `${market} order window is closed. Dhan quote and candle polling is paused until the next session; no new order can be placed after ${window.label} IST.`);
+    return;
+  }
+  if (now - Number(closedMarketChecks[market] || 0) < 60_000) return;
+  closedMarketChecks[market] = now;
+  if (!plan.activeOrderId && plan.pendingCorrelationId) {
+    const orders = await dhan.superOrders();
+    const found = (Array.isArray(orders) ? orders : []).find(row => String(row.correlationId ?? row.correlation_id ?? '') === String(plan.pendingCorrelationId));
+    if (found?.orderId || found?.order_id) {
+      plan.activeOrderId = String(found.orderId ?? found.order_id);
+      plan.pendingCorrelationId = null;
+      setState('ORDER_RECONCILED_AFTER_CLOSE', `Dhan confirmed order ${plan.activeOrderId} after ${market} order hours. Broker order and position checks will continue at a reduced rate.`);
+    } else if (plan.state !== 'EXECUTION_UNCERTAIN') {
+      plan.paused = true;
+      setState('EXECUTION_UNCERTAIN', `The ${market} order submission is still unresolved after market close. The strategy is paused; reconcile the Dhan order book manually. No retry was made.`);
+    }
+    return;
+  }
+  const [orders, positions] = await Promise.all([dhan.superOrders(), dhan.positions()]);
+  const row = orderRow(orders, plan.activeOrderId);
+  if (!row) {
+    plan.paused = true;
+    setState('ORDER_UNRESOLVED', `Dhan did not return order ${plan.activeOrderId} during after-hours reconciliation. The plan is paused; check the broker before resuming.`);
+    return;
+  }
+  const position = positionQty(positions, row.securityId ?? row.security_id);
+  const entryPending = ['PENDING', 'TRANSIT', 'PART_TRADED'].includes(orderStatus(row)) || ['PENDING', 'TRANSIT', 'PART_TRADED'].includes(legStatus(row, 'ENTRY_LEG'));
+  if (position === 0 && entryPending) {
+    await dhan.cancelSuperOrderLeg(plan.activeOrderId, 'ENTRY_LEG');
+    const afterCancel = orderRow(await dhan.superOrders(), plan.activeOrderId);
+    if (!afterCancel || !['CANCELLED', 'REJECTED', 'EXPIRED'].includes(orderStatus(afterCancel)) && !['CANCELLED', 'REJECTED', 'EXPIRED'].includes(legStatus(afterCancel, 'ENTRY_LEG'))) {
+      plan.paused = true;
+      setState('ENTRY_CANCEL_UNCONFIRMED', `Dhan has not confirmed cancellation of the pending ${market} entry after ${window.label}. The plan is paused; verify the broker order manually.`);
+      return;
+    }
+    plan.activeOrderId = null; plan.activeEntryAt = 0; plan.currentStop = null; plan.updatedAt = Date.now(); persist();
+    setState('ENTRY_CANCELLED_AFTER_CLOSE', `The unfilled ${market} entry was cancelled after ${window.label} IST. Broker confirmed the cancellation; quote and candle polling is paused.`);
+    return;
+  }
+  if (position === 0 && ['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))) {
+    plan.lastEvent = { type: 'DHAN_ORDER_CLOSED', at: now, orderId: plan.activeOrderId, status: orderStatus(row) };
+    plan.activeOrderId = null; plan.activeEntryAt = 0; plan.currentStop = null; plan.updatedAt = now; persist();
+    setState('POSITION_CLOSED', `Dhan confirms the ${market} Super Order is ${orderStatus(row)} and no position is open. Market polling remains paused until the next session.`);
+    return;
+  }
+  const nextState = position === 0 ? 'MARKET_CLOSED_ORDER_MONITORING' : 'MARKET_CLOSED_POSITION_PROTECTED';
+  if (plan.state !== nextState) setState(nextState, position === 0
+    ? `${market} is closed for new orders. Dhan order ${plan.activeOrderId} remains under reduced-rate broker reconciliation.`
+    : `${market} is closed for strategy updates. Dhan confirms ${position} units open with broker-side TP ₹${plan.public.takeProfit} and SL ₹${Number(plan.currentStop || 0)}; only broker order/position reconciliation continues every 60 seconds.`);
 }
 
 async function tick() {
