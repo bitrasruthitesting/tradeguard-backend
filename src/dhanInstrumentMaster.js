@@ -52,8 +52,10 @@ function parseMaster(text) {
     const underlying = name.includes('GOLDM') ? 'GOLDM' : name.includes('NIFTY') ? 'NIFTY' : '';
     if (!underlying || (underlying === 'NIFTY' && exchange !== 'NSE') || (underlying === 'GOLDM' && exchange !== 'MCX')) continue;
     const id = get('id'); const expiry = isoDate(get('expiry')); const strike = Number(get('strike'));
-    const lotSize = Number(get('lot')); const tickSize = Number(get('tick'));
-    if (!/^\d+$/.test(id) || !expiry || !(strike > 0 && Number.isInteger(lotSize) && lotSize > 0 && tickSize > 0)) continue;
+    const lotSize = Number(get('lot')); const tickSizePaise = Number(get('tick'));
+    if (!/^\d+$/.test(id) || !expiry || !(strike > 0 && Number.isInteger(lotSize) && lotSize > 0 && tickSizePaise > 0)) continue;
+    // Dhan SEM_TICK_SIZE is expressed in paise (e.g. 50 means ₹0.50).
+    const tickSize = tickSizePaise / 100;
     contracts.push({ underlying, instrument: kind, exchangeSegment: underlying === 'NIFTY' ? 'NSE_FNO' : 'MCX_COMM', securityId: id, symbol: symbol || custom, expiry, strike, optionType: ['CE', 'CALL'].includes(optionType) ? 'CE' : 'PE', lotSize, tickSize });
   }
   return contracts;
