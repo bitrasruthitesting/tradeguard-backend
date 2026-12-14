@@ -9,6 +9,7 @@ const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
 const dhanMaster = require('./dhanInstrumentMaster');
 const dhanLive = require('./dhanLive');
+const livePlanHistory = require('./livePlanHistory');
 
 const router = express.Router();
 let backtestBusy = false;
@@ -70,15 +71,20 @@ function requireDhanAppKey(req, res, next) {
 }
 
 router.get('/status', requireAppDataKey, async (_req, res) => {
+  const startedAt = Date.now();
   const result = dhan.status();
   const live = dhanLive.status();
-  if (!result.configured) return res.json({ ...result, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
+  if (!result.configured) return res.json({ ...result, liveOrdersEnabled: live.enabled, livePlan: live, livePlans: live.livePlans, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
   try {
     const profile = await dhan.profile();
     const clientIdMatches = String(profile?.dhanClientId || '') === dhan.credentials().clientId;
-    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches, liveOrdersEnabled: live.enabled, liveOrderWritesImplemented: true, liveReady: Boolean(live.enabled && live.armed && clientIdMatches), livePlan: live, message: !clientIdMatches ? 'Connected Dhan profile does not match the configured client ID.' : live.enabled ? (live.armed ? 'Dhan strategy plan is armed and monitoring broker state.' : 'Dhan order path is implemented. Configure the VPS live gates and arm a market-specific plan to enable it.') : 'Dhan account is connected. Live order placement is locked by the VPS gates; no order can be sent.' });
+    for (const market of ['NIFTY', 'GOLDM']) livePlanHistory.append(market, 'API_STATUS_OK', `Dhan profile API call succeeded at ${new Date().toISOString()} (${Date.now() - startedAt} ms).`);
+    const currentLive = dhanLive.status();
+    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches, liveOrdersEnabled: live.enabled, liveOrderWritesImplemented: true, liveReady: Boolean(live.enabled && live.armed && clientIdMatches), livePlan: currentLive, livePlans: currentLive.livePlans, message: !clientIdMatches ? 'Connected Dhan profile does not match the configured client ID.' : live.enabled ? (live.armed ? 'Dhan strategy plan(s) are armed and monitoring broker state.' : 'Dhan order path is implemented. Configure the VPS live gates and arm a market-specific plan to enable it.') : 'Dhan account is connected. Live order placement is locked by the VPS gates; no order can be sent.' });
   } catch (error) {
-    res.status(error.statusCode || 502).json({ ...result, error: error.message, code: error.code || 'DHAN_API_ERROR' });
+    for (const market of ['NIFTY', 'GOLDM']) livePlanHistory.append(market, 'API_STATUS_FAILED', `Dhan profile/status API call failed at ${new Date().toISOString()}: ${error.message}`);
+    const currentLive = dhanLive.status();
+    res.status(error.statusCode || 502).json({ ...result, livePlan: currentLive, livePlans: currentLive.livePlans, error: error.message, code: error.code || 'DHAN_API_ERROR' });
   }
 });
 
@@ -100,8 +106,14 @@ router.get('/super-orders', requireDhanAppKey, async (_req, res) => {
 router.get('/account-snapshot', requireDhanAppKey, async (_req, res) => {
   try {
     const [orders, positions, superOrders] = await Promise.all([dhan.orders(), dhan.positions(), dhan.superOrders()]);
-    res.json({ orders, positions, superOrders, polledAt: Date.now(), source: 'Dhan API' });
-  } catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code || 'DHAN_ACCOUNT_POLL_ERROR' }); }
+    const apiAt = new Date().toISOString();
+    for (const market of ['NIFTY', 'GOLDM']) {
+      livePlanHistory.append(market, 'API_ORDERS_OK', `Dhan orders API succeeded at ${apiAt}: ${orders?.length || 0} records.`);
+      livePlanHistory.append(market, 'API_POSITIONS_OK', `Dhan positions API succeeded at ${apiAt}: ${positions?.length || 0} records.`);
+      livePlanHistory.append(market, 'API_SUPER_ORDERS_OK', `Dhan Super Orders API succeeded at ${apiAt}: ${superOrders?.length || 0} records.`);
+    }
+    res.json({ orders, positions, superOrders, livePlans: dhanLive.status().livePlans, polledAt: Date.now(), source: 'Dhan API' });
+  } catch (error) { for (const market of ['NIFTY', 'GOLDM']) livePlanHistory.append(market, 'API_ACCOUNT_POLL_FAILED', `Dhan account API poll failed at ${new Date().toISOString()}: ${error.message}`); res.status(error.statusCode || 502).json({ error: error.message, code: error.code || 'DHAN_ACCOUNT_POLL_ERROR' }); }
 });
 
 router.get('/trade-history/:from/:to/:page?', requireDhanAppKey, async (req, res) => {
@@ -157,11 +169,11 @@ router.post('/live-plan/arm', requireAppDataKey, async (req, res) => {
   catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message, livePlan: dhanLive.status() }); }
 });
 router.post('/live-plan/disarm', requireAppDataKey, async (req, res) => {
-  try { res.json(await dhanLive.disarm(req.get('X-Dhan-Live-Order-Key'))); }
+  try { res.json(await dhanLive.disarm(req.get('X-Dhan-Live-Order-Key'), req.body?.underlying)); }
   catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message }); }
 });
 router.post('/live-plan/resume', requireAppDataKey, async (req, res) => {
-  try { res.json(await dhanLive.resume(req.get('X-Dhan-Live-Order-Key'))); }
+  try { res.json(await dhanLive.resume(req.get('X-Dhan-Live-Order-Key'), req.body?.underlying)); }
   catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message }); }
 });
 

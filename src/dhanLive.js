@@ -12,21 +12,30 @@ const history = require('./livePlanHistory');
 const file = path.join(__dirname, '..', 'data', 'dhan-live-plan.json');
 const IST = 'Asia/Kolkata';
 const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
-const marketName = market => `DHAN_${market}`;
-let plan = null; let busy = false;
+const marketName = market => String(market).replace(/^DHAN_/, '').toUpperCase();
+const markets = ['NIFTY', 'GOLDM'];
+let plans = { NIFTY: null, GOLDM: null };
+// The monitor processes plans sequentially through this context pointer. All
+// mutating API actions are rejected while a monitor tick is in progress.
+let plan = null; let busy = false; let armBusy = false; let actionBusy = false;
 let latest = { state: 'DISARMED', message: 'No Dhan live plan is armed.' };
-try { const saved = JSON.parse(fs.readFileSync(file, 'utf8')); if (saved?.public && saved?.pair) plan = saved; } catch {}
+try {
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (saved?.plans) plans = { ...plans, ...saved.plans };
+  else if (saved?.public && saved?.pair) plans[saved.public.underlying] = saved; // migrate single-plan file
+} catch {}
 
 function persist() {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(plan));
+  if (plan?.public) plans[plan.public.underlying] = plan;
+  fs.writeFileSync(temp, JSON.stringify({ plans }));
   fs.renameSync(temp, file);
 }
 function setState(state, message, details = {}) {
   latest = { state, message, updatedAt: Date.now(), ...details };
-  if (plan) { plan.state = state; plan.message = message; try { persist(); } catch {} }
-  history.append(plan ? marketName(plan.public.underlying) : 'DHAN_NIFTY', state, message, details);
+  if (plan) { plan.state = state; plan.message = message; plans[plan.public.underlying] = plan; try { persist(); } catch {} }
+  history.append(plan ? marketName(plan.public.underlying) : 'NIFTY', state, message, details);
 }
 function keyMatches(value) {
   const expected = Buffer.from(String(process.env.DHAN_LIVE_ARM_KEY || '').trim());
@@ -36,10 +45,20 @@ function keyMatches(value) {
 function liveEnabled() {
   return process.env.DHAN_LIVE_ORDERS_ENABLED === 'true' && process.env.DHAN_LIVE_CONFIRMATION === 'true' && Boolean(String(process.env.DHAN_LIVE_ARM_KEY || '').trim()) && dhan.status().configured;
 }
+function publicPlan(value, market = value?.public?.underlying || 'NIFTY') {
+  if (!value) return { enabled: liveEnabled(), armed: false, state: 'DISARMED', message: 'No Dhan plan is armed for this market.', plan: null, history: history.get(market) };
+  return { enabled: liveEnabled(), armed: true, state: value.state, message: value.message,
+    plan: { ...value.public, activeOrderId: value.activeOrderId, activeEntryAt: value.activeEntryAt, currentStop: value.currentStop, nextTargetIndex: value.nextTargetIndex, lastEvent: value.lastEvent, paused: Boolean(value.paused), armedAt: value.armedAt, updatedAt: value.updatedAt },
+    history: history.get(marketName(market)) };
+}
 function status() {
-  return { enabled: liveEnabled(), armed: Boolean(plan), state: plan?.state || latest.state, message: plan?.message || latest.message,
-    plan: plan ? { ...plan.public, activeOrderId: plan.activeOrderId, activeEntryAt: plan.activeEntryAt, currentStop: plan.currentStop, nextTargetIndex: plan.nextTargetIndex, lastEvent: plan.lastEvent, paused: Boolean(plan.paused), armedAt: plan.armedAt, updatedAt: plan.updatedAt } : null,
-    history: history.get('DHAN_NIFTY').concat(history.get('DHAN_GOLDM')).sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).slice(-100) };
+  const livePlans = Object.fromEntries(markets.map(market => [market, publicPlan(plans[market], market)]));
+  const armedPlans = markets.map(market => plans[market]).filter(Boolean);
+  const primary = armedPlans.at(-1) || null;
+  const summary = publicPlan(primary);
+  return { ...summary, armed: armedPlans.length > 0, livePlans,
+    state: primary?.state || latest.state, message: primary?.message || latest.message,
+    history: history.get('NIFTY').concat(history.get('GOLDM')).sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).slice(-100) };
 }
 function series(raw) {
   const data = raw?.data || raw || {};
@@ -73,11 +92,13 @@ function latestExit(run, after) {
   return (run.events || []).filter(event => Number(event.timestamp || 0) >= Number(after || 0) && ['OPPOSITE_LEG_REVERSAL_EXIT', 'TARGET_REJECTION_EXIT', 'TRAIL_EXIT', 'PER_TRADE_RISK_EXIT', 'STOP_EXIT', 'FIXED_TAKE_PROFIT_EXIT', 'SESSION_EXIT'].includes(event.type)).at(-1) || null;
 }
 
-async function arm(input, key) {
+async function armUnsafe(input, key) {
+  if (busy) throw Object.assign(new Error('The Dhan monitor is reconciling the other live plan. Retry arming in a few seconds.'), { status: 409 });
   if (!liveEnabled()) throw new Error('Dhan live order execution is locked. Verify DHAN_LIVE_ORDERS_ENABLED, DHAN_LIVE_CONFIRMATION, Dhan credentials and DHAN_LIVE_ARM_KEY on the VPS first.');
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
-  if (plan) throw new Error('A Dhan live plan is already armed. Disarm it after the selected contract is flat.');
   const market = String(input.underlying || '').toUpperCase();
+  if (!markets.includes(market)) throw new Error('Choose NIFTY or GOLDM before arming a Dhan live plan.');
+  if (plans[market]) throw new Error(`A Dhan ${market} plan is already armed. Manage that market’s plan before replacing it.`);
   const date = todayIST();
   const levels = paper.validate({ ...input, date, underlying: market });
   if (!Number.isFinite(levels.takeProfit) || levels.takeProfit <= levels.high) throw new Error('Enter a separate fixed TP price above High before arming a Dhan live plan.');
@@ -98,8 +119,16 @@ async function arm(input, key) {
   const busyOrder = (Array.isArray(superOrders) ? superOrders : []).find(row => ids.includes(String(row.securityId)) && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row)));
   if (busyOrder) throw new Error(`Dhan has an active Super Order ${busyOrder.orderId}. Reconcile it before arming; no duplicate order was placed.`);
   plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels: { ...levels, lots: 1 }, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
+  plans[market] = plan;
   setState('ARMED_WAITING_SIGNAL', 'Dhan plan armed. Waiting for the shared strategy to confirm a completed 5-minute setup; no order has been sent.');
   return status();
+}
+
+async function arm(input, key) {
+  if (busy || armBusy || actionBusy) throw Object.assign(new Error('The Dhan monitor or another plan action is in progress. Retry in a few seconds.'), { status: 409 });
+  armBusy = true;
+  try { return await armUnsafe(input, key); }
+  finally { armBusy = false; }
 }
 
 async function candlePair() {
@@ -211,12 +240,15 @@ async function manageOrder(run) {
   return true;
 }
 
-async function tick() {
-  if (busy || !plan || plan.paused || !liveEnabled()) return;
-  busy = true;
+async function tickPlan() {
+  if (!plan || plan.paused || !liveEnabled()) return;
   try {
     if (plan.public.date !== todayIST()) { plan.paused = true; setState('PLAN_DATE_EXPIRED', 'The armed Dhan plan is from a previous IST trading day. It was paused; reconcile broker orders before arming a new day.'); return; }
     const [candles, quoteData] = await Promise.all([candlePair(), dhan.quotes([{ exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.CE.securityId }, { exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.PE.securityId }])]);
+    const apiAt = new Date().toISOString();
+    history.append(marketName(plan.public.underlying), 'API_HISTORICAL_CE_OK', `Dhan historicalCandles(CE) succeeded at ${apiAt}.`);
+    history.append(marketName(plan.public.underlying), 'API_HISTORICAL_PE_OK', `Dhan historicalCandles(PE) succeeded at ${apiAt}.`);
+    history.append(marketName(plan.public.underlying), 'API_QUOTES_OK', `Dhan quotes(CE,PE) succeeded at ${apiAt}.`);
     const now = Date.now();
     const ce = candles.ce.filter(c => c[0] + 5 * 60_000 <= now); const pe = candles.pe.filter(c => c[0] + 5 * 60_000 <= now);
     const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t));
@@ -241,12 +273,32 @@ async function tick() {
     if (ltp > Number(entry.price)) { setState('ENTRY_PRICE_NOT_AVAILABLE', `Current ${side} quote ₹${ltp.toFixed(2)} is above strategy limit ₹${Number(entry.price).toFixed(2)}. No chase order was sent; waiting for an eligible price/signal.`); return; }
     await sendEntry(run, entry, ltp);
   } catch (error) {
-    if (plan) { plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
-  } finally { busy = false; }
+    if (plan) { history.append(marketName(plan.public.underlying), 'API_POLL_FAILED', `Dhan live API poll failed: ${error.message}`, { lastEvent: { at: Date.now(), apiCall: 'live strategy poll' } }); plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
+  }
 }
 
-async function disarm(key) {
+async function tick() {
+  if (busy || armBusy || actionBusy || !markets.some(market => plans[market]) || !liveEnabled()) return;
+  busy = true;
+  const previous = plan;
+  try {
+    for (const market of markets) {
+      plan = plans[market];
+      if (!plan || plan.paused) continue;
+      await tickPlan();
+    }
+  } finally {
+    plan = previous;
+    busy = false;
+  }
+}
+
+async function disarmUnsafe(key, marketInput) {
+  if (busy || armBusy) throw Object.assign(new Error('The Dhan monitor is reconciling a live plan. Retry disarming in a few seconds.'), { status: 409 });
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
+  const market = String(marketInput || '').toUpperCase();
+  if (!markets.includes(market) || !plans[market]) throw new Error('No armed Dhan plan was found for the selected market.');
+  plan = plans[market];
   if (plan?.activeOrderId) {
     const [positions, orders] = await Promise.all([dhan.positions(), dhan.superOrders()]);
     const row = orderRow(orders, plan.activeOrderId);
@@ -261,14 +313,26 @@ async function disarm(key) {
     if (!row) throw new Error('Dhan cannot confirm the saved Super Order. The plan remains armed until the order is reconciled.');
   }
   if (plan?.pendingCorrelationId && !plan.activeOrderId) throw new Error('A Dhan order submission is unresolved. Check the Dhan order book before disarming to avoid orphaning a live order.');
-  plan = null; try { fs.rmSync(file, { force: true }); } catch {}
+  history.append(market, 'DISARMED', 'Dhan plan disarmed after broker reconciliation; no Dhan position remains open.');
+  plans[market] = null; plan = null;
+  try { persist(); } catch {}
   latest = { state: 'DISARMED', message: 'Dhan plan disarmed; no Dhan position remains open.' };
   return status();
 }
 
-async function resume(key) {
+async function disarm(key, marketInput) {
+  if (busy || armBusy || actionBusy) throw Object.assign(new Error('The Dhan monitor or another plan action is in progress. Retry in a few seconds.'), { status: 409 });
+  actionBusy = true;
+  try { return await disarmUnsafe(key, marketInput); }
+  finally { actionBusy = false; }
+}
+
+async function resumeUnsafe(key, marketInput) {
+  if (busy || armBusy) throw Object.assign(new Error('The Dhan monitor is reconciling a live plan. Retry resuming in a few seconds.'), { status: 409 });
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
-  if (!plan) throw new Error('There is no persisted Dhan plan to resume.');
+  const market = String(marketInput || '').toUpperCase();
+  if (!markets.includes(market) || !plans[market]) throw new Error('There is no persisted Dhan plan for the selected market to resume.');
+  plan = plans[market];
   if (!liveEnabled()) throw new Error('Dhan live order execution remains locked by the VPS live gates.');
   if (plan.pendingCorrelationId && !plan.activeOrderId) {
     const orders = await dhan.superOrders();
@@ -291,6 +355,13 @@ async function resume(key) {
   plan.lastEntryHandledAt = Math.max(Number(plan.lastEntryHandledAt || 0), lastClosedCandle);
   setState('RESUMED_WAITING_SIGNAL', 'Dhan plan resumed after broker reconciliation. It will wait for a newly completed signal; no old signal will be replayed.');
   return status();
+}
+
+async function resume(key, marketInput) {
+  if (busy || armBusy || actionBusy) throw Object.assign(new Error('The Dhan monitor or another plan action is in progress. Retry in a few seconds.'), { status: 409 });
+  actionBusy = true;
+  try { return await resumeUnsafe(key, marketInput); }
+  finally { actionBusy = false; }
 }
 
 setInterval(tick, Math.max(15000, Number(process.env.DHAN_LIVE_MONITOR_INTERVAL_MS || 30000))).unref?.();
