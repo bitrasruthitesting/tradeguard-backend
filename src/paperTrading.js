@@ -38,12 +38,14 @@ function validate(input) {
   const lotSize = Number(input.lotSize);
   const high = Number(input.high);
   const low = Number(input.low);
+  const takeProfit = input.takeProfit == null || input.takeProfit === '' ? null : Number(input.takeProfit);
   const targets = Array.isArray(input.targets) ? input.targets.map(value => value === '' || value == null ? Number.NaN : Number(value)) : [];
   if (targets.length === 7 && !Number.isFinite(targets[6])) targets.pop();
   if (!(strike > 0 && Number.isInteger(lots) && lots > 0 && Number.isInteger(lotSize) && lotSize > 0 && high > 0 && low > 0 && low < high)) throw new Error('Strike, lots, lot size, High and Low must be positive; lot values must be whole numbers and Low must be below High.');
+  if (takeProfit != null && (!Number.isFinite(takeProfit) || takeProfit <= high)) throw new Error('Separate take-profit price must be greater than High.');
   if (targets.length < 6 || targets.length > 7 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter six rising targets T1–T6 above High; T7 is optional and must be above T6.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
-  return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
+  return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, takeProfit, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
 }
 
 function volatilityBuffer(candles, index, tickSize = 0.05) {
@@ -88,7 +90,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const events = [];
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
-  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; contract price multiplier applied; no brokerage or taxes.' };
+  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit ?? null }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; separate fixed take-profit exits when reached; contract price multiplier applied; no brokerage or taxes.' };
   const isGoldm = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM';
   const goldmT5EntryBlocked = price => isGoldm && Number(price) >= Number(levels.targets[4]);
   if (initializeOnly) return result;
@@ -340,6 +342,13 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)}; exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'OPPOSITE_LEG_REVERSAL' }; exitIndex = i; closed = true; break;
       }
+      if (Number(levels.takeProfit) > 0 && bar.high >= Number(levels.takeProfit)) {
+        const fill = money(Number(levels.takeProfit));
+        const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
+        realized += pnl;
+        events.push({ timestamp, type: 'FIXED_TAKE_PROFIT_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `Separate fixed take-profit at ₹${fill.toFixed(2)} was reached; the remaining position was closed. T1–T${levels.targets.length} remain trail checkpoints.` });
+        remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'FIXED_TAKE_PROFIT' }; exitIndex = i; closed = true; break;
+      }
       let targetTouchedThisBar = false;
       let rejectedTargetIndex = -1;
       // Once a target has been candle-close confirmed, it is consumed for this
@@ -451,7 +460,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
   }
   result.grossPnl = money(cumulativePnl);
-  if (result.entry) result.status = result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
+  if (result.entry) result.status = result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'FIXED_TAKE_PROFIT' ? 'TAKE_PROFIT' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
   return result;
 }
