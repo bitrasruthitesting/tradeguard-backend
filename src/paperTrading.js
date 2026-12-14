@@ -146,6 +146,12 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let startingTargetIndex = 0;
   let invalidationIndex = -1;
   if (alreadyAboveHigh) {
+    const signalBreakBar = reversalSeries.get(signalTime);
+    if (!signalBreakBar || signalBreakBar.volume <= 0 || signalBreakBar.high >= levels.low) {
+      result.status = 'SIGNAL_INVALIDATED';
+      events.push({ timestamp: signalTime, type: 'SIGNAL_INVALIDATED', message: `The ${breakSide} break leg did not remain fully below Low ₹${levels.low.toFixed(2)} through the confirmation candle. The already-above-High ${entrySide} entry was rejected.` });
+      return result;
+    }
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
     events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded more than ₹${deepThreshold.toFixed(2)} below Low. The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ${result.lateEntryOffset}. The next candle is not assumed to close below Low.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
@@ -261,16 +267,28 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
 
   let continuationEntries = 0;
   if (entryPrice >= levels.targets[0]) {
-    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_WAIT', price: entryPrice, message: 'Initial entry was already at/above T1. Checking the completed signal candle for continuation; if the offset entry reaches the next target, that target is consumed and the following target becomes the objective.' });
-    const candidate = findContinuation(entryIndex, 0);
-    if (!candidate) {
-      result.status = 'WAITING_FOR_CONTINUATION';
-      events.push({ type: 'INFO', message: `No continuation entry was opened. ${continuationSearchReason}` });
+    const nextTargetIndex = levels.targets.findIndex(target => Number(target) > entryPrice);
+    const takeProfitAhead = Number(levels.takeProfit) > entryPrice;
+    if (Number(levels.takeProfit) > 0 && entryPrice >= Number(levels.takeProfit)) {
+      result.status = 'ENTRY_SKIPPED_TP_PASSED';
+      events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_TP_PASSED', price: entryPrice, message: `The projected entry ₹${entryPrice.toFixed(2)} has already reached the separate fixed TP ₹${Number(levels.takeProfit).toFixed(2)}. No order was opened above its planned exit.` });
       return result;
     }
-    entryIndex = candidate.index; manageFromIndex = candidate.index + 1; entryPrice = candidate.price;
-    startingStop = candidate.stop; startingTargetIndex = candidate.targetIndex; lateEntry = true; continuationEntries = 1;
-      events.push({ timestamp: times[entryIndex], type: 'CONTINUATION_SIGNAL', target: candidate.crossedTargetIndex + 1, message: `Fresh 5-minute close confirmed above T${candidate.candleConfirmedTargetIndex + 1}; the projected entry reached T${candidate.crossedTargetIndex + 1}, so that target is treated as consumed and the next level becomes the objective. Strategy stop reference ₹${startingStop.toFixed(2)}; if the entry opens, the market-specific per-trade cap sets post-entry protection when needed. Shared daily-risk checks still apply.` });
+    if (nextTargetIndex < 0 && !takeProfitAhead) {
+      result.status = 'ENTRY_SKIPPED_NO_TARGET_ROOM';
+      events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_NO_TARGET_ROOM', price: entryPrice, message: `The qualifying entry ₹${entryPrice.toFixed(2)} is already at or above every configured target, with no separate fixed take-profit above it. No trade was opened because the plan has no profit objective remaining.` });
+      return result;
+    }
+    startingTargetIndex = nextTargetIndex < 0 ? levels.targets.length : nextTargetIndex;
+    const tickSize = Number(instruments.tickSize) > 0 ? Number(instruments.tickSize) : 0.05;
+    startingStop = Math.max(startingStop, money(entryPrice - tickSize));
+    const nextObjective = startingTargetIndex < levels.targets.length ? `T${startingTargetIndex + 1} ₹${Number(levels.targets[startingTargetIndex]).toFixed(2)}` : `fixed TP ₹${Number(levels.takeProfit).toFixed(2)}`;
+    events.push({ timestamp: times[entryIndex], type: 'LATE_ENTRY_ACCEPTED', price: entryPrice, target: startingTargetIndex + 1, stop: startingStop, message: `Entry accepted at ₹${entryPrice.toFixed(2)}: the signal candle closed above High and the ${breakSide} break leg remained fully below Low ₹${levels.low.toFixed(2)}. Targets already at/below entry are treated as consumed; next objective ${nextObjective}. Initial protection is set one tick below entry, then normal risk, target, trail, reversal, and daily-loss rules apply.` });
+  }
+  if (Number(levels.takeProfit) > 0 && entryPrice >= Number(levels.takeProfit)) {
+    result.status = 'ENTRY_SKIPPED_TP_PASSED';
+    events.push({ timestamp: times[entryIndex], type: 'ENTRY_SKIPPED_TP_PASSED', price: entryPrice, message: `The projected entry ₹${entryPrice.toFixed(2)} has already reached the separate fixed TP ₹${Number(levels.takeProfit).toFixed(2)}. No order was opened above its planned exit.` });
+    return result;
   }
 
   let cumulativePnl = 0;
@@ -302,7 +320,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     let highestTarget = current.targetIndex - 1;
     let highestConfirmedTarget = current.targetIndex - 1;
     let highestTouchedTarget = current.targetIndex - 1;
-    let breakevenArmed = false;
+    let breakevenArmed = current.entryPrice >= levels.targets[0];
     let structureTrail = false;
     let t2ConfirmedAt = current.targetIndex >= 2 ? current.entryIndex : -1;
     let lastBookedTarget = -1;
