@@ -315,8 +315,8 @@ async function recoverExistingPosition(key, previewId) {
 }
 
 async function recoveryOrderContext(input, key) {
-  if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to review or change SAHI orders.');
-  if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order management is not enabled or configured on the backend.');
+  if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to review SAHI orders.');
+  if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order tracking is not enabled or configured on the backend.');
   if (plan) throw new Error('A NIFTY live plan is already active. Manage its orders through the active plan controls.');
   if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try again in a few seconds.'); error.status = 409; throw error; }
   busy = true;
@@ -331,8 +331,9 @@ async function recoveryOrderContext(input, key) {
     const position = matching[0];
     const symbol = String(position.symbol).toUpperCase();
     const qty = Number(position.net_qty);
-    const activeOrders = orders.filter(order => symbols.includes(String(order.symbol || '').toUpperCase()) && brokerOrderActive(order));
-    return { date, levels, pair, position, symbol, qty, orders, activeOrders };
+    const pairOrders = orders.filter(order => symbols.includes(String(order.symbol || '').toUpperCase()));
+    const activeOrders = pairOrders.filter(brokerOrderActive);
+    return { date, levels, pair, position, symbol, qty, orders, pairOrders, activeOrders };
   } finally { busy = false; }
 }
 
@@ -340,90 +341,14 @@ async function listRecoveryOrders(input, key) {
   const context = await recoveryOrderContext(input, key);
   return {
     position: { symbol: context.symbol, qty: context.qty, avgPrice: Number(context.position.net_avg_price || 0) / 100 },
-    orders: context.activeOrders.map(order => ({
+    orders: context.pairOrders.map(order => ({
       orderId: String(order.order_id || ''), symbol: String(order.symbol || ''), side: String(order.txn_type || order.transaction_type || ''),
       type: String(order.order_type || order.orderType || ''), status: normalizeStatus(order), qty: Number(order.qty ?? order.quantity ?? 0),
       filledQty: Number(order.filled_qty ?? order.filled_quantity ?? 0), price: paiseToRupees(Number(order.price ?? order.limit_price ?? 0)),
       triggerPrice: paiseToRupees(Number(order.trigger_price ?? order.triggerPrice ?? 0)), validity: String(order.validity || 'DAY'),
-      modifiable: activeOrder(order)
+      active: brokerOrderActive(order), editableAtBroker: activeOrder(order), updatedAt: order.order_date_time || order.exchange_time || null
     }))
   };
-}
-
-async function manageRecoveryOrder(input, key, orderId, action, requested = {}) {
-  if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to manage SAHI orders.');
-  if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order management is not enabled or configured on the backend.');
-  if (plan) throw new Error('A NIFTY live plan is already active. Manage its orders through the active plan controls.');
-  if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try again in a few seconds.'); error.status = 409; throw error; }
-  busy = true;
-  try {
-    const date = isoToday();
-    const levels = paperTrading.validate({ ...input, date });
-    const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
-    const symbols = [pair.ce.symbol.toUpperCase(), pair.pe.symbol.toUpperCase()];
-    const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
-    const matching = positions.filter(item => symbols.includes(String(item.symbol || '').toUpperCase()) && Number(item.net_qty || 0) !== 0);
-    if (matching.length !== 1 || Number(matching[0]?.net_qty || 0) <= 0) throw new Error('Could not identify exactly one open long position in the selected NIFTY CE/PE pair. No order was changed.');
-    const position = matching[0];
-    const symbol = String(position.symbol).toUpperCase();
-    const positionQty = Number(position.net_qty);
-    const order = orders.find(item => String(item.order_id || '') === String(orderId || ''));
-    if (!order || String(order.symbol || '').toUpperCase() !== symbol || !['S', 'SELL'].includes(String(order.txn_type || order.transaction_type || '').toUpperCase())) throw new Error('That order is not a sell order for the currently open NIFTY position. No change was sent.');
-    if (!activeOrder(order)) throw new Error(`SAHI reports order ${orderId} as ${normalizeStatus(order) || 'unknown'}; only Open/OpenPartial orders can be modified or cancelled.`);
-
-    if (action === 'cancel') {
-      if (stopOrder(order)) throw new Error('This is a protective stop. Do not cancel it from recovery order review; use Restore protective stop or manage it directly in SAHI after checking your position.');
-      await sahi.cancelOrder(orderId);
-      const after = await sahi.orders();
-      const updated = after.find(item => String(item.order_id || '') === String(orderId));
-      if (updated && brokerOrderActive(updated)) throw new Error(`SAHI has not confirmed cancellation of order ${orderId}; its status is ${normalizeStatus(updated)}.`);
-      return { ok: true, orderId: String(orderId), status: normalizeStatus(updated) || 'CANCELLED', message: 'SAHI confirmed the order is no longer active.' };
-    }
-    if (action !== 'modify') throw new Error('Choose modify or cancel.');
-
-    const currentType = String(order.order_type || order.orderType || '').toUpperCase();
-    const type = String(requested.type || currentType).toUpperCase();
-    if (!['MKT', 'LMT', 'SL-LMT', 'SL-MKT'].includes(type)) throw new Error('Order type must be MKT, LMT, SL-LMT, or SL-MKT.');
-    const filled = Math.max(0, Number(order.filled_qty ?? order.filled_quantity ?? 0));
-    const newQty = requested.qty === '' || requested.qty == null ? Number(order.qty ?? order.quantity ?? 0) : Number(requested.qty);
-    if (!Number.isInteger(newQty) || newQty < filled || newQty <= 0 || newQty > positionQty) throw new Error(`Total order quantity must be a positive whole-unit quantity between its ${filled} already-filled units and the ${positionQty}-unit open position.`);
-    const price = requested.price === '' || requested.price == null ? paiseToRupees(Number(order.price ?? order.limit_price ?? 0)) : Number(requested.price);
-    const trigger = requested.triggerPrice === '' || requested.triggerPrice == null ? paiseToRupees(Number(order.trigger_price ?? order.triggerPrice ?? 0)) : Number(requested.triggerPrice);
-    if (['LMT', 'SL-LMT'].includes(type) && !(price > 0)) throw new Error(`${type} requires a positive limit price.`);
-    if (['SL-LMT', 'SL-MKT'].includes(type) && !(trigger > 0)) throw new Error(`${type} requires a positive trigger price.`);
-    if (['LMT', 'SL-LMT'].includes(type) && Math.abs(price / pair.tickSize - Math.round(price / pair.tickSize)) > 1e-6) throw new Error(`Limit price must follow the contract tick size of ₹${pair.tickSize}.`);
-    if (['SL-LMT', 'SL-MKT'].includes(type) && Math.abs(trigger / pair.tickSize - Math.round(trigger / pair.tickSize)) > 1e-6) throw new Error(`Trigger price must follow the contract tick size of ₹${pair.tickSize}.`);
-    if (type === 'SL-LMT' && !(price < trigger)) throw new Error('A sell SL-LMT limit price must be below its trigger price.');
-    if (['MKT', 'SL-MKT'].includes(type) && requested.price !== '' && requested.price != null) throw new Error(`${type} does not accept a limit price.`);
-    if (requested.validity != null && !['DAY', 'IOC'].includes(String(requested.validity).toUpperCase())) throw new Error('Validity must be DAY or IOC.');
-
-    const allActiveSells = orders.filter(item => String(item.symbol || '').toUpperCase() === symbol && ['S', 'SELL'].includes(String(item.txn_type || item.transaction_type || '').toUpperCase()) && activeOrder(item));
-    const currentRemainingTotal = allActiveSells.reduce((sum, item) => sum + Math.max(0, Number(item.qty ?? item.quantity ?? 0) - Number(item.filled_qty ?? item.filled_quantity ?? 0)), 0);
-    const currentRemaining = Math.max(0, Number(order.qty ?? order.quantity ?? 0) - filled);
-    const proposedRemaining = Math.max(0, newQty - filled);
-    const proposedTotal = currentRemainingTotal - currentRemaining + proposedRemaining;
-    if (proposedTotal > positionQty && proposedTotal >= currentRemainingTotal) throw new Error(`Active sell orders already cover ${currentRemainingTotal} units against a ${positionQty}-unit position. This change must reduce outstanding sell quantity; cancel or reduce an order before increasing any sell exposure.`);
-    if (/^SL/.test(type) && allActiveSells.some(item => String(item.order_id) !== String(orderId) && stopOrder(item))) throw new Error('Another active protective stop already exists for this contract. Reconcile it before converting this order to a stop.');
-
-    const changes = {};
-    if (newQty !== Number(order.qty ?? order.quantity ?? 0)) changes.qty = newQty;
-    if (type !== currentType) changes.order_type = type;
-    if (['MKT', 'SL-MKT'].includes(type) && type !== currentType && Number(order.price ?? order.limit_price ?? 0) !== 0) changes.price = 0;
-    if (['LMT', 'SL-LMT'].includes(type) && price !== paiseToRupees(Number(order.price ?? order.limit_price ?? 0))) changes.price = rupeesToPaise(price);
-    if (['SL-LMT', 'SL-MKT'].includes(type) && trigger !== paiseToRupees(Number(order.trigger_price ?? order.triggerPrice ?? 0))) changes.trigger_price = rupeesToPaise(trigger);
-    if (['MKT', 'LMT'].includes(type) && Number(order.trigger_price ?? order.triggerPrice ?? 0) > 0) changes.trigger_price = 0;
-    if (requested.validity && String(requested.validity).toUpperCase() !== String(order.validity || 'DAY').toUpperCase()) changes.validity = String(requested.validity).toUpperCase();
-    if (!Object.keys(changes).length) throw new Error('No order fields changed.');
-    await sahi.modifyOrder(orderId, changes);
-    const after = await sahi.orders();
-    const updated = after.find(item => String(item.order_id || '') === String(orderId));
-    if (!updated || !activeOrder(updated)) throw new Error(`SAHI accepted the modification request but the latest order state is ${normalizeStatus(updated) || 'not visible'}. Reconcile it in SAHI before recovery.`);
-    return { ok: true, orderId: String(orderId), status: normalizeStatus(updated), order: {
-      symbol: String(updated.symbol || ''), type: String(updated.order_type || ''), qty: Number(updated.qty ?? updated.quantity ?? 0),
-      filledQty: Number(updated.filled_qty ?? updated.filled_quantity ?? 0), price: paiseToRupees(Number(updated.price ?? updated.limit_price ?? 0)),
-      triggerPrice: paiseToRupees(Number(updated.trigger_price ?? updated.triggerPrice ?? 0))
-    }, message: 'SAHI confirmed the order modification.' };
-  } finally { busy = false; }
 }
 
 async function arm(input, key) {
@@ -1310,4 +1235,4 @@ async function tick() {
 setTimeout(tick, 7000);
 setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
 
-module.exports = { status, arm, disarm, keyMatches, previewProtectionRestore, restoreProtection, previewExistingPosition, recoverExistingPosition, listRecoveryOrders, manageRecoveryOrder };
+module.exports = { status, arm, disarm, keyMatches, previewProtectionRestore, restoreProtection, previewExistingPosition, recoverExistingPosition, listRecoveryOrders };
