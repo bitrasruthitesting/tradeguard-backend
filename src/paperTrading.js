@@ -17,6 +17,7 @@ function save() {
 const istTimestamp = (date, time) => new Date(`${date}T${time}+05:30`).getTime();
 const entryCutoffTime = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '23:15:00' : '15:25:00';
 const entryCutoffLabel = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '11:15 pm' : '3:25 pm';
+const deepBreakThreshold = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 100 : 20;
 function isEntryCutoffReached(underlying, timestamp = Date.now()) {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(timestamp)).split(':').map(Number);
   const currentMinute = parts[0] * 60 + parts[1];
@@ -100,15 +101,16 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let breakSide = null;
   let signalIndex = -1;
   let earlyDeepBreak = false;
+  const deepThreshold = deepBreakThreshold(levels.underlying);
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
     if (!mayConfirmEntry(t)) break;
     const ceBar = ce.get(t); const peBar = pe.get(t);
-    const ceDeepBreak = levels.underlying === 'NIFTY' && ceBar.volume > 0 && ceBar.low <= levels.low - 10;
-    const peDeepBreak = levels.underlying === 'NIFTY' && peBar.volume > 0 && peBar.low <= levels.low - 10;
+    const ceDeepBreak = ceBar.volume > 0 && ceBar.low <= levels.low - deepThreshold;
+    const peDeepBreak = peBar.volume > 0 && peBar.low <= levels.low - deepThreshold;
     if (ceDeepBreak && peDeepBreak) {
       result.status = 'AMBIGUOUS_SIGNAL';
-      events.push({ timestamp: t, type: 'SKIP', message: `Both NIFTY option candles traded at least ₹10 below Low ₹${levels.low.toFixed(2)} in the same 5-minute bar; direction is ambiguous.` });
+      events.push({ timestamp: t, type: 'SKIP', message: `Both ${levels.underlying || 'NIFTY'} option candles traded at least ₹${deepThreshold.toFixed(2)} below Low ₹${levels.low.toFixed(2)} in the same 5-minute bar; direction is ambiguous.` });
       return result;
     }
     if (ceDeepBreak || peDeepBreak) {
@@ -146,10 +148,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   if (alreadyAboveHigh) {
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ${result.lateEntryOffset}. The next candle is not assumed to close below Low.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
+    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded at least ₹${deepThreshold.toFixed(2)} below Low. The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ${result.lateEntryOffset}. The next candle is not assumed to close below Low.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
   } else {
     events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak
-      ? `${breakSide} candle traded at least ₹10 below Low. The ${entrySide} close was not above High. Any High touch inside this signal candle happened before confirmation or has ambiguous ordering, so no same-bar fill is assumed; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
+      ? `${breakSide} candle traded at least ₹${deepThreshold.toFixed(2)} below Low. The ${entrySide} close was not above High. Any High touch inside this signal candle happened before confirmation or has ambiguous ordering, so no same-bar fill is assumed; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
