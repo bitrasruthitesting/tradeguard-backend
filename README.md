@@ -2,6 +2,12 @@
 
 Node.js API for SAHI positions, orders, quotes, paper replay, and opt-in NIFTY / GOLDM live strategies. Live order writes are locked unless enabled on the VPS and a user arms a daily plan in the app.
 
+## Dhan integration (separate from SAHI)
+
+Dhan endpoints are mounted under `/api/dhan`; they use a separate API client and do not call SAHI. The initial slice provides `GET /api/dhan/status` (Dhan profile/token/data-plan check), `GET /api/dhan/orders`, `GET /api/dhan/positions`, `POST /api/dhan/options/expiries`, and `POST /api/dhan/options/chain`. Account-data routes require `X-Dhan-App-Key` matching `DHAN_APP_ACCESS_KEY`. Dhan credentials must stay on the VPS. A manually generated access token can be configured as `DHAN_ACCESS_TOKEN` with `DHAN_CLIENT_ID`; it expires after 24 hours. Optional TOTP-based token generation requires `DHAN_AUTO_AUTH_ENABLED=true`, `DHAN_CLIENT_ID`, `DHAN_PIN`, and the Base32 `DHAN_TOTP_SECRET`; never put these values in the frontend.
+
+Dhan live order writes remain disabled. `DHAN_LIVE_ORDERS_ENABLED` and `DHAN_LIVE_CONFIRMATION` do not enable execution yet; the Dhan strategy runner, broker-order reconciliation, and Dhan-specific backtest UI are not implemented in this initial slice. Do not set flags expecting orders to be submitted. The final Dhan plan will use a separate editable TP premium while retaining T1–T6 as strategy checkpoints. Dhan advertises Super Orders with entry/target/SL and supports MCX, but order placement must reconcile fills and protection before any Dhan live runner is activated. Past expired MCX options are not served by Dhan’s historical API; use the app’s archived SAHI candles for expired GOLDM replays. For expired NIFTY options, Dhan’s rolling-option endpoint does not provide the same fixed-contract history as a daily archived scrip/candle snapshot, so the replay data source must be labeled before comparing results.
+
 ## Local setup
 
 1. Copy `.env.example` to `.env` and add a SAHI key and secret. Rotate any credentials shared in a chat. The key must grant `orders.read`, `positions.read`, `marketdata.read`, and `orders.write` for live execution. Read calls still use a separate read-only token; write calls request the `orders.write` scope.

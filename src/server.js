@@ -13,6 +13,8 @@ const liveGoldm = require('./liveGoldm');
 const mongoStore = require('./mongoStore');
 const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
+const dhanApi = require('./dhanApi');
+const dhanRoutes = require('./dhanRoutes');
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
 
 const app = express();
@@ -28,10 +30,12 @@ app.use(cors({
     return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Paper-Archive-Key', 'X-Live-Order-Key', 'X-App-Data-Key', 'X-Dhan-App-Key'],
   exposedHeaders: ['Retry-After']
 }));
 app.use(express.json({ limit: '2mb' }));
+// Dhan endpoints live in their own namespace and do not route through SAHI.
+app.use('/api/dhan', dhanRoutes);
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
   maxTradeRiskNiftyInr: tradeRisk.marketRiskLimits().NIFTY,
@@ -108,7 +112,7 @@ function snapshot() {
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiAuth: sahi.authStatus(), liveOrdersEnabled: liveNifty.status().enabled || liveGoldm.status().enabled, readPause });
+  res.json({ ok: true, mode: 'SAHI monitoring, paper replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiAuth: sahi.authStatus(), dhan: dhanApi.status(), liveOrdersEnabled: liveNifty.status().enabled || liveGoldm.status().enabled, readPause });
 });
 app.use('/api/storage', (req, res, next) => {
   const expected = String(process.env.APP_DATA_KEY || '');

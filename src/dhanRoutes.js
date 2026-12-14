@@ -1,0 +1,56 @@
+'use strict';
+
+const express = require('express');
+const crypto = require('node:crypto');
+const dhan = require('./dhanApi');
+
+const router = express.Router();
+
+function requireDhanAppKey(req, res, next) {
+  const expected = Buffer.from(String(process.env.DHAN_APP_ACCESS_KEY || ''));
+  const supplied = Buffer.from(String(req.get('X-Dhan-App-Key') || ''));
+  if (!expected.length) return res.status(503).json({ error: 'Set DHAN_APP_ACCESS_KEY on the backend to protect Dhan account data.' });
+  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) return res.status(401).json({ error: 'Dhan app access key is missing or incorrect.' });
+  next();
+}
+
+router.get('/status', async (_req, res) => {
+  const result = dhan.status();
+  if (!result.configured) return res.json({ ...result, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
+  try {
+    const profile = await dhan.profile();
+    res.json({ ...result, connected: true, dataPlan: profile?.dataPlan || 'unknown', dataValidity: profile?.dataValidity || null, tokenValidity: profile?.tokenValidity || null, activeSegment: profile?.activeSegment || null, clientIdMatches: String(profile?.dhanClientId || '') === dhan.credentials().clientId, liveReady: false, message: 'Dhan account is reachable. Dhan order automation is not armed.' });
+  } catch (error) {
+    res.status(error.statusCode || 502).json({ ...result, error: error.message, code: error.code || 'DHAN_API_ERROR' });
+  }
+});
+
+router.get('/orders', requireDhanAppKey, async (_req, res) => {
+  try { res.json({ orders: await dhan.orders() }); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.get('/positions', requireDhanAppKey, async (_req, res) => {
+  try { res.json({ positions: await dhan.positions() }); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.post('/options/expiries', requireDhanAppKey, async (req, res) => {
+  const { underlyingSecurityId, exchangeSegment } = req.body || {};
+  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || ''))) {
+    return res.status(400).json({ error: 'Provide a Dhan underlying security ID and a supported derivative segment.' });
+  }
+  try { res.json(await dhan.optionExpiryList({ underlyingSecurityId, exchangeSegment })); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+router.post('/options/chain', requireDhanAppKey, async (req, res) => {
+  const { underlyingSecurityId, exchangeSegment, expiry } = req.body || {};
+  if (!/^\d+$/.test(String(underlyingSecurityId || '')) || !['NSE_FNO', 'MCX_COMM', 'BSE_FNO'].includes(String(exchangeSegment || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(expiry || ''))) {
+    return res.status(400).json({ error: 'Provide a Dhan underlying security ID, derivative segment and expiry date.' });
+  }
+  try { res.json(await dhan.optionChain({ underlyingSecurityId, exchangeSegment, expiry })); }
+  catch (error) { res.status(error.statusCode || 502).json({ error: error.message, code: error.code }); }
+});
+
+module.exports = router;
