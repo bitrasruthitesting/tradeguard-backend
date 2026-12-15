@@ -11,16 +11,15 @@ const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
 const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
-const liveGoldm = require('./liveGoldm');
+const dhanLive = require('./dhanLive');
+const dhanRoutes = require('./dhanRoutes');
 const mongoStore = require('./mongoStore');
 const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
-const fyers = require('./fyersApi');
-const fyersRoutes = require('./fyersRoutes');
 const fyersGoldmLive = require('./fyersGoldmLive');
 const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
-const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
+const anyLivePlanArmed = () => liveNifty.status().armed || dhanLive.status().armed || fyersGoldmLive.status().armed;
 function niftyOrderWindowOpen(at = Date.now()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
@@ -49,7 +48,23 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '2mb' }));
 // Dhan endpoints live in their own namespace and do not route through SAHI.
-app.use('/api/fyers', fyersRoutes);
+// A previous FYERS plan must be reconciled before Dhan can take over.
+app.get('/api/dhan/cutover', appAuth.requireOwnerSession, (_req, res) => {
+  res.json({ previousFyersPlan: fyersGoldmLive.status().armed });
+});
+app.post('/api/dhan/cutover/fyers-disarm', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    await fyersGoldmLive.disarm(req.get('X-Live-Order-Key'), req.body?.reconciled === true);
+    res.json({ previousFyersPlan: false });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
+app.use('/api/dhan', appAuth.requireOwnerSession, (req, res, next) => {
+  if (req.method === 'POST' && ['/live-plan/arm', '/live-plan/resume'].includes(req.path) && fyersGoldmLive.status().armed) {
+    return res.status(409).json({ error: 'A saved FYERS GOLDM plan exists. Reconcile its orders and disarm it before switching to Dhan.' });
+  }
+  next();
+}, dhanRoutes);
+app.all('/api/fyers/*', (_req, res) => res.status(410).json({ error: 'FYERS execution is retired. Reconcile any existing FYERS orders directly with the broker.' }));
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
   maxTradeRiskNiftyInr: tradeRisk.marketRiskLimits().NIFTY,
@@ -125,9 +140,9 @@ function snapshot() {
 }
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
-  const fyersStatus = fyers.status();
+
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI NIFTY and FYERS GOLDM setup', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), fyers: fyersStatus, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: false, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhan: dhanLive.status(), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: dhanLive.status().enabled, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
@@ -264,7 +279,7 @@ app.get('/api/engines', (_req, res) => res.json([
   { name: 'Options, IV and Greeks', state: 'limited', note: 'Scrip and underlying mapping needed for option-chain enrichment.' },
   { name: 'OI and market structure', state: 'limited', note: 'Price, OI and depth fields are read when supplied by SAHI quotes.' },
   { name: 'Emotion and discipline', state: cache.times.positions ? 'limited' : 'waiting', note: 'Daily loss is monitored automatically; FOMO and revenge reminders use manual check-ins.' },
-  { name: 'Order execution', state: anyLivePlanArmed() ? 'armed' : (liveNifty.status().enabled || liveGoldm.status().enabled ? 'available' : 'locked'), note: 'Live execution requires backend safety flags, SAHI API permissions, the registered static IP, and a daily plan arm key.' },
+  { name: 'Order execution', state: anyLivePlanArmed() ? 'armed' : (liveNifty.status().enabled || dhanLive.status().enabled ? 'available' : 'locked'), note: 'Live execution requires backend safety flags, SAHI API permissions, the registered static IP, and a daily plan arm key.' },
   { name: 'One-lot rule', state: Object.keys(config.lotSizes).length ? 'active' : 'needs-setup', note: 'Provide current scrip-master units per lot for each tracked symbol.' }
 ]));
 app.get('/api/paper/contracts', async (req, res) => {
@@ -611,29 +626,7 @@ app.post('/api/nifty/live-plan/arm', async (req, res) => {
     res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause, livePlan: liveNifty.status() });
   }
 });
-app.get('/api/goldm/live-plan', (_req, res) => res.json(liveGoldm.status()));
-app.post('/api/goldm/live-plan/arm', async (req, res) => {
-  try {
-    const result = await liveGoldm.arm({ ...(req.body || {}), underlying: 'GOLDM' }, req.get('X-Live-Order-Key'));
-    res.json(result);
-  } catch (error) {
-    const rateLimited = error.status === 429;
-    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
-    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
-    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
-    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveGoldm.status() });
-  }
-});
-app.post('/api/goldm/live-plan/disarm', async (req, res) => {
-  try { res.json(await liveGoldm.disarm(req.get('X-Live-Order-Key'))); }
-  catch (error) {
-    const rateLimited = error.status === 429;
-    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
-    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
-    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
-    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}) });
-  }
-});
+app.all('/api/goldm/live-plan*', (_req, res) => res.status(410).json({ error: 'Use the Dhan GOLDM live-plan endpoints.' }));
 app.post('/api/nifty/live-plan/disarm', async (req, res) => {
   try { res.json(await liveNifty.disarm(req.get('X-Live-Order-Key'))); }
   catch (error) {
@@ -725,7 +718,7 @@ async function start() {
     await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo()]);
   }
   app.listen(port, host, () => {
-    fyersGoldmLive.start();
+    dhanLive.start();
     console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`);
     if (mongoConnected && sahiPollingEnabled() && sahi.configured()) {
       const ledgerPollMs = Math.max(60000, Number(process.env.NIFTY_LEDGER_POLL_MS || 60000));

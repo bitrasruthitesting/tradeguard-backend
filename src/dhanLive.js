@@ -14,7 +14,7 @@ const risk = require('./tradeRisk');
 // Keep Dhan live strategy events separate from the legacy SAHI monitor history.
 const history = require('./dhanPlanHistory');
 
-const file = path.join(__dirname, '..', 'data', 'dhan-live-plan.json');
+const file = process.env.DHAN_LIVE_STATE_FILE || path.join(__dirname, '..', 'data', 'dhan-live-plan.json');
 const IST = 'Asia/Kolkata';
 const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const marketName = market => String(market).replace(/^DHAN_/, '').toUpperCase();
@@ -41,6 +41,12 @@ try {
   if (saved?.plans) plans = { ...plans, ...saved.plans };
   else if (saved?.public && saved?.pair) plans[saved.public.underlying] = saved; // migrate single-plan file
 } catch {}
+// A restart must never replay an old authorization or silently adopt an order.
+if (plans.GOLDM) {
+  plans.GOLDM.paused = true;
+  plans.GOLDM.state = 'RECONCILE_REQUIRED';
+  plans.GOLDM.message = 'Backend restarted. Reconcile GOLDM orders and positions in Dhan before resuming.';
+}
 
 function persist() {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -91,8 +97,15 @@ function positionQty(positions, securityId) {
 }
 function orderRow(superOrders, orderId) { return (Array.isArray(superOrders) ? superOrders : []).find(row => String(row.orderId ?? row.order_id ?? '') === String(orderId)); }
 function orderStatus(row) { return String(row?.orderStatus ?? row?.order_status ?? '').toUpperCase(); }
+function pendingOrder(row) {
+  return ['PENDING', 'TRANSIT', 'PART_TRADED', 'OPEN', 'TRIGGER_PENDING', 'TRIGGERED', 'OPEN_PENDING'].includes(orderStatus(row));
+}
 function legStatus(row, legName) { const leg = row?.legDetails?.find?.(item => String(item.legName ?? item.leg_name).toUpperCase() === legName); return String(leg?.orderStatus ?? leg?.order_status ?? '').toUpperCase(); }
 function inactiveLeg(status) { return ['CANCELLED', 'REJECTED', 'TRADED', 'FILLED', 'EXPIRED', 'INACTIVE'].includes(String(status || '').toUpperCase()); }
+function protectionConfirmed(row) {
+  const active = ['PENDING', 'OPEN', 'TRANSIT', 'TRIGGER_PENDING', 'TRIGGERPENDING', 'ACTIVE', 'OPEN_PENDING'];
+  return ['TARGET_LEG', 'STOP_LOSS_LEG'].every(leg => active.includes(legStatus(row, leg)));
+}
 function isGoldmPair(pair) {
   return pair?.underlying === 'GOLDM' && pair.exchangeSegment === 'MCX_COMM'
     && ['CE', 'PE'].every(side => /^\d+$/.test(String(pair[side]?.securityId || '')) && /GOLDM/i.test(String(pair[side]?.symbol || '')));
@@ -165,6 +178,7 @@ async function armUnsafe(input, key) {
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
   const market = String(input.underlying || '').toUpperCase();
   if (!markets.includes(market)) throw new Error('Dhan live order placement is enabled only for GOLDM. NIFTY live orders are routed through SAHI.');
+  if (!orderWindow(market).open || paper.isEntryCutoffReached(market)) throw new Error('GOLDM new entries are closed for this session. Arm during the next entry window.');
   if (plans[market]) throw new Error(`A Dhan ${market} plan is already armed. Manage that market’s plan before replacing it.`);
   const date = todayIST();
   const levels = paper.validate({ ...input, date, underlying: market });
@@ -175,17 +189,21 @@ async function armUnsafe(input, key) {
   const pair = pairs.find(row => row.expiry === levels.expiry && row.strike === levels.strike);
   if (!pair) throw new Error('The current Dhan security master has no matching CE/PE contracts for this expiry and strike. Refresh the instrument master and select an active contract.');
   if (market === 'GOLDM' && !isGoldmPair(pair)) throw new Error('The selected contracts could not be verified as Dhan MCX GOLDM options. No plan was armed.');
+  if (market === 'GOLDM' && (pair.lotSize !== 1 || pair.priceMultiplier !== 10)) throw new Error('Unexpected Dhan GOLDM quantity or multiplier. Verify the contract specification before arming.');
   if (levels.lotSize !== pair.lotSize) throw new Error(`Units per lot must match Dhan's current contract master (${pair.lotSize}).`);
   const tick = Number(pair.tickSize);
   const priceLevels = [levels.high, levels.low, ...levels.targets, levels.takeProfit].filter(value => value != null);
   if (!priceLevels.every(value => Math.abs((value / tick) - Math.round(value / tick)) < 1e-6)) throw new Error(`All option prices must align to Dhan's ${tick} price tick.`);
   const profile = await dhan.profile();
   if (String(profile?.dhanClientId || '') !== dhan.credentials().clientId) throw new Error('The connected Dhan profile does not match DHAN_CLIENT_ID. No plan was armed.');
-  const [positions, superOrders] = await Promise.all([dhan.positions(), dhan.superOrders()]);
+  const [positions, superOrders, orders] = await Promise.all([dhan.positions(), dhan.superOrders(), dhan.orders()]);
   const ids = [pair.CE.securityId, pair.PE.securityId];
   if (ids.some(id => positionQty(positions, id) !== 0)) throw new Error('Dhan already reports a position in the selected CE/PE. Reconcile it before arming; no order was placed.');
   const busyOrder = (Array.isArray(superOrders) ? superOrders : []).find(row => ids.includes(String(row.securityId)) && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row)));
   if (busyOrder) throw new Error(`Dhan has an active Super Order ${busyOrder.orderId}. Reconcile it before arming; no duplicate order was placed.`);
+  if ((Array.isArray(orders) ? orders : []).some(row => ids.includes(String(row.securityId ?? row.security_id)) && pendingOrder(row))) {
+    throw new Error('Dhan has a pending order for the selected GOLDM options. Reconcile it before arming.');
+  }
   plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, reentry: null, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
   plans[market] = plan;
   setState('ARMED_WAITING_SIGNAL', 'Dhan plan armed. Waiting for the shared strategy to confirm a completed 5-minute setup; no order has been sent.');
@@ -222,12 +240,15 @@ async function sendEntry(run, entry, liveQuote) {
   if (!stopPlan?.thresholdMet) { plan.lastEvent = 'RISK_BLOCKED'; setState('RISK_BLOCKED', `Estimated live stop risk is above the configured ₹${riskLimit} per-trade limit. No Dhan order was placed.`); return; }
   if (!(Number(liveQuote) > Number(stopPlan.stop) && Number(liveQuote) < Number(plan.public.takeProfit))) { setState('ENTRY_QUOTE_OUTSIDE_PROTECTION', `Current quote ₹${Number(liveQuote).toFixed(2)} is not safely between the calculated SL ₹${Number(stopPlan.stop).toFixed(2)} and fixed TP ₹${Number(plan.public.takeProfit).toFixed(2)}. No order was placed.`); return; }
   if (plan.public.underlying === 'GOLDM' && entryPrice >= Number(plan.public.targets[4])) { plan.lastEvent = 'T5_ENTRY_BLOCKED'; setState('T5_ENTRY_BLOCKED', 'GOLDM entry is already at or above T5. No Dhan order was placed.'); return; }
-  const [positions, superOrders] = await Promise.all([dhan.positions(), dhan.superOrders()]);
+  const [positions, superOrders, orders] = await Promise.all([dhan.positions(), dhan.superOrders(), dhan.orders()]);
   const dailyLimit = Math.max(1, Number(process.env.DHAN_MAX_DAILY_LOSS_INR || process.env.MAX_DAILY_LOSS_INR || 2000));
   const marketTag = plan.public.underlying === 'GOLDM' ? 'GOLDM' : 'NIFTY';
   const realizedPnl = (Array.isArray(positions) ? positions : []).filter(row => String(row.tradingSymbol ?? row.trading_symbol ?? row.symbol ?? '').toUpperCase().includes(marketTag)).reduce((sum, row) => sum + Number(row.realizedProfit ?? row.realized_profit ?? 0), 0);
   if (realizedPnl <= -dailyLimit) { setState('DAILY_RISK_BLOCKED', `Dhan reports realized ${marketTag} P&L ₹${realizedPnl.toFixed(2)}, at/below the configured daily-loss guard ₹${dailyLimit.toFixed(2)}. No new order was placed.`); return; }
-  if (positionQty(positions, contract.securityId) !== 0 || (Array.isArray(superOrders) && superOrders.some(row => String(row.securityId) === contract.securityId && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))))) {
+  const pairIds = [plan.pair.CE.securityId, plan.pair.PE.securityId];
+  if (pairIds.some(id => positionQty(positions, id) !== 0)
+    || (Array.isArray(orders) && orders.some(row => pairIds.includes(String(row.securityId ?? row.security_id)) && pendingOrder(row)))
+    || (Array.isArray(superOrders) && superOrders.some(row => pairIds.includes(String(row.securityId ?? row.security_id)) && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))))) {
     setState('BROKER_STATE_BLOCKED', 'Dhan reports an existing position or active order for this option. The strategy paused without placing a duplicate.'); return;
   }
   if (!orderWindow(plan.public.underlying).open || paper.isEntryCutoffReached(plan.public.underlying)) { setState('ENTRY_CUTOFF', `${plan.public.underlying} entry cutoff was reached while broker state was being checked. No Dhan order was sent.`); return; }
@@ -236,6 +257,11 @@ async function sendEntry(run, entry, liveQuote) {
   plan.activeOrderId = String(response.orderId || response.order_id || '');
   if (!plan.activeOrderId) { plan.paused = true; setState('EXECUTION_UNCERTAIN', 'Dhan did not return an order ID. The plan paused; check the Dhan order book before retrying.'); return; }
   plan.pendingCorrelationId = null; plan.activeEntryAt = timestamp; plan.currentStop = stopPlan.stop; plan.updatedAt = Date.now();
+  if (['REJECTED', 'CANCELLED', 'EXPIRED'].includes(orderStatus(response))) {
+    plan.paused = true;
+    setState('ORDER_REJECTED', `Dhan reports Super Order ${plan.activeOrderId} as ${orderStatus(response)}. Check the broker order book before resuming.`);
+    return;
+  }
   plan.entrySide = side; plan.entryAverage = null; plan.nextTargetIndex = Number(entry.targetIndex ?? 0);
   plan.reentry = null;
   plan.lastEvent = { type: 'DHAN_SUPER_ORDER_SUBMITTED', at: Date.now(), orderId: plan.activeOrderId, contract: contract.symbol, price: entryPrice, stop: stopPlan.stop, takeProfit: plan.public.takeProfit };
@@ -267,6 +293,12 @@ async function manageOrder(run) {
     }
     if (['REJECTED', 'CANCELLED', 'EXPIRED'].includes(exitStatus)) { plan.paused = true; setState('EXIT_UNCONFIRMED', `Dhan exit order ${plan.exitOrderId} is ${exitStatus}. Plan paused; reconcile the position manually before resuming.`); return true; }
     setState('EXIT_SUBMITTED', `Dhan market exit ${plan.exitOrderId} is ${exitStatus || 'pending'}; waiting for broker fill confirmation.`);
+    return true;
+  }
+  // An entry acknowledgement alone does not confirm protective legs.
+  if (position > 0 && !protectionConfirmed(row)) {
+    plan.paused = true;
+    setState('PROTECTION_UNCONFIRMED', 'Dhan has an open GOLDM position but both target and stop legs could not be confirmed active. Check and protect the position in Dhan immediately.');
     return true;
   }
   const orderPending = ['PENDING', 'TRANSIT', 'PART_TRADED'].includes(orderStatus(row)) || ['PENDING', 'TRANSIT', 'PART_TRADED'].includes(legStatus(row, 'ENTRY_LEG'));
@@ -325,6 +357,11 @@ async function tickPlan() {
     if (plan.public.underlying !== 'GOLDM' || !isGoldmPair(plan.pair)) {
       plan.paused = true;
       setState('CONTRACT_REVIEW_REQUIRED', 'The saved Dhan plan is not a verified MCX GOLDM option pair. Monitoring and new orders are paused. Reconcile any existing orders in Dhan before proceeding.');
+      return;
+    }
+    if (plan.pair.lotSize !== 1 || plan.pair.priceMultiplier !== 10) {
+      plan.paused = true;
+      setState('CONTRACT_REVIEW_REQUIRED', 'The saved GOLDM plan uses an unverified contract multiplier. Reconcile any Dhan orders and disarm this plan before creating a new one.');
       return;
     }
     if (plan.public.date !== todayIST()) { plan.paused = true; setState('PLAN_DATE_EXPIRED', 'The armed Dhan plan is from a previous IST trading day. It was paused; reconcile broker orders before arming a new day.'); return; }
@@ -545,6 +582,7 @@ async function resumeUnsafe(key, marketInput) {
   if (!markets.includes(market) || !plans[market]) throw new Error('There is no persisted Dhan plan for the selected market to resume.');
   plan = plans[market];
   if (!liveEnabled()) throw new Error('Dhan live order execution remains locked by the VPS live gates.');
+  if (plan.pair?.lotSize !== 1 || plan.pair?.priceMultiplier !== 10) throw new Error('This saved plan uses an unverified GOLDM multiplier. Reconcile and disarm it before creating a new plan.');
   if (plan.pendingCorrelationId && !plan.activeOrderId) {
     const orders = await dhan.superOrders();
     const found = (Array.isArray(orders) ? orders : []).find(row => String(row.correlationId ?? row.correlation_id ?? '') === String(plan.pendingCorrelationId));
@@ -558,7 +596,7 @@ async function resumeUnsafe(key, marketInput) {
     const row = orderRow(orders, plan.activeOrderId);
     if (!row) throw new Error('Dhan cannot confirm the saved Super Order. Check Dhan before resuming.');
     const qty = positionQty(positions, row.securityId ?? row.security_id);
-    if (qty !== 0 && (!legStatus(row, 'TARGET_LEG') || !legStatus(row, 'STOP_LOSS_LEG'))) throw new Error('Dhan did not return both protective leg statuses. Keep the plan paused and reconcile in Dhan.');
+    if (qty !== 0 && !protectionConfirmed(row)) throw new Error('Dhan did not confirm both protective legs active. Keep the plan paused and reconcile in Dhan.');
     if (plan.exitOrderId) throw new Error('A strategy market exit is unresolved. Reconcile it in Dhan before resuming.');
   }
   plan.paused = false;
@@ -575,5 +613,10 @@ async function resume(key, marketInput) {
   finally { actionBusy = false; }
 }
 
-setInterval(tick, Math.max(15000, Number(process.env.DHAN_LIVE_MONITOR_INTERVAL_MS || 30000))).unref?.();
-module.exports = { status, arm, disarm, resume, keyMatches, tick };
+let timer;
+function start() {
+  if (timer) return;
+  timer = setInterval(tick, Math.max(15000, Number(process.env.DHAN_LIVE_MONITOR_INTERVAL_MS || 30000)));
+  timer.unref?.();
+}
+module.exports = { status, arm, disarm, resume, keyMatches, tick, start };

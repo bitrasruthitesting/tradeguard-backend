@@ -105,18 +105,27 @@ async function load(force = false) {
   try { return await cache.pending; } finally { cache.pending = null; }
 }
 
+function buildPairs(rows, market) {
+  const groups = new Map();
+  for (const row of rows.filter(row => row.underlying === market)) {
+    const key = `${row.expiry}|${row.strike}`;
+    const pair = groups.get(key) || { underlying: market, expiry: row.expiry, strike: row.strike, lotSize: row.lotSize, tickSize: row.tickSize, priceMultiplier: market === 'GOLDM' ? 10 : 1, exchangeSegment: row.exchangeSegment };
+    if (pair.lotSize !== row.lotSize || pair.tickSize !== row.tickSize || pair.exchangeSegment !== row.exchangeSegment) {
+      pair.invalid = true;
+    }
+    pair[row.optionType] = { securityId: row.securityId, symbol: row.symbol };
+    groups.set(key, pair);
+  }
+  return [...groups.values()].filter(pair => pair.CE && pair.PE && !pair.invalid).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
+}
+
 async function pairs(underlying) {
   const market = String(underlying || '').toUpperCase();
   if (!['NIFTY', 'GOLDM'].includes(market)) throw new Error('Choose NIFTY or GOLDM.');
   const rows = (await load()).filter(row => row.underlying === market);
-  const groups = new Map();
-  for (const row of rows) {
-    const key = `${row.expiry}|${row.strike}`;
-    const pair = groups.get(key) || { underlying: market, expiry: row.expiry, strike: row.strike, lotSize: row.lotSize, tickSize: row.tickSize, priceMultiplier: market === 'GOLDM' ? 0.1 : 1, exchangeSegment: row.exchangeSegment };
-    pair[row.optionType] = { securityId: row.securityId, symbol: row.symbol };
-    groups.set(key, pair);
-  }
-  return [...groups.values()].filter(pair => pair.CE && pair.PE).sort((a, b) => a.expiry.localeCompare(b.expiry) || a.strike - b.strike);
+  // Dhan reports GOLDM quantity in lots (SEM_LOT_UNITS = 1). One
+  // 100 g contract is quoted per 10 g, so each premium point is ₹10.
+  return buildPairs(rows, market);
 }
 
 async function referenceContract(underlying) {
@@ -129,4 +138,4 @@ async function referenceContract(underlying) {
   return { securityId: reference.securityId, exchangeSegment: reference.exchangeSegment };
 }
 
-module.exports = { load, pairs, parseMaster, referenceContract };
+module.exports = { load, pairs, parseMaster, buildPairs, referenceContract };

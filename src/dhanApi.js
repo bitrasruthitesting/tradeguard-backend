@@ -97,7 +97,7 @@ async function requestJson(url, options = {}) {
       error.retryAfterMs = requestGate.status().retryAfterSeconds * 1000;
       throw error;
     }
-    if (!response.ok) {
+    if (!response.ok || String(body?.status || '').toLowerCase() === 'failed') {
       const detail = body?.error || body?.message || body?.remarks || body?.errorMessage || body?.error_message || body?.error_description || body?.errors;
       const reason = String(typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : Object.keys(body || {}).length ? JSON.stringify(body) : `Dhan API returned HTTP ${response.status}.`).slice(0, 500);
       throw new DhanApiError(reason, response.status >= 400 && response.status < 500 ? response.status : 502, 'DHAN_API_REJECTED');
