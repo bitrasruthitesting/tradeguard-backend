@@ -11,6 +11,7 @@ const { modifyProtectiveStop } = require('./liveStopModification');
 const IST = 'Asia/Kolkata';
 let plan = null;
 let busy = false;
+let actionBusy = false;
 let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.' };
 const protectionPreviews = new Map();
 const recoveryPreviews = new Map();
@@ -987,7 +988,7 @@ async function checkOppositeLegReversal(quote, orders) {
 }
 
 async function tick() {
-  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !plan || busy) return;
+  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !plan || busy || actionBusy) return;
   busy = true;
   const writeAttemptCountAtStart = sahi.orderWriteCount();
   try {
@@ -1237,4 +1238,24 @@ if (process.env.SAHI_POLLING_ENABLED === 'true') {
   setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
 }
 
-module.exports = { status, arm, disarm, keyMatches, previewProtectionRestore, restoreProtection, previewExistingPosition, recoverExistingPosition, listRecoveryOrders };
+// A plan may be read across several broker awaits. Serialize API actions with
+// the monitor so disarming or replacing it cannot null it during a tick.
+function exclusiveAction(action) {
+  return async (...args) => {
+    if (busy || actionBusy) {
+      const error = new Error('The NIFTY monitor is processing a broker update. Retry this action in a few seconds.');
+      error.status = 409;
+      throw error;
+    }
+    actionBusy = true;
+    try { return await action(...args); }
+    finally { actionBusy = false; }
+  };
+}
+
+module.exports = { status, keyMatches,
+  arm: exclusiveAction(arm), disarm: exclusiveAction(disarm),
+  previewProtectionRestore: exclusiveAction(previewProtectionRestore), restoreProtection: exclusiveAction(restoreProtection),
+  previewExistingPosition: exclusiveAction(previewExistingPosition), recoverExistingPosition: exclusiveAction(recoverExistingPosition),
+  listRecoveryOrders: exclusiveAction(listRecoveryOrders)
+};
