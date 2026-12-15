@@ -17,6 +17,7 @@ const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
 const dhanPlanHistory = require('./dhanPlanHistory');
 const dhanApi = require('./dhanApi');
+const dhanLive = require('./dhanLive');
 const dhanRoutes = require('./dhanRoutes');
 const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
@@ -126,7 +127,7 @@ function snapshot() {
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM live strategy, monitoring, and replay', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM live strategy, monitoring, and replay', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhanPaused: Boolean(dhanLive.status().livePlans.GOLDM?.plan?.paused || dhanLive.status().livePlans.NIFTY?.plan?.paused), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
