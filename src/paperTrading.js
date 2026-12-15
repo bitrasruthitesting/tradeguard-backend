@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const tradeRisk = require('./tradeRisk');
 const mongoStore = require('./mongoStore');
 const continuationRules = require('./continuationRules');
+const { strategyProfile } = require('./strategyProfile');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
@@ -15,9 +16,9 @@ function save() {
 }
 
 const istTimestamp = (date, time) => new Date(`${date}T${time}+05:30`).getTime();
-const entryCutoffTime = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '23:15:00' : '15:25:00';
-const entryCutoffLabel = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? '11:15 pm' : '3:25 pm';
-const deepBreakThreshold = underlying => String(underlying || 'NIFTY').toUpperCase() === 'GOLDM' ? 100 : 20;
+const entryCutoffTime = underlying => strategyProfile(underlying).entryCutoff;
+const entryCutoffLabel = underlying => strategyProfile(underlying).cutoffLabel;
+const deepBreakThreshold = underlying => strategyProfile(underlying).deepBreak;
 function isEntryCutoffReached(underlying, timestamp = Date.now()) {
   const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(timestamp)).split(':').map(Number);
   const currentMinute = parts[0] * 60 + parts[1];
@@ -48,7 +49,7 @@ function validate(input) {
   if (takeProfit != null && (!Number.isFinite(takeProfit) || takeProfit <= high)) throw new Error('Separate take-profit price must be greater than High.');
   if (targets.length < 6 || targets.length > 7 || targets.some((value, index) => !Number.isFinite(value) || value <= high || (index > 0 && value <= targets[index - 1]))) throw new Error('Enter six rising targets T1–T6 above High; T7 is optional and must be above T6.');
   if (input.expiry && !/^\d{4}-\d{2}-\d{2}$/.test(input.expiry)) throw new Error('Choose a valid expiry.');
-  return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, takeProfit, lateEntryOffset: underlying === 'NIFTY' ? 5 : 20 };
+  return { date, underlying, expiry, strike, lots, lotSize, high, low, targets, takeProfit, lateEntryOffset: strategyProfile(underlying).entryOffset, checkpointOnly: true };
 }
 
 function volatilityBuffer(candles, index, tickSize = 0.05) {
@@ -93,7 +94,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const events = [];
   const multiplier = Number(levels.priceMultiplier ?? instruments.priceMultiplier ?? 1);
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
-  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit ?? null }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? ((levels.underlying || 'NIFTY') === 'NIFTY' ? 5 : 20), requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; separate fixed take-profit exits when reached; contract price multiplier applied; no brokerage or taxes.' };
+  const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit ?? null }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? strategyProfile(levels.underlying).entryOffset, requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; separate fixed take-profit exits when reached; contract price multiplier applied; no brokerage or taxes.' };
   const isGoldm = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM';
   const goldmT5EntryBlocked = price => isGoldm && Number(price) >= Number(levels.targets[4]);
   if (initializeOnly) return result;

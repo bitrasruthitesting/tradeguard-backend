@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
 const dhan = require('./dhanApi');
 const master = require('./dhanInstrumentMaster');
 const dhanCandles = require('./dhanCandles');
+const { strategyProfile } = require('./strategyProfile');
+const { assessEarlyBreak } = require('./earlyBreak');
 const paper = require('./paperTrading');
 const risk = require('./tradeRisk');
 // Keep Dhan live strategy events separate from the legacy SAHI monitor history.
@@ -271,6 +273,37 @@ async function tickPlan() {
     const run = paper.simulate({ ceCandles: alignedCe, peCandles: alignedPe, ...inputs, finalize: false });
     const hadOrder = await manageOrder(run);
     if (hadOrder || plan.activeOrderId || plan.paused) return;
+    // Match NIFTY's initial deep-break rule using fresh broker quotes. A
+    // marketable Dhan limit is sent only after the opposite leg reaches High.
+    // Re-entries continue through the shared completed-candle confirmation.
+    if (!run.entry && !plan.lastEntryHandledAt && !plan.lastExitHandledAt && !plan.pendingCorrelationId) {
+      const ceQuote = quotePrice(quoteData, plan.pair.exchangeSegment, plan.pair.CE.securityId);
+      const peQuote = quotePrice(quoteData, plan.pair.exchangeSegment, plan.pair.PE.securityId);
+      const early = assessEarlyBreak({ ce: ceQuote, pe: peQuote, low: plan.public.low, high: plan.public.high,
+        threshold: strategyProfile('GOLDM').deepBreak, previousSide: plan.earlyBreakSide });
+      if (early.state === 'INVALIDATED' || early.state === 'AMBIGUOUS') {
+        plan.earlyBreakSide = null;
+        setState('EARLY_BREAK_INVALIDATED', 'The GOLDM deep-break signal is invalid or ambiguous. Waiting for a fresh setup.');
+        return;
+      }
+      if (early.breakSide) {
+        plan.earlyBreakSide = early.breakSide;
+        if (early.state === 'WAITING_HIGH') {
+          setState('EARLY_DEEP_BREAK_SIGNAL', `${early.breakSide} is more than ₹${strategyProfile('GOLDM').deepBreak} below Low. Waiting for ${early.entrySide} to reach High ₹${plan.public.high.toFixed(2)}.`);
+          return;
+        }
+        const offset = strategyProfile('GOLDM').entryOffset;
+        const rawLimit = early.entryQuote > plan.public.high ? early.entryQuote + offset : plan.public.high;
+        const tick = Number(plan.public.tickSize);
+        const limit = Number((Math.ceil(rawLimit / tick - 1e-8) * tick).toFixed(2));
+        if (limit >= plan.public.targets[0]) {
+          setState('WAITING_FOR_CONTINUATION', 'The GOLDM entry limit has reached T1. Waiting for the shared completed-candle continuation checks.');
+          return;
+        }
+        await sendEntry({ trades: [], events: [] }, { timestamp: Date.now(), price: limit, message: `Early deep-break BUY ${early.entrySide}` }, early.entryQuote);
+        return;
+      }
+    }
     const entries = (run.events || []).filter(event => ['ENTRY', 'CONTINUATION_ENTRY', 'BREAK_REENTRY_ENTRY'].includes(event.type) && Number(event.timestamp || 0) > Number(plan.lastEntryHandledAt || 0));
     const entry = entries.at(-1);
     if (!entry) {

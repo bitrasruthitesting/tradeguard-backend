@@ -9,6 +9,7 @@ const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
 const dhanMaster = require('./dhanInstrumentMaster');
 const dhanCandles = require('./dhanCandles');
+const { strategyProfile } = require('./strategyProfile');
 const dhanLive = require('./dhanLive');
 
 const router = express.Router();
@@ -17,7 +18,7 @@ function addCandleScanTimeline(run, ceCandles, peCandles, levels, sessionStart, 
   const peByTimestamp = new Map(peCandles.map(candle => [Number(candle[0]), candle]));
   const scans = [];
   const eligibleTimes = new Set();
-  const deepThreshold = String(levels.underlying).toUpperCase() === 'GOLDM' ? 100 : 20;
+  const deepThreshold = strategyProfile(levels.underlying).deepBreak;
   for (const ce of ceCandles) {
     const timestamp = Number(ce[0]);
     const pe = peByTimestamp.get(timestamp);

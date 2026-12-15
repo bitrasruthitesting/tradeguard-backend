@@ -2,6 +2,8 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const continuationRules = require('./continuationRules');
+const { strategyProfile } = require('./strategyProfile');
+const niftyStrategy = strategyProfile('NIFTY');
 const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
 const livePlanHistory = require('./livePlanHistory');
@@ -433,7 +435,7 @@ async function findEntryOrder(orders) { return orders.find(order => plan.entryOr
 function finishOrContinueAfterExit(reason, exitAverage) {
   plan.exitPending = false;
   plan.exitOrderIds = [];
-  if (niftyMinuteOfDay() >= 15 * 60 + 25) {
+  if (niftyMinuteOfDay() >= niftyStrategy.cutoffMinute) {
     plan.noMoreEntries = true;
     plan.awaitingContinuation = false;
     plan.pendingBreakReentry = false;
@@ -571,7 +573,7 @@ function skipEntryForTradeRisk(entryPrice) {
 }
 
 async function placeEntry(quote, reversalQuote, orders = []) {
-  if (niftyMinuteOfDay() >= 15 * 60 + 25) {
+  if (niftyMinuteOfDay() >= niftyStrategy.cutoffMinute) {
     plan.noMoreEntries = true;
     plan.awaitingContinuation = false;
     plan.pendingBreakReentry = false;
@@ -598,7 +600,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const breakReentry = plan.signal?.type === 'BREAK_REENTRY';
   const continuationEntry = ['CONTINUATION', 'TARGET_REENTRY'].includes(plan.signal?.type);
   const lateEntry = ltp > plan.entryTrigger || continuationEntry;
-  const lateLimit = lateEntry ? ltp + 5 : null;
+  const lateLimit = lateEntry ? ltp + niftyStrategy.entryOffset : null;
   const { triggerPrice, limitPrice: limit } = buyTriggerLimitPrices(lateEntry ? lateLimit - 0.5 : plan.entryTrigger, plan.public.tickSize);
   if (breakReentry) {
     const targetIndex = plan.public.targets.findIndex(target => target > limit);
@@ -697,7 +699,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const reversalDataMissing = !Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0;
     const reversalLtp = reversalDataMissing ? null : paiseToRupees(reversalLtpPaise);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
-    const atCloseCutoff = minuteOfDay >= 15 * 60 + 25;
+    const atCloseCutoff = minuteOfDay >= niftyStrategy.cutoffMinute;
     const reversalInvalidated = reversalLtp != null && reversalLtp >= plan.public.low;
     const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
@@ -1020,7 +1022,7 @@ async function tick() {
       else setState('EXIT_PENDING', 'Exit request was sent. The position is still open; check SAHI and do not submit a duplicate exit.');
       return;
     }
-    if (minuteOfDay >= 15 * 60 + 25 && plan.fillQty <= 0 && !plan.recoveredPosition && !plan.entryOrderIds.length) {
+    if (minuteOfDay >= niftyStrategy.cutoffMinute && plan.fillQty <= 0 && !plan.recoveredPosition && !plan.entryOrderIds.length) {
       plan.noMoreEntries = true;
       plan.awaitingContinuation = false;
       plan.pendingBreakReentry = false;
@@ -1049,7 +1051,7 @@ async function tick() {
       }
       plan.fillQty = qty;
       if (await checkOppositeLegReversal(quoteData[String(plan.reversalInstrumentId)], orders)) return;
-      if (minuteOfDay >= 15 * 60 + 25) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
+      if (minuteOfDay >= niftyStrategy.cutoffMinute) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
       else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       return;
     }
@@ -1091,7 +1093,7 @@ async function tick() {
       const oppositeCandleSeries = commonCompletedTimes.map(time => oppositeCandlesByTime.get(time));
       const completedEntry = entryCandleSeries.at(-1);
       const completedOpposite = oppositeCandleSeries.at(-1);
-      const entryConfirmation = continuationRules.assessContinuation({ candles: entryCandleSeries, oppositeCandles: oppositeCandleSeries, entrySide: plan.entrySide, index: entryCandleSeries.length - 1, oppositeBar: completedOpposite, low: plan.public.low, reference: plan.public.high, targets: plan.public.targets, entryOffset: 5, tickSize: plan.public.tickSize, fixedStop: plan.public.low });
+      const entryConfirmation = continuationRules.assessContinuation({ candles: entryCandleSeries, oppositeCandles: oppositeCandleSeries, entrySide: plan.entrySide, index: entryCandleSeries.length - 1, oppositeBar: completedOpposite, low: plan.public.low, reference: plan.public.high, targets: plan.public.targets, entryOffset: niftyStrategy.entryOffset, tickSize: plan.public.tickSize, fixedStop: plan.public.low });
       if (!entryConfirmation.ok) {
         setState('WAITING_FOR_BREAK_REENTRY', `The breakout remains active and the live quote reached High, but the latest completed candle has not passed the shared continuation filters. ${entryConfirmation.reason} Waiting for the next qualifying candle; no order sent.`);
         return;
@@ -1099,7 +1101,7 @@ async function tick() {
       plan.signal = { type: 'BREAK_REENTRY', time: Date.now(), breakSide, entrySide: plan.entrySide };
       plan.currentStop = entryConfirmation.stop;
       plan.entryTrigger = plan.public.high;
-      plan.nextTargetIndex = plan.public.targets.findIndex(target => target > entryLtp + 5);
+      plan.nextTargetIndex = plan.public.targets.findIndex(target => target > entryLtp + niftyStrategy.entryOffset);
       if (plan.nextTargetIndex < 0) { setState('CONTINUATION_EXHAUSTED', `The live quote plus the ₹5 entry allowance has reached the last configured target T${plan.public.targets.length}; no higher target remains, so no entry order was sent.`); plan.noMoreEntries = true; return; }
       setState('BREAK_REENTRY_SIGNAL', `${breakSide} remains below Low and ${plan.entrySide} has reclaimed High. Completed-candle filters passed: RSI(14) ${entryConfirmation.rsi} rising, premium above session VWAP ₹${entryConfirmation.vwap.toFixed(2)}, volume ${entryConfirmation.volumeRatio}× recent average, and paired OI ${entryConfirmation.oi}${entryConfirmation.oiSkew == null ? '' : ` (${entryConfirmation.oiSkew}pp skew)`}. Submitting the normal risk-checked NIFTY trigger-limit entry with structural stop ₹${entryConfirmation.stop.toFixed(2)}.`, { lastEvent: { type: 'BREAK_REENTRY_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, entryLtp, rsi: entryConfirmation.rsi, vwap: entryConfirmation.vwap, volumeRatio: entryConfirmation.volumeRatio, oi: entryConfirmation.oi, oiSkew: entryConfirmation.oiSkew, stop: entryConfirmation.stop } });
       await placeEntry(entryQuote, quoteData[String(plan.reversalInstrumentId)], orders);
@@ -1108,11 +1110,11 @@ async function tick() {
     if (!plan.awaitingContinuation && !plan.signal && !plan.entryOrderIds.length && plan.freshSignalResetSeen) {
       const ceLtp = paiseToRupees(Number(quoteData[String(plan.pair.ce.id)]?.last_trade_price || 0));
       const peLtp = paiseToRupees(Number(quoteData[String(plan.pair.pe.id)]?.last_trade_price || 0));
-      const ceDeepBreak = ceLtp > 0 && ceLtp <= plan.public.low - 10;
-      const peDeepBreak = peLtp > 0 && peLtp <= plan.public.low - 10;
+      const ceDeepBreak = ceLtp > 0 && ceLtp < plan.public.low - niftyStrategy.deepBreak;
+      const peDeepBreak = peLtp > 0 && peLtp < plan.public.low - niftyStrategy.deepBreak;
       if (ceDeepBreak && peDeepBreak) {
         plan.freshSignalResetSeen = false;
-        setState('AMBIGUOUS_SIGNAL', `Both NIFTY option quotes are at least ₹10 below Low ₹${plan.public.low.toFixed(2)}. No order sent; waiting for a reset and one unambiguous break.`);
+        setState('AMBIGUOUS_SIGNAL', `Both NIFTY option quotes are more than ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. No order sent; waiting for a reset and one unambiguous break.`);
         return;
       }
       if (ceDeepBreak || peDeepBreak) {
@@ -1125,7 +1127,7 @@ async function tick() {
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-        setState('EARLY_DEEP_BREAK_SIGNAL', `${breakSide} live premium ₹${breakLtp.toFixed(2)} is at least ₹10 below Low ₹${plan.public.low.toFixed(2)}. Triggering the opposite ${plan.entrySide} now: High ₹${plan.public.high.toFixed(2)} if not crossed, otherwise live quote +₹5. Normal stop, risk, and reversal checks still apply.`, { lastEvent: { type: 'EARLY_DEEP_BREAK_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, threshold: plan.public.low - 10 } });
+        setState('EARLY_DEEP_BREAK_SIGNAL', `${breakSide} live premium ₹${breakLtp.toFixed(2)} is more than ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Triggering the opposite ${plan.entrySide} now: High ₹${plan.public.high.toFixed(2)} if not crossed, otherwise live quote +₹${niftyStrategy.entryOffset}. Normal stop, risk, and reversal checks still apply.`, { lastEvent: { type: 'EARLY_DEEP_BREAK_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, threshold: plan.public.low - niftyStrategy.deepBreak } });
         await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
         return;
       }
@@ -1147,11 +1149,11 @@ async function tick() {
         const entryBarIndex = entryBars.findIndex(item => item.time === time);
         const fixedStop = plan.signal?.type === 'TARGET_REENTRY' ? plan.pendingReentry?.stop : null;
         const isTargetReentry = plan.signal?.type === 'TARGET_REENTRY';
-        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[referenceIndex], targets: plan.public.targets, entryOffset: 5, tickSize: plan.public.tickSize, fixedStop, targetReclaim: isTargetReentry, maxRiskInr: tradeRisk.marketRiskLimits().NIFTY, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1) });
+        const confirmation = continuationRules.assessContinuation({ candles: entryBars, oppositeCandles: oppositeBars, entrySide: plan.entrySide, index: entryBarIndex, oppositeBar, low: plan.public.low, reference: plan.public.targets[referenceIndex], targets: plan.public.targets, entryOffset: niftyStrategy.entryOffset, tickSize: plan.public.tickSize, fixedStop, targetReclaim: isTargetReentry, maxRiskInr: tradeRisk.marketRiskLimits().NIFTY, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1) });
         if (!confirmation.ok) { lastFilterReason = confirmation.reason; continue; }
         const liveEntryQuote = paiseToRupees(Number(quoteData[String(plan.entryInstrumentId)]?.last_trade_price || 0));
         if (!(liveEntryQuote > 0)) { setState('SIGNAL_DATA_UNAVAILABLE', 'A continuation candle qualified, but the live option quote is unavailable. No order sent.'); return; }
-        const projectedLimit = liveEntryQuote + 5;
+        const projectedLimit = liveEntryQuote + niftyStrategy.entryOffset;
         const nextTargetIndex = plan.public.targets.findIndex(target => target > projectedLimit);
         if (nextTargetIndex < 0) {
           setState('CONTINUATION_EXHAUSTED', `The current live quote plus the ₹5 entry allowance has reached the last configured target T${plan.public.targets.length}. There is no higher configured objective, so no continuation order will be sent.`);
@@ -1180,7 +1182,7 @@ async function tick() {
         const stop = orders.find(order => String(order.order_id) === plan.stopOrderId);
         if (!stop || !activeOrder(stop)) { setState('PROTECTION_UNCONFIRMED', 'The position is open but SAHI has not confirmed an active protective stop. Check SAHI immediately.'); guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY stop is not confirmed', message: 'A live NIFTY position does not have a confirmed active stop in the latest order snapshot.', action: 'Check the broker position and place/confirm its stop directly in SAHI.' }); return; }
         if (await checkOppositeLegReversal(quoteData[String(plan.reversalInstrumentId)], orders)) return;
-        if (minuteOfDay >= 15 * 60 + 25) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
+        if (minuteOfDay >= niftyStrategy.cutoffMinute) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
         else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       }
       return;
