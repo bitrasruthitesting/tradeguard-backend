@@ -590,7 +590,17 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
-app.get('/api/nifty/live-plan', (_req, res) => res.json(liveNifty.status()));
+app.get('/api/nifty/live-plan', async (_req, res) => {
+  const live = liveNifty.status();
+  // Reuse the shared account poll while the NIFTY status page is open.
+  // A disarmed strategy has no monitor reads of its own.
+  if (!live.armed && Date.now() - Math.max(cache.attempted.positions, cache.attempted.orders) >= 60000) {
+    await poll();
+  }
+  const accountReadAt = cache.times.positions && cache.times.orders
+    ? Math.min(cache.times.positions, cache.times.orders) : null;
+  res.json({ ...live, lastAccountReadAt: accountReadAt });
+});
 app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
