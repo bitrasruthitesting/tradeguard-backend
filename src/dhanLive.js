@@ -146,7 +146,10 @@ async function arm(input, key) {
 async function candlePair() {
   const fromTime = plan.public.underlying === 'NIFTY' ? '09:15:00' : '09:00:00';
   const fromDate = `${plan.public.date} ${fromTime}`;
-  const toDate = new Intl.DateTimeFormat('sv-SE', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date()).replace('T', ' ');
+  // Request only completed candles. Both legs share a stable five-minute
+  // boundary so repeated monitor cycles reuse the same historical response.
+  const completedBoundary = new Date(Math.floor(Date.now() / 300000) * 300000);
+  const toDate = new Intl.DateTimeFormat('sv-SE', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(completedBoundary).replace('T', ' ');
   const instrument = plan.public.underlying === 'NIFTY' ? 'OPTIDX' : 'OPTFUT';
   const [ce, pe] = await Promise.all([dhan.historicalCandles({ securityId: plan.pair.CE.securityId, exchangeSegment: plan.pair.exchangeSegment, instrument, fromDate, toDate, interval: '5', oi: true }), dhan.historicalCandles({ securityId: plan.pair.PE.securityId, exchangeSegment: plan.pair.exchangeSegment, instrument, fromDate, toDate, interval: '5', oi: true })]);
   return { ce: series(ce), pe: series(pe) };
@@ -288,6 +291,10 @@ async function tickPlan() {
     if (ltp > Number(entry.price)) { setState('ENTRY_PRICE_NOT_AVAILABLE', `Current ${side} quote ₹${ltp.toFixed(2)} is above strategy limit ₹${Number(entry.price).toFixed(2)}. No chase order was sent; waiting for an eligible price/signal.`); return; }
     await sendEntry(run, entry, ltp);
   } catch (error) {
+    if (plan && error.code === 'DHAN_RATE_LIMITED' && !error.writeAttempted && !plan.pendingCorrelationId) {
+      setState('RATE_LIMIT_WAIT', 'Dhan read polling is cooling down after a rate limit. The monitor will retry reads after the cooldown. Verify any open position and its protection in Dhan while data is unavailable.');
+      return;
+    }
     if (plan) { plan.paused = true; setState('EXECUTION_ERROR', `${error.message} The Dhan plan is paused; reconcile positions and orders in Dhan before resuming.`); }
   }
 }

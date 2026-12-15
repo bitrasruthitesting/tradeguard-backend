@@ -1,5 +1,7 @@
 'use strict';
 
+const requestGate = require('./dhanRequestGate');
+
 const API_BASE_URL = String(process.env.DHAN_API_BASE_URL || 'https://api.dhan.co/v2').replace(/\/$/, '');
 const AUTH_BASE_URL = String(process.env.DHAN_AUTH_BASE_URL || 'https://auth.dhan.co').replace(/\/$/, '');
 const requestTimeoutMs = Math.max(1000, Number(process.env.DHAN_REQUEST_TIMEOUT_MS || 10000));
@@ -37,6 +39,7 @@ function status() {
   }
   return {
     configured,
+    rateLimit: requestGate.status(),
     clientIdConfigured: Boolean(auth.clientId),
     tokenConfigured: Boolean(auth.accessToken || generatedToken),
     autoAuthEnabled: autoAuth,
@@ -87,6 +90,13 @@ async function requestJson(url, options = {}) {
     const text = await response.text();
     let body;
     try { body = text ? JSON.parse(text) : {}; } catch { body = { error: 'Dhan returned an unreadable response.' }; }
+    const serialized = JSON.stringify(body);
+    if (response.status === 429 || /"805"\s*:|"(?:errorCode|error_code|code)"\s*:\s*"?805\b|too many requests/i.test(serialized)) {
+      requestGate.recordLimit(response.headers.get('retry-after'));
+      const error = new DhanApiError('Dhan rate limit reached. Polling is cooling down. Reconcile any submitted order before retrying.', 429, 'DHAN_RATE_LIMITED');
+      error.retryAfterMs = requestGate.status().retryAfterSeconds * 1000;
+      throw error;
+    }
     if (!response.ok) {
       const detail = body?.error || body?.message || body?.remarks || body?.errorMessage || body?.error_message || body?.error_description || body?.errors;
       const reason = String(typeof detail === 'string' ? detail : detail ? JSON.stringify(detail) : Object.keys(body || {}).length ? JSON.stringify(body) : `Dhan API returned HTTP ${response.status}.`).slice(0, 500);
@@ -131,7 +141,14 @@ async function authHeaders() {
 }
 
 async function api(path, { method = 'GET', body } = {}) {
-  return requestJson(`${API_BASE_URL}${path}`, { method, headers: await authHeaders(), ...(body == null ? {} : { body: JSON.stringify(body) }) });
+  const read = method === 'GET' || /^\/(marketfeed|charts|optionchain)\//.test(path);
+  const ttl = !read ? 0 : path === '/profile' ? 60000 : /^\/(orders|positions|super\/orders)$/.test(path) ? 8000 : path.startsWith('/charts/intraday') ? 240000 : path.startsWith('/marketfeed/') ? 2500 : 5000;
+  const key = read ? `${method}:${path}:${JSON.stringify(body ?? null)}` : null;
+  return requestGate.run({ key, ttl, write: !read, execute: async () => {
+    const headers = await authHeaders();
+    try { return await requestJson(`${API_BASE_URL}${path}`, { method, headers, ...(body == null ? {} : { body: JSON.stringify(body) }) }); }
+    catch (error) { if (!read) error.writeAttempted = true; throw error; }
+  } });
 }
 
 async function profile() { return api('/profile'); }
@@ -215,4 +232,4 @@ async function expiredOptionCandles({ securityId, exchangeSegment, instrument, e
   } });
 }
 
-module.exports = { DhanApiError, credentials, status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, tradeHistory, quotes, ltp, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };
+module.exports = { DhanApiError, credentials, status, rateLimitStatus: requestGate.status, currentTotp, generateTotpAccessToken, profile, orders, positions, superOrders, tradeHistory, quotes, ltp, placeSuperOrder, placeMarketExit, modifySuperOrder, cancelSuperOrderLeg, optionExpiryList, optionChain, historicalCandles, expiredOptionCandles };

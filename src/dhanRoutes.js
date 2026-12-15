@@ -99,6 +99,7 @@ function requireDhanAppKey(req, res, next) {
 router.get('/status', requireAppDataKey, async (_req, res) => {
   const result = dhan.status();
   const live = dhanLive.status();
+  if (result.rateLimit.cooldownActive) return res.json({ ...result, liveOrdersEnabled: live.enabled, livePlan: live, livePlans: live.livePlans, message: `Dhan API is cooling down after a rate limit. Read polling resumes in about ${result.rateLimit.retryAfterSeconds} seconds. Check any open orders in Dhan.` });
   if (!result.configured) return res.json({ ...result, liveOrdersEnabled: live.enabled, livePlan: live, livePlans: live.livePlans, message: 'Add Dhan credentials to the backend VPS environment to check the connection.' });
   try {
     const profile = await dhan.profile();
