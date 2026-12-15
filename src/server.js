@@ -21,6 +21,14 @@ const dhanRoutes = require('./dhanRoutes');
 const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
+function niftyOrderWindowOpen(at = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
+  if (['Sat', 'Sun'].includes(parts.weekday)) return false;
+  const minute = Number(parts.hour) * 60 + Number(parts.minute);
+  return minute >= 9 * 60 + 15 && minute < 15 * 60 + 30;
+}
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -83,7 +91,7 @@ async function refreshQuotes() {
 }
 async function poll() {
   const readPause = sahi.readPauseStatus();
-  if (!sahiPollingEnabled() || !sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
+  if (!sahiPollingEnabled() || !niftyOrderWindowOpen() || !sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
   cache.polling = true;
   try {
     const now = Date.now();
