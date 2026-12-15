@@ -148,6 +148,7 @@ async function candlePair() {
 }
 
 async function sendEntry(run, entry, liveQuote) {
+  if (paper.isEntryCutoffReached(plan.public.underlying)) { setState('ENTRY_CUTOFF', 'GOLDM new entries and re-entries stop at 11:15 pm IST. No Dhan order was sent.'); return; }
   if (!orderWindow(plan.public.underlying).open) { setState('ENTRY_CUTOFF', `${plan.public.underlying} order placement is closed for today. No Dhan order was sent.`); return; }
   const timestamp = Number(entry.timestamp || 0);
   if (timestamp <= plan.lastEntryHandledAt) return;
@@ -173,7 +174,7 @@ async function sendEntry(run, entry, liveQuote) {
   if (positionQty(positions, contract.securityId) !== 0 || (Array.isArray(superOrders) && superOrders.some(row => String(row.securityId) === contract.securityId && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))))) {
     setState('BROKER_STATE_BLOCKED', 'Dhan reports an existing position or active order for this option. The strategy paused without placing a duplicate.'); return;
   }
-  if (!orderWindow(plan.public.underlying).open) { setState('ENTRY_CUTOFF', `${plan.public.underlying} order placement closed while broker state was being checked. No Dhan order was sent.`); return; }
+  if (!orderWindow(plan.public.underlying).open || paper.isEntryCutoffReached(plan.public.underlying)) { setState('ENTRY_CUTOFF', `${plan.public.underlying} entry cutoff was reached while broker state was being checked. No Dhan order was sent.`); return; }
   plan.pendingCorrelationId = `TG${plan.public.underlying}${timestamp}`.slice(0, 30); persist();
   const response = await dhan.placeSuperOrder({ correlationId: plan.pendingCorrelationId, transactionType: 'BUY', exchangeSegment: plan.pair.exchangeSegment, productType: 'INTRADAY', orderType: 'LIMIT', securityId: contract.securityId, quantity: plan.public.quantity, price: entryPrice, targetPrice: plan.public.takeProfit, stopLossPrice: stopPlan.stop, trailingJump: 0 });
   plan.activeOrderId = String(response.orderId || response.order_id || '');
@@ -274,6 +275,10 @@ async function tickPlan() {
     const run = paper.simulate({ ceCandles: alignedCe, peCandles: alignedPe, ...inputs, finalize: false });
     const hadOrder = await manageOrder(run);
     if (hadOrder || plan.activeOrderId || plan.paused) return;
+    if (paper.isEntryCutoffReached(plan.public.underlying)) {
+      setState('ENTRY_CUTOFF', 'GOLDM new entries and re-entries stop at 11:15 pm IST. Existing positions remain under protection monitoring.');
+      return;
+    }
     // Match NIFTY's initial deep-break rule using fresh broker quotes. A
     // marketable Dhan limit is sent only after the opposite leg reaches High.
     // Re-entries continue through the shared completed-candle confirmation.
