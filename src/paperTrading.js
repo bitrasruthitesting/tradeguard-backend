@@ -380,7 +380,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         const target = levels.targets[targetIndex];
         targetTouchedThisBar = true;
         highestTouchedTarget = Math.max(highestTouchedTarget, targetIndex);
-        if (targetIndex > lastBookedTarget && remainingLots > 1) {
+        if (!levels.checkpointOnly && targetIndex > lastBookedTarget && remainingLots > 1) {
           const pnl = money((target - current.entryPrice) * pnlScale);
           realized += pnl; remainingLots -= 1;
           events.push({ timestamp, type: 'TARGET_BOOK', target: targetIndex + 1, price: target, lots: 1, quantity: qty, pnl, message: `T${targetIndex + 1} limit touched; booked one lot at ₹${target.toFixed(2)} and kept the remaining lots running.` });

@@ -8,6 +8,7 @@ const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
 const dhanMaster = require('./dhanInstrumentMaster');
+const dhanCandles = require('./dhanCandles');
 const dhanLive = require('./dhanLive');
 
 const router = express.Router();
@@ -199,25 +200,42 @@ router.post('/strategy/backtest', requireAppDataKey, async (req, res) => {
   if (backtestBusy) return res.status(429).json({ error: 'A Dhan strategy backtest is already running. Wait for it to finish.', code: 'BACKTEST_ALREADY_RUNNING' });
   backtestBusy = true;
   try {
-    if (!sahi.configured()) return res.status(503).json({ error: 'Archived historical option-candle data is not configured on the backend for expired-contract replay.' });
     const input = paperTrading.validate(req.body || {});
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
     if (input.date > today) return res.status(400).json({ error: 'A backtest date cannot be in the future.' });
-    const pair = await scripMaster.optionPair(input.underlying, input.strike, input.expiry, input.date);
     const isNifty = input.underlying === 'NIFTY';
     const from = paperTrading.istTimestamp(input.date, isNifty ? '09:15:00' : '09:00:00');
     const to = paperTrading.istTimestamp(input.date, isNifty ? '15:30:00' : '23:30:00');
-    const [ceCandles, peCandles] = await Promise.all([
-      sahi.candles(pair.ce.id, '5m', from, to, true),
-      sahi.candles(pair.pe.id, '5m', from, to, true)
-    ]);
+    let pair, ceCandles, peCandles, inputs, dataSource;
+    const currentGoldm = !isNifty && input.date === today;
+    if (currentGoldm) {
+      const selected = (await dhanMaster.pairs('GOLDM')).find(item => item.expiry === input.expiry && item.strike === input.strike);
+      if (!selected) throw new Error('The selected GOLDM expiry and strike are not in the current Dhan contract master.');
+      inputs = dhanCandles.goldmStrategyInputs(input, selected);
+      if (Date.now() < from + 300000) throw new Error('No completed GOLDM session candle is available yet.');
+      const end = Date.now() >= to ? `${input.date} 23:30:00` : dhanCandles.completedBoundaryIST();
+      const candles = await dhanCandles.goldmPair(selected, `${input.date} 09:00:00`, end);
+      const completed = candle => candle[0] >= from && candle[0] + 300000 <= Math.min(Date.now(), to);
+      ceCandles = candles.ce.filter(completed); peCandles = candles.pe.filter(completed);
+      pair = { ...selected, ce: selected.CE, pe: selected.PE, market: 'MCX_COMM' };
+      dataSource = 'Dhan completed GOLDM option candles. Replay uses the same strategy inputs as live monitoring.';
+    } else {
+      if (!sahi.configured()) return res.status(503).json({ error: 'Archived historical option-candle data is not configured on the backend for expired-contract replay.' });
+      pair = await scripMaster.optionPair(input.underlying, input.strike, input.expiry, input.date);
+      [ceCandles, peCandles] = await Promise.all([
+        sahi.candles(pair.ce.id, '5m', from, to, true),
+        sahi.candles(pair.pe.id, '5m', from, to, true)
+      ]);
+      inputs = { levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier, ...(!isNifty ? { checkpointOnly: true } : {}) }, instruments: pair };
+      dataSource = 'Archived option candles; broker orders are not used in replay.';
+    }
     if (!ceCandles.some(candle => Number(candle[5]) > 0) || !peCandles.some(candle => Number(candle[5]) > 0)) throw new Error(`No archived 5-minute option candles were found for both selected ${input.underlying} legs on ${input.date}.`);
-    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, ...inputs, finalize: !currentGoldm || Date.now() >= to });
     addCandleScanTimeline(run, ceCandles, peCandles, input, from, to);
     run.mode = 'DHAN_STRATEGY_BACKTEST';
     run.levels.takeProfit = input.takeProfit ?? null;
     paperTrading.saveRun(run);
-    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource: 'Archived option candles; broker orders are not used in replay.' });
+    res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, dataSource });
   } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? error.statusCode : 400).json({ error: String(error.message || 'Backtest failed.').replace(/\bSAHI\b/gi, 'historical data service'), ...(error.code ? { code: error.code } : {}) }); }
   finally { backtestBusy = false; }
 });

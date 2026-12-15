@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const dhan = require('./dhanApi');
 const master = require('./dhanInstrumentMaster');
+const dhanCandles = require('./dhanCandles');
 const paper = require('./paperTrading');
 const risk = require('./tradeRisk');
 // Keep Dhan live strategy events separate from the legacy SAHI monitor history.
@@ -74,18 +75,6 @@ function status() {
     state: primary?.state || latest.state, message: primary?.message || latest.message,
     history: history.get('NIFTY').concat(history.get('GOLDM')).sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).slice(-100) };
 }
-function series(raw) {
-  const data = raw?.data || raw || {};
-  const times = data.timestamp || data.timestamps || [];
-  const opens = data.open || []; const highs = data.high || []; const lows = data.low || []; const closes = data.close || [];
-  const volumes = data.volume || []; const oi = data.open_interest || data.openInterest || data.oi || [];
-  return times.map((value, i) => {
-    let stamp = Number(value);
-    if (!Number.isFinite(stamp)) stamp = Date.parse(value);
-    else if (stamp < 1e12) stamp *= 1000;
-    return [stamp, Math.round(Number(opens[i]) * 100), Math.round(Number(highs[i]) * 100), Math.round(Number(lows[i]) * 100), Math.round(Number(closes[i]) * 100), Number(volumes[i] || 0), Number(oi[i] || 0)];
-  }).filter(c => c.every(Number.isFinite) && c[0] > 0).sort((a, b) => a[0] - b[0]);
-}
 function quotePrice(payload, segment, securityId) {
   const row = payload?.data?.[segment]?.[String(securityId)] || payload?.[segment]?.[String(securityId)] || {};
   const value = Number(row.last_price ?? row.LTP ?? row.ltp);
@@ -138,7 +127,7 @@ async function armUnsafe(input, key) {
   if (ids.some(id => positionQty(positions, id) !== 0)) throw new Error('Dhan already reports a position in the selected CE/PE. Reconcile it before arming; no order was placed.');
   const busyOrder = (Array.isArray(superOrders) ? superOrders : []).find(row => ids.includes(String(row.securityId)) && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row)));
   if (busyOrder) throw new Error(`Dhan has an active Super Order ${busyOrder.orderId}. Reconcile it before arming; no duplicate order was placed.`);
-  plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels: { ...levels, lots: 1 }, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
+  plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
   plans[market] = plan;
   setState('ARMED_WAITING_SIGNAL', 'Dhan plan armed. Waiting for the shared strategy to confirm a completed 5-minute setup; no order has been sent.');
   return status();
@@ -152,15 +141,7 @@ async function arm(input, key) {
 }
 
 async function candlePair() {
-  const fromTime = plan.public.underlying === 'NIFTY' ? '09:15:00' : '09:00:00';
-  const fromDate = `${plan.public.date} ${fromTime}`;
-  // Request only completed candles. Both legs share a stable five-minute
-  // boundary so repeated monitor cycles reuse the same historical response.
-  const completedBoundary = new Date(Math.floor(Date.now() / 300000) * 300000);
-  const toDate = new Intl.DateTimeFormat('sv-SE', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(completedBoundary).replace('T', ' ');
-  const instrument = plan.public.underlying === 'NIFTY' ? 'OPTIDX' : 'OPTFUT';
-  const [ce, pe] = await Promise.all([dhan.historicalCandles({ securityId: plan.pair.CE.securityId, exchangeSegment: plan.pair.exchangeSegment, instrument, fromDate, toDate, interval: '5', oi: true }), dhan.historicalCandles({ securityId: plan.pair.PE.securityId, exchangeSegment: plan.pair.exchangeSegment, instrument, fromDate, toDate, interval: '5', oi: true })]);
-  return { ce: series(ce), pe: series(pe) };
+  return dhanCandles.goldmPair(plan.pair, `${plan.public.date} 09:00:00`, dhanCandles.completedBoundaryIST());
 }
 
 async function sendEntry(run, entry, liveQuote) {
@@ -286,7 +267,8 @@ async function tickPlan() {
     const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t));
     if (!shared.length) { setState('WAITING_FOR_CANDLES', 'Waiting for aligned completed Dhan 5-minute candles for both option legs. No order has been sent.'); return; }
     const alignedCe = ce.filter(c => shared.includes(c[0])); const alignedPe = pe.filter(c => shared.includes(c[0]));
-    const run = paper.simulate({ ceCandles: alignedCe, peCandles: alignedPe, levels: plan.levels, instruments: { ce: plan.pair.CE, pe: plan.pair.PE, tickSize: plan.pair.tickSize, priceMultiplier: plan.pair.priceMultiplier }, finalize: false });
+    const inputs = dhanCandles.goldmStrategyInputs({ ...plan.levels, lots: plan.public.lots, lotSize: plan.public.lotSize }, plan.pair);
+    const run = paper.simulate({ ceCandles: alignedCe, peCandles: alignedPe, ...inputs, finalize: false });
     const hadOrder = await manageOrder(run);
     if (hadOrder || plan.activeOrderId || plan.paused) return;
     const entries = (run.events || []).filter(event => ['ENTRY', 'CONTINUATION_ENTRY', 'BREAK_REENTRY_ENTRY'].includes(event.type) && Number(event.timestamp || 0) > Number(plan.lastEntryHandledAt || 0));
