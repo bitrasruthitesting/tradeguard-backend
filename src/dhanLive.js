@@ -99,6 +99,10 @@ function orderRow(superOrders, orderId) { return (Array.isArray(superOrders) ? s
 function orderStatus(row) { return String(row?.orderStatus ?? row?.order_status ?? '').toUpperCase(); }
 function legStatus(row, legName) { const leg = row?.legDetails?.find?.(item => String(item.legName ?? item.leg_name).toUpperCase() === legName); return String(leg?.orderStatus ?? leg?.order_status ?? '').toUpperCase(); }
 function inactiveLeg(status) { return ['CANCELLED', 'REJECTED', 'TRADED', 'FILLED', 'EXPIRED', 'INACTIVE'].includes(String(status || '').toUpperCase()); }
+function isGoldmPair(pair) {
+  return pair?.underlying === 'GOLDM' && pair.exchangeSegment === 'MCX_COMM'
+    && ['CE', 'PE'].every(side => /^\d+$/.test(String(pair[side]?.securityId || '')) && /GOLDM/i.test(String(pair[side]?.symbol || '')));
+}
 function latestStop(run, after) {
   return (run.events || []).filter(event => Number(event.timestamp || 0) >= Number(after || 0) && ['STOP_MOVE', 'TARGET_TRAIL_ARMED'].includes(event.type) && Number(event.stop) > 0).at(-1) || null;
 }
@@ -122,6 +126,7 @@ async function armUnsafe(input, key) {
   const pairs = await master.pairs(market);
   const pair = pairs.find(row => row.expiry === levels.expiry && row.strike === levels.strike);
   if (!pair) throw new Error('The current Dhan security master has no matching CE/PE contracts for this expiry and strike. Refresh the instrument master and select an active contract.');
+  if (market === 'GOLDM' && !isGoldmPair(pair)) throw new Error('The selected contracts could not be verified as Dhan MCX GOLDM options. No plan was armed.');
   if (levels.lotSize !== pair.lotSize) throw new Error(`Units per lot must match Dhan's current contract master (${pair.lotSize}).`);
   const tick = Number(pair.tickSize);
   const priceLevels = [levels.high, levels.low, ...levels.targets, levels.takeProfit].filter(value => value != null);
@@ -263,6 +268,11 @@ async function manageOrder(run) {
 async function tickPlan() {
   if (!plan || plan.paused || !liveEnabled()) return;
   try {
+    if (plan.public.underlying !== 'GOLDM' || !isGoldmPair(plan.pair)) {
+      plan.paused = true;
+      setState('CONTRACT_REVIEW_REQUIRED', 'The saved Dhan plan is not a verified MCX GOLDM option pair. Monitoring and new orders are paused. Reconcile any existing orders in Dhan before proceeding.');
+      return;
+    }
     if (plan.public.date !== todayIST()) { plan.paused = true; setState('PLAN_DATE_EXPIRED', 'The armed Dhan plan is from a previous IST trading day. It was paused; reconcile broker orders before arming a new day.'); return; }
     const window = orderWindow(plan.public.underlying);
     if (!window.open) {
@@ -281,7 +291,11 @@ async function tickPlan() {
     if (hadOrder || plan.activeOrderId || plan.paused) return;
     const entries = (run.events || []).filter(event => ['ENTRY', 'CONTINUATION_ENTRY', 'BREAK_REENTRY_ENTRY'].includes(event.type) && Number(event.timestamp || 0) > Number(plan.lastEntryHandledAt || 0));
     const entry = entries.at(-1);
-    if (!entry) { setState(run.status || 'ARMED_WAITING_SIGNAL', (run.events || []).at(-1)?.message || 'Waiting for the shared strategy to confirm an eligible completed-candle setup.'); return; }
+    if (!entry) {
+      const message = (run.events || []).at(-1)?.message || 'Waiting for the shared strategy to confirm an eligible completed-candle setup.';
+      setState(run.status || 'ARMED_WAITING_SIGNAL', `GOLDM ${plan.public.expiry} · strike ${plan.public.strike} · MCX_COMM. ${message}`);
+      return;
+    }
     const newestCandle = shared.at(-1);
     if (Number(entry.timestamp) !== Number(newestCandle) || now - (Number(entry.timestamp) + 5 * 60_000) > 5 * 60_000) {
       plan.lastEntryHandledAt = Math.max(Number(plan.lastEntryHandledAt || 0), Number(entry.timestamp || 0)); persist();

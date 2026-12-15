@@ -109,9 +109,10 @@ function assessContinuation({ candles, index, oppositeBar, oppositeCandles = nul
   if (!(risk > 0)) return { ok: false, reason: 'The structural stop is not below the proposed entry.' };
   const nextTargetRoom = targetIndex + 1 < targets.length ? round(Number(targets[targetIndex + 1]) - price) : 0;
   if (reward < risk && (!targetReclaim || nextTargetRoom < risk)) {
+    const priceContext = ` Proposed entry ₹${price.toFixed(2)}, T${targetIndex + 1} ₹${Number(targets[targetIndex]).toFixed(2)}, ${targetReclaim ? 'risk-check' : 'structural'} stop ₹${riskStop.toFixed(2)}. Distances are option premium points per unit.`;
     return { ok: false, reason: targetReclaim
-      ? `Neither the next target (₹${reward.toFixed(2)} room) nor the following target (₹${nextTargetRoom.toFixed(2)} room) offers 1:1 against structural risk ₹${risk.toFixed(2)}.`
-      : `Next target room ₹${reward.toFixed(2)} is below structural risk ₹${risk.toFixed(2)} (less than 1:1).` };
+      ? `Neither the next target (₹${reward.toFixed(2)} room) nor the following target (₹${nextTargetRoom.toFixed(2)} room) offers 1:1 against risk ₹${risk.toFixed(2)}.${priceContext}`
+      : `Next target room ₹${reward.toFixed(2)} is below structural risk ₹${risk.toFixed(2)} (less than 1:1).${priceContext}` };
   }
 
   return { ok: true, index, price, stop, riskStop, targetIndex, runnerTargetIndex: reward < risk ? targetIndex + 1 : targetIndex, targetReclaim, rsi: Number(rsi.toFixed(1)), vwap: round(vwap), volumeRatio: Number(volumeRatio.toFixed(2)), risk, reward, oi: oiStatus, oiSkew: oiSkew == null ? null : Number((oiSkew * 100).toFixed(1)) };
