@@ -1,7 +1,7 @@
 require('dotenv').config();
-// Live order polling and execution are Dhan-only. Keep SAHI available solely
-// as an archived candle source for backtests; never start its legacy live workers.
-process.env.SAHI_POLLING_ENABLED = 'false';
+// Broker routing is market-specific: SAHI owns NIFTY live strategy execution;
+// Dhan owns GOLDM. SAHI polling/live workers start only when the VPS explicitly
+// sets SAHI_POLLING_ENABLED=true. The UI still requires a daily plan arm action.
 const express = require('express');
 const cors = require('cors');
 const sahi = require('./sahi');
@@ -118,7 +118,7 @@ function snapshot() {
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'Dhan monitoring, strategy replay, and guarded NIFTY/GOLDM live orders', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM live strategy, monitoring, and replay', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, dhan: dhanApi.status(), liveOrdersEnabled: dhanApi.status().liveOrdersEnabled, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
