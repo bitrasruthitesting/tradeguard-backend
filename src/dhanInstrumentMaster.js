@@ -74,7 +74,13 @@ function parseReferenceContracts(text) {
     const exchange = get('exchange').toUpperCase(); const segment = get('segment').toUpperCase(); const kind = get('kind').toUpperCase();
     const securityId = get('id'); const expiry = isoDate(get('expiry'));
     if (!/^\d+$/.test(securityId)) continue;
-    if (exchange === 'NSE' && segment === 'I' && name.includes('NIFTY') && (name.includes('50') || get('symbol').toUpperCase() === 'NIFTY')) {
+    const symbol = get('symbol').toUpperCase().replace(/\s+/g, ' ').trim();
+    const custom = get('custom').toUpperCase().replace(/\s+/g, ' ').trim();
+    // Use the NIFTY 50 index itself for ATM selection. A substring match also
+    // catches other NIFTY indices (for example NIFTY NEXT 50), which shifts the
+    // live strike list away from the contracts the user is viewing.
+    const isNifty50 = securityId === '13' || custom === 'NIFTY 50' || symbol === 'NIFTY 50' || (symbol === 'NIFTY' && custom === 'NIFTY 50');
+    if (exchange === 'NSE' && segment === 'I' && isNifty50) {
       references.push({ underlying: 'NIFTY', securityId, exchangeSegment: 'IDX_I', expiry: '' });
     }
     if (exchange === 'MCX' && kind === 'FUTCOM' && name.includes('GOLDM') && expiry) {
