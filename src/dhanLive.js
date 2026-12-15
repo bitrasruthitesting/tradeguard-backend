@@ -8,6 +8,7 @@ const master = require('./dhanInstrumentMaster');
 const dhanCandles = require('./dhanCandles');
 const { strategyProfile } = require('./strategyProfile');
 const { assessEarlyBreak } = require('./earlyBreak');
+const { assessGoldmReentry, candleObjects } = require('./dhanLiveReentry');
 const paper = require('./paperTrading');
 const risk = require('./tradeRisk');
 // Keep Dhan live strategy events separate from the legacy SAHI monitor history.
@@ -102,6 +103,61 @@ function latestStop(run, after) {
 function latestExit(run, after) {
   return (run.events || []).filter(event => Number(event.timestamp || 0) >= Number(after || 0) && ['OPPOSITE_LEG_REVERSAL_EXIT', 'TARGET_REJECTION_EXIT', 'TRAIL_EXIT', 'PER_TRADE_RISK_EXIT', 'STOP_EXIT', 'FIXED_TAKE_PROFIT_EXIT', 'SESSION_EXIT'].includes(event.type)).at(-1) || null;
 }
+function confirmedAverage(row, side = 'BUY') {
+  const value = Number(row?.averageTradedPrice ?? row?.average_traded_price ?? row?.averagePrice ?? (side === 'SELL' ? row?.sellAvg : row?.buyAvg ?? row?.costPrice));
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+function finishConfirmedExit(reason, exitAverage = null, targetIndex = null) {
+  const entrySide = plan.entrySide;
+  const entryAverage = plan.entryAverage;
+  plan.reentry = null;
+  if (['CE', 'PE'].includes(entrySide)) {
+    if (reason === 'TARGET_REJECTION_EXIT' || reason === 'TRAIL_EXIT') {
+      const index = targetIndex ?? Math.max(0, Number(plan.nextTargetIndex || 1) - 1);
+      if (entryAverage && exitAverage > entryAverage && index < plan.public.targets.length - 1) {
+        plan.reentry = { kind: 'TARGET', entrySide, targetIndex: index, stop: plan.currentStop,
+          exitCandle: Math.floor(Date.now() / 300000) * 300000 };
+      }
+    } else if (['STOP_EXIT', 'PER_TRADE_RISK_EXIT', 'BROKER_LOSS_STOP'].includes(reason)) {
+      plan.reentry = { kind: 'BREAK', entrySide };
+    }
+  }
+  // Never reuse a replay entry from before the broker-confirmed exit.
+  plan.lastEntryHandledAt = Math.max(Number(plan.lastEntryHandledAt || 0), Date.now());
+  plan.activeOrderId = null; plan.exitOrderId = null; plan.activeEntryAt = 0;
+  plan.currentStop = null; plan.exitContext = null; plan.entryAverage = null; plan.updatedAt = Date.now();
+  persist();
+}
+// Older armed plans did not save re-entry context. Recover it only from a
+// matched strategy exit and broker-confirmed fills for the same contract.
+async function restoreLegacyReentry(run) {
+  if (plan.reentry !== undefined || plan.activeOrderId || plan.lastEvent?.type !== 'DHAN_EXIT_CONFIRMED') return;
+  const exit = latestExit(run, 0);
+  if (!exit || Number(exit.timestamp) !== Number(plan.lastExitHandledAt)) return;
+  const events = history.get('GOLDM');
+  const exitEvent = events.find(item => item.state === 'EXIT_SUBMITTED' && item.message.startsWith(exit.type));
+  const submitted = events.find(item => item.state === 'ORDER_SUBMITTED' && (!exitEvent || item.at <= exitEvent.at));
+  const orderId = submitted?.message.match(/Dhan Super Order (\d+) submitted/)?.[1];
+  if (!exitEvent || !orderId) return;
+  const [orders, supers, positions] = await Promise.all([dhan.orders(), dhan.superOrders(), dhan.positions()]);
+  // Avoid repeated broker reads for an older plan whose history cannot be
+  // matched. Such a plan continues with the existing replay path.
+  plan.reentry = null; persist();
+  const entry = orderRow(supers, orderId);
+  const exitOrder = orderRow(orders, plan.lastEvent.orderId);
+  const security = String(entry?.securityId ?? '');
+  const side = security === String(plan.pair.CE.securityId) ? 'CE' : security === String(plan.pair.PE.securityId) ? 'PE' : null;
+  if (!side || String(exitOrder?.securityId ?? '') !== security || positionQty(positions, security) !== 0
+    || !['TRADED', 'FILLED', 'COMPLETE', 'COMPLETED'].includes(orderStatus(exitOrder))) return;
+  const entryLeg = entry?.legDetails?.find(leg => String(leg.legName ?? leg.leg_name).toUpperCase() === 'ENTRY_LEG');
+  const entryAverage = confirmedAverage(entryLeg) || confirmedAverage(entry);
+  const exitAverage = confirmedAverage(exitOrder, 'SELL');
+  if (!entryAverage || !exitAverage) return;
+  plan.entrySide = side; plan.entryAverage = entryAverage;
+  const stop = latestStop(run, 0);
+  plan.currentStop = Number(stop?.stop || plan.public.low);
+  finishConfirmedExit(exit.type, exitAverage, exit.target ? Number(exit.target) - 1 : null);
+}
 
 async function armUnsafe(input, key) {
   if (busy) throw Object.assign(new Error('The Dhan monitor is reconciling the other live plan. Retry arming in a few seconds.'), { status: 409 });
@@ -130,7 +186,7 @@ async function armUnsafe(input, key) {
   if (ids.some(id => positionQty(positions, id) !== 0)) throw new Error('Dhan already reports a position in the selected CE/PE. Reconcile it before arming; no order was placed.');
   const busyOrder = (Array.isArray(superOrders) ? superOrders : []).find(row => ids.includes(String(row.securityId)) && !['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row)));
   if (busyOrder) throw new Error(`Dhan has an active Super Order ${busyOrder.orderId}. Reconcile it before arming; no duplicate order was placed.`);
-  plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
+  plan = { public: { underlying: market, date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, quantity: levels.lots * pair.lotSize, high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit, ce: pair.CE, pe: pair.PE, exchangeSegment: pair.exchangeSegment, tickSize: pair.tickSize }, pair, levels, activeOrderId: null, activeEntryAt: 0, currentStop: null, lastEntryHandledAt: 0, lastExitHandledAt: 0, nextTargetIndex: 0, reentry: null, lastEvent: null, armedAt: Date.now(), updatedAt: Date.now(), paused: false };
   plans[market] = plan;
   setState('ARMED_WAITING_SIGNAL', 'Dhan plan armed. Waiting for the shared strategy to confirm a completed 5-minute setup; no order has been sent.');
   return status();
@@ -180,6 +236,8 @@ async function sendEntry(run, entry, liveQuote) {
   plan.activeOrderId = String(response.orderId || response.order_id || '');
   if (!plan.activeOrderId) { plan.paused = true; setState('EXECUTION_UNCERTAIN', 'Dhan did not return an order ID. The plan paused; check the Dhan order book before retrying.'); return; }
   plan.pendingCorrelationId = null; plan.activeEntryAt = timestamp; plan.currentStop = stopPlan.stop; plan.updatedAt = Date.now();
+  plan.entrySide = side; plan.entryAverage = null; plan.nextTargetIndex = Number(entry.targetIndex ?? 0);
+  plan.reentry = null;
   plan.lastEvent = { type: 'DHAN_SUPER_ORDER_SUBMITTED', at: Date.now(), orderId: plan.activeOrderId, contract: contract.symbol, price: entryPrice, stop: stopPlan.stop, takeProfit: plan.public.takeProfit };
   setState('ORDER_SUBMITTED', `Dhan Super Order ${plan.activeOrderId} submitted for ${contract.symbol}; entry limit ₹${entryPrice.toFixed(2)}, broker TP ₹${plan.public.takeProfit.toFixed(2)}, SL ₹${stopPlan.stop.toFixed(2)}.`);
 }
@@ -189,14 +247,21 @@ async function manageOrder(run) {
   const [orders, positions] = await Promise.all([dhan.superOrders(), dhan.positions()]);
   const row = orderRow(orders, plan.activeOrderId);
   if (!row) { plan.paused = true; setState('ORDER_UNRESOLVED', 'Dhan did not return the armed Super Order during reconciliation. The plan paused; check Dhan before resuming.'); return true; }
+  if (!plan.entrySide) plan.entrySide = String(row.securityId) === String(plan.pair.CE.securityId) ? 'CE' : String(row.securityId) === String(plan.pair.PE.securityId) ? 'PE' : null;
   const position = positionQty(positions, row.securityId);
+  if (position > 0) {
+    const positionRow = (Array.isArray(positions) ? positions : []).find(item => String(item.securityId ?? item.security_id) === String(row.securityId));
+    const average = confirmedAverage(positionRow) || confirmedAverage(row) || plan.entryAverage || null;
+    if (average && average !== plan.entryAverage) { plan.entryAverage = average; persist(); }
+  }
   if (plan.exitOrderId) {
     const exitOrders = await dhan.orders();
     const exitOrder = (Array.isArray(exitOrders) ? exitOrders : []).find(item => String(item.orderId ?? item.order_id ?? '') === String(plan.exitOrderId));
     const exitStatus = String(exitOrder?.orderStatus ?? exitOrder?.order_status ?? '').toUpperCase();
     if (position === 0 && ['TRADED', 'FILLED', 'COMPLETE', 'COMPLETED'].includes(exitStatus)) {
       plan.lastEvent = { type: 'DHAN_EXIT_CONFIRMED', at: Date.now(), orderId: plan.exitOrderId };
-      plan.activeOrderId = null; plan.exitOrderId = null; plan.activeEntryAt = 0; plan.currentStop = null; plan.updatedAt = Date.now(); persist();
+      const context = plan.exitContext || {};
+      finishConfirmedExit(context.reason, confirmedAverage(exitOrder, 'SELL'), context.targetIndex);
       setState('POSITION_CLOSED', 'Dhan confirms the strategy exit is filled and the selected option is flat. Waiting for the next eligible shared-strategy setup.');
       return true;
     }
@@ -218,7 +283,9 @@ async function manageOrder(run) {
   if (!position) {
     if (['CLOSED', 'CANCELLED', 'REJECTED', 'EXPIRED', 'TRADED'].includes(orderStatus(row))) {
       plan.lastEvent = { type: 'DHAN_ORDER_CLOSED', at: Date.now(), orderId: plan.activeOrderId, status: orderStatus(row) };
-      plan.activeOrderId = null; plan.activeEntryAt = 0; plan.currentStop = null; plan.updatedAt = Date.now(); persist();
+      const stopFilled = ['TRADED', 'FILLED', 'COMPLETED', 'COMPLETE'].includes(legStatus(row, 'STOP_LOSS_LEG'));
+      const lossStop = stopFilled && plan.entryAverage && Number(plan.currentStop) < plan.entryAverage;
+      finishConfirmedExit(lossStop ? 'BROKER_LOSS_STOP' : 'BROKER_CLOSED');
       setState('POSITION_CLOSED', `Dhan Super Order is ${orderStatus(row)} and the selected option has no open position. The strategy will wait for a new eligible signal.`);
     }
     return true;
@@ -233,6 +300,8 @@ async function manageOrder(run) {
     if (!after || !inactiveLeg(legStatus(after, 'TARGET_LEG')) || !inactiveLeg(legStatus(after, 'STOP_LOSS_LEG'))) throw new Error('Dhan has not confirmed both exit legs are inactive. No market exit was sent; verify the Super Order in Dhan.');
     const currentPositions = await dhan.positions(); const liveQty = Math.max(0, positionQty(currentPositions, after.securityId));
     if (liveQty > 0) {
+      plan.exitContext = { reason: exit.type, targetIndex: exit.target ? Number(exit.target) - 1 : null };
+      persist();
       const result = await dhan.placeMarketExit({ correlationId: `TGX${plan.public.underlying}${Date.now()}`.slice(0, 30), exchangeSegment: plan.pair.exchangeSegment, securityId: after.securityId, quantity: liveQty });
       plan.exitOrderId = String(result.orderId || result.order_id || '');
       if (!plan.exitOrderId) throw new Error('Dhan did not return the market exit order ID; check the broker order book before any further action.');
@@ -268,15 +337,41 @@ async function tickPlan() {
     plan.lastMarketDataAt = Date.now();
     const now = Date.now();
     const ce = candles.ce.filter(c => c[0] + 5 * 60_000 <= now); const pe = candles.pe.filter(c => c[0] + 5 * 60_000 <= now);
-    const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t));
+    const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t)).sort((a, b) => a - b);
     if (!shared.length) { setState('WAITING_FOR_CANDLES', 'Waiting for aligned completed Dhan 5-minute candles for both option legs. No order has been sent.'); return; }
     const alignedCe = ce.filter(c => shared.includes(c[0])); const alignedPe = pe.filter(c => shared.includes(c[0]));
     const inputs = dhanCandles.goldmStrategyInputs({ ...plan.levels, lots: plan.public.lots, lotSize: plan.public.lotSize }, plan.pair);
     const run = paper.simulate({ ceCandles: alignedCe, peCandles: alignedPe, ...inputs, finalize: false });
     const hadOrder = await manageOrder(run);
     if (hadOrder || plan.activeOrderId || plan.paused) return;
+    await restoreLegacyReentry(run);
     if (paper.isEntryCutoffReached(plan.public.underlying)) {
       setState('ENTRY_CUTOFF', 'GOLDM new entries and re-entries stop at 11:15 pm IST. Existing positions remain under protection monitoring.');
+      return;
+    }
+    if (plan.reentry) {
+      const byTime = rows => new Map(rows.map(row => [row[0], row]));
+      const ceByTime = byTime(alignedCe), peByTime = byTime(alignedPe);
+      const ceQuote = quotePrice(quoteData, plan.pair.exchangeSegment, plan.pair.CE.securityId);
+      const peQuote = quotePrice(quoteData, plan.pair.exchangeSegment, plan.pair.PE.securityId);
+      const decision = assessGoldmReentry({ context: plan.reentry,
+        ce: candleObjects(shared.map(time => ceByTime.get(time))), pe: candleObjects(shared.map(time => peByTime.get(time))),
+        ceQuote, peQuote, levels: plan.public, tickSize: Number(plan.public.tickSize),
+        quantity: plan.public.quantity, multiplier: plan.pair.priceMultiplier, maxRisk: risk.marketRiskLimits().GOLDM });
+      if (decision.state === 'INVALIDATED') {
+        plan.reentry = null; plan.earlyBreakSide = null; plan.lastEntryHandledAt = Date.now(); persist();
+        setState('SIGNAL_INVALIDATED', `${decision.reason} Waiting for a fresh strategy setup.`);
+        return;
+      }
+      if (decision.state !== 'READY') {
+        setState('WAITING_FOR_CONTINUATION', `GOLDM live re-entry: ${decision.reason || 'Waiting for a qualifying completed candle.'}`);
+        return;
+      }
+      const timestamp = Date.now();
+      const quote = decision.entrySide === 'CE' ? ceQuote : peQuote;
+      setState('REENTRY_CONFIRMED', `GOLDM ${decision.entrySide} re-entry confirmed by live quote and completed-candle filters. Limit ₹${decision.limit.toFixed(2)}, next target T${decision.targetIndex + 1}; broker and risk checks follow.`);
+      await sendEntry({ events: [{ type: 'TRADE_RISK_ESTIMATE', timestamp, stop: decision.confirmation.stop }] },
+        { timestamp, price: decision.limit, targetIndex: decision.targetIndex, message: `GOLDM live re-entry BUY ${decision.entrySide}` }, quote);
       return;
     }
     // Match NIFTY's initial deep-break rule using fresh broker quotes. A
