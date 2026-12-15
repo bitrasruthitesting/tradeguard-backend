@@ -109,6 +109,7 @@ async function armUnsafe(input, key) {
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
   const market = String(input.underlying || '').toUpperCase();
   if (!markets.includes(market)) throw new Error('Choose NIFTY or GOLDM before arming a Dhan live plan.');
+  if (market === 'NIFTY') throw new Error('NIFTY live orders are routed through SAHI. Dhan live order placement is enabled only for GOLDM.');
   if (plans[market]) throw new Error(`A Dhan ${market} plan is already armed. Manage that market’s plan before replacing it.`);
   const date = todayIST();
   const levels = paper.validate({ ...input, date, underlying: market });
