@@ -45,7 +45,10 @@ function persist() {
 }
 function setState(state, message, details = {}) {
   latest = { state, message, updatedAt: Date.now(), ...details };
-  if (plan) { plan.state = state; plan.message = message; plans[plan.public.underlying] = plan; try { persist(); } catch {} }
+  if (plan) {
+    if (plan.state !== state || plan.message !== message || !plan.updatedAt) plan.updatedAt = Date.now();
+    plan.state = state; plan.message = message; plans[plan.public.underlying] = plan; try { persist(); } catch {}
+  }
   history.append(plan ? marketName(plan.public.underlying) : 'NIFTY', state, message, details);
 }
 function keyMatches(value) {
@@ -58,7 +61,7 @@ function liveEnabled() {
 }
 function publicPlan(value, market = value?.public?.underlying || 'NIFTY') {
   if (!value) return { enabled: liveEnabled(), armed: false, state: 'DISARMED', message: 'No Dhan plan is armed for this market.', plan: null, history: history.get(market) };
-  return { enabled: liveEnabled(), armed: true, state: value.state, message: value.message,
+  return { enabled: liveEnabled(), armed: true, state: value.state, message: value.message, updatedAt: value.updatedAt || null, lastMarketDataAt: value.lastMarketDataAt || null,
     plan: { ...value.public, activeOrderId: value.activeOrderId, activeEntryAt: value.activeEntryAt, currentStop: value.currentStop, nextTargetIndex: value.nextTargetIndex, lastEvent: value.lastEvent, paused: Boolean(value.paused), armedAt: value.armedAt, updatedAt: value.updatedAt },
     history: history.get(marketName(market)) };
 }
@@ -267,6 +270,7 @@ async function tickPlan() {
       return;
     }
     const [candles, quoteData] = await Promise.all([candlePair(), dhan.quotes([{ exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.CE.securityId }, { exchangeSegment: plan.pair.exchangeSegment, securityId: plan.pair.PE.securityId }])]);
+    plan.lastMarketDataAt = Date.now();
     const now = Date.now();
     const ce = candles.ce.filter(c => c[0] + 5 * 60_000 <= now); const pe = candles.pe.filter(c => c[0] + 5 * 60_000 <= now);
     const shared = [...new Set(ce.map(c => c[0]))].filter(t => pe.some(c => c[0] === t));
