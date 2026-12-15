@@ -8,7 +8,7 @@ const MASTER = 'https://public.fyers.in/sym_details/MCX_COM.csv';
 const tokenFile = path.join(__dirname, '..', 'data', 'fyers-session.json');
 let session = null;
 try { session = JSON.parse(fs.readFileSync(tokenFile, 'utf8')); } catch {}
-let masterCache, masterRequest;
+let masterCache, masterRequest, goldmFutures = [];
 function config() {
   return { appId: String(process.env.FYERS_APP_ID || '').trim(), secret: String(process.env.FYERS_SECRET_KEY || '').trim(), redirect: String(process.env.FYERS_REDIRECT_URI || '').trim() };
 }
@@ -18,7 +18,8 @@ function token() {
 }
 function status() {
   const c = config();
-  return { configured: Boolean(c.appId && c.secret && c.redirect), tokenConfigured: Boolean(token()), liveOrdersEnabled: false, message: 'FYERS live order execution is locked until the GOLDM strategy integration is validated.' };
+  const liveOrdersEnabled = process.env.FYERS_LIVE_ORDERS_ENABLED === 'true' && process.env.FYERS_LIVE_CONFIRMATION === 'true' && Boolean(process.env.FYERS_LIVE_ARM_KEY?.trim()) && Number(process.env.FYERS_GOLDM_PRICE_MULTIPLIER) > 0 && Boolean(token());
+  return { configured: Boolean(c.appId && c.secret && c.redirect), tokenConfigured: Boolean(token()), liveOrdersEnabled, message: liveOrdersEnabled ? 'GOLDM live gates are enabled. Arm a validated plan to authorize trading.' : 'GOLDM live execution is locked until the VPS live gates and contract multiplier are configured.' };
 }
 async function request(url, options = {}) {
   let response;
@@ -35,6 +36,22 @@ async function read(endpoint, params = {}) {
   const url = new URL(BASE + endpoint);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return request(url, { headers: { Authorization: `${c.appId}:${access}`, Accept: 'application/json' } });
+}
+async function authenticated(url, options = {}) {
+  const c = config(), access = token();
+  if (!c.appId || !access) throw new Error('Sign in to FYERS first.');
+  return request(url, { ...options, headers: { Authorization: `${c.appId}:${access}`, Accept: 'application/json', 'Content-Type': 'application/json' } });
+}
+async function dataRead(endpoint, params) {
+  const url = new URL('https://api-t1.fyers.in/data' + endpoint);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+  return authenticated(url);
+}
+async function write(endpoint, method, body) {
+  if (!status().liveOrdersEnabled) throw new Error('FYERS live order gates are locked.');
+  const result = await authenticated(BASE + endpoint, { method, body: JSON.stringify(body) });
+  if (Number(result.code) === 201) throw new Error('FYERS did not acknowledge the request. Reconcile the order book before retrying.');
+  return result;
 }
 function loginUrl(state) {
   const c = config();
@@ -64,12 +81,19 @@ async function goldmContracts() {
   if (!masterRequest) masterRequest = (async () => {
     const response = await fetch(MASTER, { signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error('Could not download FYERS MCX symbol master.');
-    const rows = (await response.text()).split(/\r?\n/).filter(Boolean).map(csvFields)
-      .filter(row => row[13]?.toUpperCase() === 'GOLDM' && ['CE', 'PE'].includes(row[16]) && /^MCX:/.test(row[9] || ''))
-      .map(row => ({ symbol: row[9], underlying: 'GOLDM', expiry: Number(row[8]), strike: Number(row[15]), optionType: row[16], lotSize: Number(row[3]), tickSize: Number(row[4]) }));
+    const masterRows = (await response.text()).split(/\r?\n/).filter(Boolean).map(csvFields);
+    goldmFutures = masterRows.filter(row => row[13]?.toUpperCase() === 'GOLDM' && /^MCX:.*FUT$/.test(row[9] || '') && Number(row[8]) > 0)
+      .map(row => ({ symbol: row[9], expiry: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Kolkata' }).format(new Date(Number(row[8]) * 1000)) }));
+    const rows = masterRows
+      .filter(row => row[13]?.toUpperCase() === 'GOLDM' && ['CE', 'PE'].includes(row[16]) && /^MCX:/.test(row[9] || '') && Number(row[8]) > 0)
+      .map(row => ({ symbol: row[9], underlying: 'GOLDM', expiry: new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Kolkata' }).format(new Date(Number(row[8]) * 1000)), strike: Number(row[15]), optionType: row[16], lotSize: Number(row[3]), tickSize: Number(row[4]) }));
     masterCache = { rows, until: Date.now() + 3600000 };
     return rows;
   })().finally(() => { masterRequest = null; });
   return masterRequest;
 }
-module.exports = { status, loginUrl, exchange, read, goldmContracts };
+async function goldmFuture(date) {
+  await goldmContracts();
+  return goldmFutures.filter(row => row.expiry >= date).sort((a, b) => a.expiry.localeCompare(b.expiry))[0] || null;
+}
+module.exports = { status, loginUrl, exchange, read, dataRead, write, goldmContracts, goldmFuture };

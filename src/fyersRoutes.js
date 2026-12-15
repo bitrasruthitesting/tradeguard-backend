@@ -3,6 +3,7 @@ const express = require('express');
 const crypto = require('node:crypto');
 const auth = require('./appAuth');
 const fyers = require('./fyersApi');
+const goldmLive = require('./fyersGoldmLive');
 const router = express.Router();
 const pending = new Map();
 router.get('/callback', async (req, res) => {
@@ -40,7 +41,20 @@ router.post('/login', (_req, res) => {
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
 router.get('/goldm/contracts', async (_req, res) => {
-  try { res.json({ contracts: await fyers.goldmContracts(), source: 'FYERS MCX symbol master' }); }
+  try { res.json({ ...await goldmLive.nearby(), source: 'FYERS MCX symbol master' }); }
   catch (error) { res.status(502).json({ error: error.message }); }
+});
+router.get('/goldm/live', (_req, res) => res.json(goldmLive.status()));
+router.post('/goldm/live/arm', async (req, res) => {
+  try { res.json(await goldmLive.arm(req.body?.input || {}, req.get('X-Live-Order-Key'), req.body?.confirmed === true)); }
+  catch (error) { res.status(400).json({ error: error.message }); }
+});
+router.post('/goldm/live/disarm', async (req, res) => {
+  try { res.json(await goldmLive.disarm(req.get('X-Live-Order-Key'), req.body?.reconciled === true)); }
+  catch (error) { res.status(400).json({ error: error.message }); }
+});
+router.post('/goldm/live/resume', async (req, res) => {
+  try { res.json(await goldmLive.resume(req.get('X-Live-Order-Key'), req.body?.reconciled === true)); }
+  catch (error) { res.status(400).json({ error: error.message }); }
 });
 module.exports = router;
