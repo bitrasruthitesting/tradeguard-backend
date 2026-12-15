@@ -4,7 +4,7 @@ NIFTY live remains on SAHI. The GOLDM page uses Dhan MCX_COMM option contracts a
 
 ## VPS setup
 
-Before switching, check FYERS and Dhan for existing GOLDM positions and orders. The application never transfers an order between brokers. A saved FYERS plan blocks Dhan arming until it is reconciled and cleared using the notice on the GOLDM page. Keep the previous FYERS credentials and arm key available until that process finishes.
+Check Dhan for existing GOLDM positions and orders before arming. The application never transfers orders between brokers.
 
 Set these values in the backend service environment file. Keep secrets on the VPS.
 

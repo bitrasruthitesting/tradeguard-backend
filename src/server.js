@@ -1,6 +1,6 @@
 require('dotenv').config();
 // Broker routing is market-specific: SAHI owns NIFTY live strategy execution;
-// FYERS is configured separately for GOLDM. SAHI polling/live workers start only when the VPS explicitly
+// Dhan owns GOLDM. SAHI polling/live workers start only when the VPS explicitly
 // sets SAHI_POLLING_ENABLED=true. The UI still requires a daily plan arm action.
 const express = require('express');
 const cors = require('cors');
@@ -16,10 +16,10 @@ const dhanRoutes = require('./dhanRoutes');
 const mongoStore = require('./mongoStore');
 const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
-const fyersGoldmLive = require('./fyersGoldmLive');
+const dhanApi = require('./dhanApi');
 const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
-const anyLivePlanArmed = () => liveNifty.status().armed || dhanLive.status().armed || fyersGoldmLive.status().armed;
+const anyLivePlanArmed = () => liveNifty.status().armed || dhanLive.status().armed;
 function niftyOrderWindowOpen(at = Date.now()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
@@ -48,23 +48,7 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '2mb' }));
 // Dhan endpoints live in their own namespace and do not route through SAHI.
-// A previous FYERS plan must be reconciled before Dhan can take over.
-app.get('/api/dhan/cutover', appAuth.requireOwnerSession, (_req, res) => {
-  res.json({ previousFyersPlan: fyersGoldmLive.status().armed });
-});
-app.post('/api/dhan/cutover/fyers-disarm', appAuth.requireOwnerSession, async (req, res) => {
-  try {
-    await fyersGoldmLive.disarm(req.get('X-Live-Order-Key'), req.body?.reconciled === true);
-    res.json({ previousFyersPlan: false });
-  } catch (error) { res.status(400).json({ error: error.message }); }
-});
-app.use('/api/dhan', appAuth.requireOwnerSession, (req, res, next) => {
-  if (req.method === 'POST' && ['/live-plan/arm', '/live-plan/resume'].includes(req.path) && fyersGoldmLive.status().armed) {
-    return res.status(409).json({ error: 'A saved FYERS GOLDM plan exists. Reconcile its orders and disarm it before switching to Dhan.' });
-  }
-  next();
-}, dhanRoutes);
-app.all('/api/fyers/*', (_req, res) => res.status(410).json({ error: 'FYERS execution is retired. Reconcile any existing FYERS orders directly with the broker.' }));
+app.use('/api/dhan', appAuth.requireOwnerSession, dhanRoutes);
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
   maxTradeRiskNiftyInr: tradeRisk.marketRiskLimits().NIFTY,
@@ -142,7 +126,7 @@ app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
 
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhan: dhanLive.status(), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: dhanLive.status().enabled, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhan: { configured: dhanApi.status().configured, rateLimit: dhanApi.rateLimitStatus(), planPaused: Boolean(dhanLive.status().livePlans?.GOLDM?.plan?.paused) }, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: dhanLive.status().enabled, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
@@ -181,7 +165,7 @@ app.get('/api/storage/status', (_req, res) => res.json(mongoStore.status()));
 app.get('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.query.scope || ''); const market = String(req.query.market || '').toUpperCase(); const date = String(req.query.date || '');
-      if (!['paper', 'live', 'dhan-paper', 'dhan-live', 'fyers-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
+      if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
     const input = await mongoStore.getInput(scope, market, date);
     res.json({ scope, market, date, input });
   } catch (error) { res.status(503).json({ error: error.message }); }
@@ -189,7 +173,7 @@ app.get('/api/storage/inputs', async (req, res) => {
 app.put('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.body?.scope || ''); const market = String(req.body?.market || '').toUpperCase(); const date = String(req.body?.date || '');
-      if (!['paper', 'live', 'dhan-paper', 'dhan-live', 'fyers-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market) || !req.body?.input || typeof req.body.input !== 'object' || Array.isArray(req.body.input)) return res.status(400).json({ error: 'Supply scope, market, date, and an input object.' });
+      if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market) || !req.body?.input || typeof req.body.input !== 'object' || Array.isArray(req.body.input)) return res.status(400).json({ error: 'Supply scope, market, date, and an input object.' });
     await mongoStore.putInput(scope, market, date, req.body.input);
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
@@ -209,7 +193,7 @@ app.post('/api/storage/inputs/import', async (req, res) => {
 app.delete('/api/storage/inputs', async (req, res) => {
   try {
     const scope = String(req.query.scope || ''); const market = String(req.query.market || '').toUpperCase(); const date = String(req.query.date || '');
-      if (!['paper', 'live', 'dhan-paper', 'dhan-live', 'fyers-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
+      if (!['paper', 'live', 'dhan-paper', 'dhan-live'].includes(scope) || !['NIFTY', 'GOLDM'].includes(market)) return res.status(400).json({ error: 'Use a supported paper/live scope and market NIFTY/GOLDM.' });
     await mongoStore.deleteInput(scope, market, date);
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
