@@ -12,7 +12,8 @@ const IST = 'Asia/Kolkata';
 let plan = null;
 let busy = false;
 let actionBusy = false;
-let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.' };
+let lastBrokerCheckAt = null;
+let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.', updatedAt: Date.now() };
 const protectionPreviews = new Map();
 const recoveryPreviews = new Map();
 const isoToday = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -56,6 +57,8 @@ function status() {
     plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
+    updatedAt: latest.updatedAt || null,
+    lastBrokerCheckAt,
     retryAfterSeconds: plan?.retryAt > Date.now() ? Math.ceil((plan.retryAt - Date.now()) / 1000) : 0,
     lastEvent: latest.lastEvent || null,
     history: livePlanHistory.get('NIFTY')
@@ -63,11 +66,13 @@ function status() {
 }
 
 function setState(state, message, details = {}) {
-  latest = { state, message, updatedAt: Date.now(), ...details };
+  const updatedAt = latest.state === state && latest.message === message ? latest.updatedAt : Date.now();
+  latest = { state, message, updatedAt, ...details };
   livePlanHistory.append('NIFTY', state, message, details);
 }
 
 function markReadRecovery() {
+  lastBrokerCheckAt = Date.now();
   if (!plan) return;
   plan.retryAt = 0;
   if (latest.state === 'RATE_LIMIT_RETRY') setState('MONITORING', 'SAHI reads recovered. NIFTY live monitoring has resumed with the existing plan.');
