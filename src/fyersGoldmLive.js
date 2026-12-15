@@ -45,7 +45,8 @@ function state(name, message) {
   }
 }
 function status() {
-  return { enabled: api.status().liveOrdersEnabled, armed: Boolean(plan), state: plan?.state || 'DISARMED',
+  const config = api.status();
+  return { enabled: config.liveOrdersEnabled, liveGates: config.liveGates, armed: Boolean(plan), state: plan?.state || 'DISARMED',
     message: plan?.message || 'No GOLDM FYERS plan is armed.', plan: plan && { levels: plan.levels, pair: plan.pair,
       paused: plan.paused, orderId: plan.orderId, unresolved: Boolean(plan.intent || plan.modifyIntent || plan.exitPending), stop: plan.stop, lastRead: plan.lastRead }, history: plan?.history || history };
 }

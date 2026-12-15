@@ -18,8 +18,18 @@ function token() {
 }
 function status() {
   const c = config();
-  const liveOrdersEnabled = process.env.FYERS_LIVE_ORDERS_ENABLED === 'true' && process.env.FYERS_LIVE_CONFIRMATION === 'true' && Boolean(process.env.FYERS_LIVE_ARM_KEY?.trim()) && Number(process.env.FYERS_GOLDM_PRICE_MULTIPLIER) > 0 && Boolean(token());
-  return { configured: Boolean(c.appId && c.secret && c.redirect), tokenConfigured: Boolean(token()), liveOrdersEnabled, message: liveOrdersEnabled ? 'GOLDM live gates are enabled. Arm a validated plan to authorize trading.' : 'GOLDM live execution is locked until the VPS live gates and contract multiplier are configured.' };
+  const multiplier = Number(process.env.FYERS_GOLDM_PRICE_MULTIPLIER);
+  const liveGates = {
+    ordersFlag: process.env.FYERS_LIVE_ORDERS_ENABLED === 'true',
+    confirmationFlag: process.env.FYERS_LIVE_CONFIRMATION === 'true',
+    armKeyConfigured: Boolean(process.env.FYERS_LIVE_ARM_KEY?.trim()),
+    multiplierConfigured: Number.isFinite(multiplier) && multiplier > 0,
+    appIdConfigured: Boolean(c.appId),
+    tokenConfigured: Boolean(token())
+  };
+  const liveOrdersEnabled = Object.values(liveGates).every(Boolean);
+  return { configured: Boolean(c.appId && c.secret && c.redirect), tokenConfigured: liveGates.tokenConfigured,
+    liveOrdersEnabled, liveGates, message: liveOrdersEnabled ? 'GOLDM live gates are enabled. Arm a validated plan to authorize trading.' : 'GOLDM live execution is locked. Review the missing VPS settings.' };
 }
 async function request(url, options = {}) {
   let response;
