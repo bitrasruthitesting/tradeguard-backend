@@ -110,7 +110,6 @@ async function armUnsafe(input, key) {
   const market = String(input.underlying || '').toUpperCase();
   if (!markets.includes(market)) throw new Error('Dhan live order placement is enabled only for GOLDM. NIFTY live orders are routed through SAHI.');
   if (plans[market]) throw new Error(`A Dhan ${market} plan is already armed. Manage that market’s plan before replacing it.`);
-  require('./dhanOrderTicket').assertNoUnresolved();
   const date = todayIST();
   const levels = paper.validate({ ...input, date, underlying: market });
   if (!Number.isFinite(levels.takeProfit) || levels.takeProfit <= levels.high) throw new Error('Enter a separate fixed TP price above High before arming a Dhan live plan.');
@@ -482,11 +481,4 @@ async function resume(key, marketInput) {
 }
 
 setInterval(tick, Math.max(15000, Number(process.env.DHAN_LIVE_MONITOR_INTERVAL_MS || 30000))).unref?.();
-module.exports = { status, arm, disarm, resume, keyMatches, tick, liveEnabled, orderWindow,
-  async exclusiveOrderAction(action) {
-    if (busy || armBusy || actionBusy) throw Object.assign(new Error('The Dhan monitor is busy. Retry shortly.'), { status: 409 });
-    if (markets.some(market => plans[market])) throw Object.assign(new Error('Disarm the GOLDM strategy before placing a manual order. Review any existing broker orders first.'), { status: 409 });
-    actionBusy = true;
-    try { return await action(); } finally { actionBusy = false; }
-  }
-};
+module.exports = { status, arm, disarm, resume, keyMatches, tick };

@@ -11,7 +11,6 @@ const dhanMaster = require('./dhanInstrumentMaster');
 const dhanCandles = require('./dhanCandles');
 const { strategyProfile } = require('./strategyProfile');
 const dhanLive = require('./dhanLive');
-const dhanTicket = require('./dhanOrderTicket');
 
 const router = express.Router();
 
@@ -185,18 +184,6 @@ router.get('/contracts', requireAppDataKey, async (req, res) => {
 });
 
 router.get('/live-plan', requireAppDataKey, (_req, res) => res.json(dhanLive.status()));
-router.post('/super-order-ticket/preview', requireAppDataKey, async (req, res) => {
-  try { res.json(await dhanTicket.preview(req.body || {}, req.get('X-Dhan-Live-Order-Key'))); }
-  catch (error) { res.status(error.status || error.statusCode || 400).json({ error: error.message, code: error.code }); }
-});
-router.post('/super-order-ticket/submit', requireAppDataKey, async (req, res) => {
-  try { res.json(await dhanTicket.submit(req.body?.token, req.get('X-Dhan-Live-Order-Key'))); }
-  catch (error) { res.status(error.status || error.statusCode || 400).json({ error: error.message, code: error.code }); }
-});
-router.post('/super-order-ticket/reconcile', requireAppDataKey, async (req, res) => {
-  try { res.json(await dhanTicket.reconcile(req.get('X-Dhan-Live-Order-Key'), req.body?.reviewedCorrelationId)); }
-  catch (error) { res.status(error.status || error.statusCode || 400).json({ error: error.message, code: error.code }); }
-});
 router.post('/live-plan/arm', requireAppDataKey, async (req, res) => {
   try { res.json(await dhanLive.arm(req.body || {}, req.get('X-Dhan-Live-Order-Key'))); }
   catch (error) { res.status(Number(error.status) >= 400 ? error.status : 400).json({ error: error.message, livePlan: dhanLive.status() }); }
