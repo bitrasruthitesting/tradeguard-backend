@@ -1,6 +1,6 @@
 require('dotenv').config();
 // Broker routing is market-specific: SAHI owns NIFTY live strategy execution;
-// Dhan owns GOLDM. SAHI polling/live workers start only when the VPS explicitly
+// FYERS is configured separately for GOLDM. SAHI polling/live workers start only when the VPS explicitly
 // sets SAHI_POLLING_ENABLED=true. The UI still requires a daily plan arm action.
 const express = require('express');
 const cors = require('cors');
@@ -15,10 +15,8 @@ const liveGoldm = require('./liveGoldm');
 const mongoStore = require('./mongoStore');
 const niftyOrderLedger = require('./niftyOrderLedger');
 const livePlanHistory = require('./livePlanHistory');
-const dhanPlanHistory = require('./dhanPlanHistory');
-const dhanApi = require('./dhanApi');
-const dhanLive = require('./dhanLive');
-const dhanRoutes = require('./dhanRoutes');
+const fyers = require('./fyersApi');
+const fyersRoutes = require('./fyersRoutes');
 const appAuth = require('./appAuth');
 const sahiPollingEnabled = () => String(process.env.SAHI_POLLING_ENABLED || '').toLowerCase() === 'true';
 const anyLivePlanArmed = () => liveNifty.status().armed || liveGoldm.status().armed;
@@ -50,7 +48,7 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '2mb' }));
 // Dhan endpoints live in their own namespace and do not route through SAHI.
-app.use('/api/dhan', dhanRoutes);
+app.use('/api/fyers', fyersRoutes);
 const config = {
   maxDailyLossInr: Number(process.env.MAX_DAILY_LOSS_INR || 2000),
   maxTradeRiskNiftyInr: tradeRisk.marketRiskLimits().NIFTY,
@@ -126,11 +124,9 @@ function snapshot() {
 }
 app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
-  const dhanStatus = dhanApi.status();
-  const dhanPausedMarkets = Object.entries(dhanLive.status().livePlans)
-    .filter(([, value]) => value.plan?.paused).map(([market]) => market);
+  const fyersStatus = fyers.status();
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM live strategy, monitoring, and replay', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhanPaused: dhanPausedMarkets.length > 0, dhanPausedMarkets, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, dhan: dhanStatus, liveOrdersEnabled: dhanStatus.liveOrdersEnabled, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and FYERS GOLDM setup', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), fyers: fyersStatus, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: false, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
@@ -725,7 +721,7 @@ async function start() {
   const mongoConnected = await mongoStore.initialize();
   if (process.env.MONGODB_URI && !mongoConnected) throw new Error('MongoDB was configured but could not be initialized.');
   if (mongoConnected) {
-    await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo(), dhanPlanHistory.initializeMongo()]);
+    await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo()]);
   }
   app.listen(port, host, () => {
     console.log(`SAHI Trade Guardian API listening on http://${host}:${port}; MongoDB ${mongoConnected ? 'connected' : 'not configured'}.`);
