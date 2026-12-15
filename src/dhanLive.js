@@ -17,8 +17,10 @@ const file = path.join(__dirname, '..', 'data', 'dhan-live-plan.json');
 const IST = 'Asia/Kolkata';
 const todayIST = () => new Intl.DateTimeFormat('en-CA', { timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const marketName = market => String(market).replace(/^DHAN_/, '').toUpperCase();
-const markets = ['NIFTY', 'GOLDM'];
-const closedMarketChecks = { NIFTY: 0, GOLDM: 0 };
+// NIFTY live execution belongs to SAHI. Retain any old Dhan NIFTY
+// records on disk for reconciliation, but never monitor or report them as live.
+const markets = ['GOLDM'];
+const closedMarketChecks = { GOLDM: 0 };
 const marketClock = (at = Date.now()) => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: IST, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
 function orderWindow(market, at = Date.now()) {
   const clock = marketClock(at);
@@ -28,7 +30,7 @@ function orderWindow(market, at = Date.now()) {
   const close = String(market).toUpperCase() === 'GOLDM' ? 23 * 60 + 30 : 15 * 60 + 30;
   return { open: minute >= start && minute < close, label: String(market).toUpperCase() === 'GOLDM' ? '11:30 pm' : '3:30 pm' };
 }
-let plans = { NIFTY: null, GOLDM: null };
+let plans = { GOLDM: null };
 // The monitor processes plans sequentially through this context pointer. All
 // mutating API actions are rejected while a monitor tick is in progress.
 let plan = null; let busy = false; let armBusy = false; let actionBusy = false;
@@ -52,7 +54,7 @@ function setState(state, message, details = {}) {
     if (plan.state !== state || plan.message !== message || !plan.updatedAt) plan.updatedAt = Date.now();
     plan.state = state; plan.message = message; plans[plan.public.underlying] = plan; try { persist(); } catch {}
   }
-  history.append(plan ? marketName(plan.public.underlying) : 'NIFTY', state, message, details);
+  history.append(plan ? marketName(plan.public.underlying) : 'GOLDM', state, message, details);
 }
 function keyMatches(value) {
   const expected = Buffer.from(String(process.env.DHAN_LIVE_ARM_KEY || '').trim());
@@ -62,7 +64,7 @@ function keyMatches(value) {
 function liveEnabled() {
   return process.env.DHAN_LIVE_ORDERS_ENABLED === 'true' && process.env.DHAN_LIVE_CONFIRMATION === 'true' && Boolean(String(process.env.DHAN_LIVE_ARM_KEY || '').trim()) && dhan.status().configured;
 }
-function publicPlan(value, market = value?.public?.underlying || 'NIFTY') {
+function publicPlan(value, market = value?.public?.underlying || 'GOLDM') {
   if (!value) return { enabled: liveEnabled(), armed: false, state: 'DISARMED', message: 'No Dhan plan is armed for this market.', plan: null, history: history.get(market) };
   return { enabled: liveEnabled(), armed: true, state: value.state, message: value.message, updatedAt: value.updatedAt || null, lastMarketDataAt: value.lastMarketDataAt || null,
     plan: { ...value.public, activeOrderId: value.activeOrderId, activeEntryAt: value.activeEntryAt, currentStop: value.currentStop, nextTargetIndex: value.nextTargetIndex, lastEvent: value.lastEvent, paused: Boolean(value.paused), armedAt: value.armedAt, updatedAt: value.updatedAt },
@@ -75,7 +77,7 @@ function status() {
   const summary = publicPlan(primary);
   return { ...summary, armed: armedPlans.length > 0, livePlans,
     state: primary?.state || latest.state, message: primary?.message || latest.message,
-    history: history.get('NIFTY').concat(history.get('GOLDM')).sort((a, b) => Number(a.at || 0) - Number(b.at || 0)).slice(-100) };
+    history: history.get('GOLDM').slice(0, 100).reverse() };
 }
 function quotePrice(payload, segment, securityId) {
   const row = payload?.data?.[segment]?.[String(securityId)] || payload?.[segment]?.[String(securityId)] || {};
@@ -106,8 +108,7 @@ async function armUnsafe(input, key) {
   if (!liveEnabled()) throw new Error('Dhan live order execution is locked. Verify DHAN_LIVE_ORDERS_ENABLED, DHAN_LIVE_CONFIRMATION, Dhan credentials and DHAN_LIVE_ARM_KEY on the VPS first.');
   if (!keyMatches(key)) throw new Error('The Dhan live arm key is missing or incorrect.');
   const market = String(input.underlying || '').toUpperCase();
-  if (!markets.includes(market)) throw new Error('Choose NIFTY or GOLDM before arming a Dhan live plan.');
-  if (market === 'NIFTY') throw new Error('NIFTY live orders are routed through SAHI. Dhan live order placement is enabled only for GOLDM.');
+  if (!markets.includes(market)) throw new Error('Dhan live order placement is enabled only for GOLDM. NIFTY live orders are routed through SAHI.');
   if (plans[market]) throw new Error(`A Dhan ${market} plan is already armed. Manage that market’s plan before replacing it.`);
   const date = todayIST();
   const levels = paper.validate({ ...input, date, underlying: market });
