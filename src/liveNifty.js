@@ -56,7 +56,7 @@ function status() {
   return {
     enabled: process.env.SAHI_POLLING_ENABLED === 'true' && process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
-    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
     updatedAt: latest.updatedAt || null,
@@ -432,6 +432,63 @@ async function disarm(key) {
 
 async function findEntryOrder(orders) { return orders.find(order => plan.entryOrderIds.includes(String(order.order_id))); }
 
+function updateTrackedEntryOrder(order, { recordChanges = true } = {}) {
+  if (!plan || !order) return { snapshot: null, changed: false };
+  const triggerRaw = Number(order.trigger_price ?? order.triggerPrice ?? 0);
+  const limitRaw = Number(order.price ?? order.limit_price ?? order.limitPrice ?? 0);
+  const snapshot = {
+    orderId: String(order.order_id ?? order.orderId ?? ''),
+    symbol: String(order.symbol || plan.entrySymbol || ''),
+    status: normalizeStatus(order) || 'UNKNOWN',
+    orderType: String(order.order_type || order.orderType || 'SL-LMT'),
+    qty: Number(order.qty ?? order.quantity ?? 0),
+    filledQty: Number(order.filled_qty ?? order.filledQty ?? order.filled_quantity ?? 0),
+    triggerPrice: triggerRaw > 0 ? paiseToRupees(triggerRaw) : null,
+    limitPrice: limitRaw > 0 ? paiseToRupees(limitRaw) : null,
+    lastCheckedAt: Date.now()
+  };
+  snapshot.remainingQty = Math.max(0, snapshot.qty - snapshot.filledQty);
+  const previous = plan.entryOrderSnapshot;
+  const tick = Math.max(Number(plan.public.tickSize) || 0.05, 0.05);
+  const triggerChanged = snapshot.triggerPrice != null && Math.abs(snapshot.triggerPrice - Number(plan.pendingEntryTrigger || 0)) >= tick / 2;
+  const limitChanged = snapshot.limitPrice != null && Math.abs(snapshot.limitPrice - Number(plan.pendingEntryLimit || 0)) >= tick / 2;
+  const statusChanged = Boolean(previous && previous.status !== snapshot.status);
+  const fillChanged = Boolean(previous && previous.filledQty !== snapshot.filledQty);
+  const changed = triggerChanged || limitChanged || statusChanged || fillChanged;
+  if (snapshot.triggerPrice != null) plan.pendingEntryTrigger = snapshot.triggerPrice;
+  if (snapshot.limitPrice != null) plan.pendingEntryLimit = snapshot.limitPrice;
+  plan.entryOrderSnapshot = snapshot;
+  if (changed && recordChanges) {
+    const edits = [
+      triggerChanged ? `trigger ₹${snapshot.triggerPrice.toFixed(2)}` : null,
+      limitChanged ? `limit ₹${snapshot.limitPrice.toFixed(2)}` : null,
+      statusChanged ? `status ${snapshot.status}` : null,
+      fillChanged ? `filled ${snapshot.filledQty}/${snapshot.qty}` : null
+    ].filter(Boolean).join(', ');
+    setState('ENTRY_ORDER_UPDATED_IN_SAHI', `SAHI order book update detected for NIFTY ${snapshot.symbol}: ${edits}. Tracking the broker’s current order values; Trade Guardian did not modify this order.`, {
+      lastEvent: { type: 'ENTRY_ORDER_UPDATED_IN_SAHI', at: snapshot.lastCheckedAt, orderId: snapshot.orderId, status: snapshot.status, triggerPrice: snapshot.triggerPrice, limitPrice: snapshot.limitPrice, filledQty: snapshot.filledQty, qty: snapshot.qty }
+    });
+  }
+  return { snapshot, changed };
+}
+
+async function refreshTrackedEntryOrder(key) {
+  if (!String(key || '').trim()) throw new Error('Enter the live-order arm key to refresh the tracked SAHI order.');
+  if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
+  if (!plan) throw new Error('No armed NIFTY plan is available to track.');
+  if (!plan.entryOrderIds?.length) throw new Error('This NIFTY plan has no tracked entry order ID yet.');
+  const orders = await sahi.orders();
+  markReadRecovery();
+  const entry = await findEntryOrder(orders);
+  if (!entry) {
+    plan.entryOrderSnapshot = { ...(plan.entryOrderSnapshot || {}), status: 'NOT_VISIBLE', lastCheckedAt: Date.now() };
+    setState('ENTRY_RECONCILIATION', 'The tracked NIFTY entry order ID was not returned by SAHI. No order was changed; check the SAHI order book and refresh again.', { lastEvent: { type: 'ENTRY_RECONCILIATION', at: Date.now(), orderIds: plan.entryOrderIds } });
+    return status();
+  }
+  updateTrackedEntryOrder(entry);
+  return status();
+}
+
 function finishOrContinueAfterExit(reason, exitAverage) {
   plan.exitPending = false;
   plan.exitOrderIds = [];
@@ -678,6 +735,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   const entry = await findEntryOrder(orders);
   if (!entry) { setState('ENTRY_RECONCILIATION', 'Entry order is not visible in the latest SAHI order book. No duplicate order will be sent; check SAHI directly.'); return false; }
+  updateTrackedEntryOrder(entry);
   let filled = Math.max(0, Number(entry.filled_qty || 0));
   if (filled > 0 && activeOrder(entry)) {
     try {
@@ -737,7 +795,8 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       }
       return false;
     }
-    setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} SL-LMT is waiting for trigger ₹${plan.pendingEntryTrigger.toFixed(2)} with limit ₹${plan.pendingEntryLimit.toFixed(2)}; current premium ₹${ltp.toFixed(2)}.`);
+    const brokerOrder = plan.entryOrderSnapshot;
+    setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} ${brokerOrder?.orderType || 'SL-LMT'} is ${brokerOrder?.status || 'pending'}${brokerOrder?.triggerPrice != null ? ` at trigger ₹${brokerOrder.triggerPrice.toFixed(2)}` : ''}${brokerOrder?.limitPrice != null ? ` with limit ₹${brokerOrder.limitPrice.toFixed(2)}` : ''}; ${brokerOrder?.filledQty || 0}/${brokerOrder?.qty || plan.qty} filled; current premium ₹${ltp.toFixed(2)}. The app is tracking SAHI's current order values.`);
     return true;
   }
   if (filled > 0 && !plan.stopSubmitStarted) {
@@ -1262,6 +1321,7 @@ function exclusiveAction(action) {
 
 module.exports = { status, keyMatches,
   arm: exclusiveAction(arm), disarm: exclusiveAction(disarm),
+  refreshTrackedEntryOrder: exclusiveAction(refreshTrackedEntryOrder),
   previewProtectionRestore: exclusiveAction(previewProtectionRestore), restoreProtection: exclusiveAction(restoreProtection),
   previewExistingPosition: exclusiveAction(previewExistingPosition), recoverExistingPosition: exclusiveAction(recoverExistingPosition),
   listRecoveryOrders: exclusiveAction(listRecoveryOrders)

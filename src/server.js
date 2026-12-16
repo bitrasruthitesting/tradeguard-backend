@@ -602,6 +602,18 @@ app.get('/api/nifty/live-plan', async (_req, res) => {
     ? Math.min(cache.times.positions, cache.times.orders) : null;
   res.json({ ...live, lastAccountReadAt: accountReadAt });
 });
+// Read the currently tracked entry from SAHI after a broker-side edit. This
+// endpoint updates only the app's local snapshot/history; it never writes an order.
+app.post('/api/nifty/live-plan/refresh-order-status', async (req, res) => {
+  try {
+    res.json(await liveNifty.refreshTrackedEntryOrder(req.get('X-Live-Order-Key')));
+  } catch (error) {
+    const retryAfterSeconds = Number(error.retryAfterMs) > 0 ? Math.max(1, Math.ceil(Number(error.retryAfterMs) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400;
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), livePlan: liveNifty.status() });
+  }
+});
 app.post('/api/nifty/live-plan/arm', async (req, res) => {
   try {
     const result = await liveNifty.arm(req.body || {}, req.get('X-Live-Order-Key'));
