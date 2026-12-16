@@ -146,4 +146,4 @@ function evaluate({
   };
 }
 
-module.exports = { RULES, evaluate };
+module.exports = { RULES, fromSahi, fromGiftCsv, evaluate };
