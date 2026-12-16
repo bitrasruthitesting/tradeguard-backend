@@ -60,7 +60,7 @@ const config = {
 const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, attempted: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
 let paperBacktestBusy = false;
 const GOLDM_SAHI_MONITOR_KEY = 'sahi-goldm-live-monitor';
-const goldmSahiMonitor = { active: false, input: null, startedAt: null, startedDate: null, lastAttemptAt: null, lastSuccessAt: null, snapshot: null, error: null, timer: null, inFlight: false };
+const goldmSahiMonitor = { active: false, input: null, startedAt: null, startedDate: null, lastAttemptAt: null, lastSuccessAt: null, lastTimelineStatusAt: null, snapshot: null, error: null, timer: null, inFlight: false };
 function goldmMonitorSessionOpen(at = Date.now()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
   const minute = Number(parts.hour) * 60 + Number(parts.minute);
@@ -69,7 +69,9 @@ function goldmMonitorSessionOpen(at = Date.now()) {
 function goldmMonitorStatus() {
   const readPause = sahi.readPauseStatus();
   const paused = Boolean(readPause.manualPaused || readPause.cooldownActive);
-  return { active: goldmSahiMonitor.active, state: !goldmSahiMonitor.active ? 'STOPPED' : paused ? 'PAUSED' : goldmMonitorSessionOpen() ? (goldmSahiMonitor.error ? 'ERROR' : 'MONITORING') : 'OUTSIDE_SESSION', input: goldmSahiMonitor.input, startedAt: goldmSahiMonitor.startedAt, lastAttemptAt: goldmSahiMonitor.lastAttemptAt, lastSuccessAt: goldmSahiMonitor.lastSuccessAt, error: goldmSahiMonitor.error, snapshot: goldmSahiMonitor.snapshot, readPause };
+  const lastSuccessAt = goldmSahiMonitor.lastSuccessAt;
+  const stale = goldmSahiMonitor.active && goldmMonitorSessionOpen() && !paused && !goldmSahiMonitor.error && Date.now() - (lastSuccessAt || goldmSahiMonitor.startedAt || Date.now()) > 90_000;
+  return { active: goldmSahiMonitor.active, state: !goldmSahiMonitor.active ? 'STOPPED' : paused ? 'PAUSED' : !goldmMonitorSessionOpen() ? 'OUTSIDE_SESSION' : goldmSahiMonitor.error ? 'ERROR' : stale ? 'STALE' : 'MONITORING', input: goldmSahiMonitor.input, startedAt: goldmSahiMonitor.startedAt, lastAttemptAt: goldmSahiMonitor.lastAttemptAt, lastSuccessAt, error: goldmSahiMonitor.error, snapshot: goldmSahiMonitor.snapshot, readPause };
 }
 
 async function refreshPositions() {
@@ -627,13 +629,21 @@ async function tickGoldmSahiMonitor() {
     goldmSahiMonitor.lastSuccessAt = Date.now();
     goldmSahiMonitor.error = null;
     const events = goldmSahiMonitor.snapshot?.run?.events || [];
-    if (events.length) {
+    const now = Date.now();
+    const strategyMessage = goldmSahiMonitor.snapshot?.recommendation?.nextStep;
+    const addPeriodicStatus = Boolean(strategyMessage && (!goldmSahiMonitor.lastTimelineStatusAt || now - goldmSahiMonitor.lastTimelineStatusAt >= 3 * 60_000));
+    if (events.length || addPeriodicStatus) {
       try {
         const date = mongoStore.todayIST();
         const existing = await mongoStore.getTimeline('GOLDM', date);
         const keyOf = event => `${event.type || event.state}:${event.timestamp || event.at || ''}:${event.target || ''}:${event.price || ''}`;
         const known = new Set(existing.map(keyOf));
         const additions = events.filter(event => !known.has(keyOf(event)));
+        if (addPeriodicStatus) {
+          const statusEvent = { type: 'STRATEGY_CHECK', timestamp: now, message: strategyMessage };
+          additions.push(statusEvent);
+          goldmSahiMonitor.lastTimelineStatusAt = now;
+        }
         if (additions.length) await mongoStore.putTimeline('GOLDM', date, [...existing, ...additions].slice(-500));
       } catch (error) { console.error(`Could not save background GOLDM monitor timeline: ${error.message}`); }
     }
@@ -668,6 +678,7 @@ app.post('/api/sahi/goldm/live-monitor/start', appAuth.requireOwnerSession, asyn
     goldmSahiMonitor.startedDate = date;
     goldmSahiMonitor.lastAttemptAt = null;
     goldmSahiMonitor.lastSuccessAt = null;
+    goldmSahiMonitor.lastTimelineStatusAt = null;
     goldmSahiMonitor.snapshot = null;
     goldmSahiMonitor.error = null;
     startGoldmSahiMonitorScheduler();
