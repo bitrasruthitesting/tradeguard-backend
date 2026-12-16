@@ -95,6 +95,26 @@ async function refreshOrders() {
     console.error(`Could not persist the SAHI order snapshot: ${error.message}`);
   }
 }
+async function refreshOrdersForStatistics() {
+  const now = Date.now();
+  if (!sahi.configured() || cache.polling || now - (cache.attempted.orders || 0) < 15000) return;
+  const readPause = sahi.readPauseStatus();
+  if (readPause.manualPaused || readPause.cooldownActive) return;
+  // Statistics can be opened outside the live trading window. Refresh just
+  // the read-only, current-day order book here; the normal poller is session
+  // gated. The shared SAHI read queue still enforces the endpoint rate limit.
+  cache.polling = true;
+  cache.attempted.orders = now;
+  try {
+    await refreshOrders();
+    cache.times.orders = Date.now();
+    cache.errors.orders = null;
+  } catch (error) {
+    cache.errors.orders = error.message;
+  } finally {
+    cache.polling = false;
+  }
+}
 async function refreshQuotes() {
   const ids = [...new Set(cache.positions.filter(p => Number(p.net_qty)).map(p => Number(p.instrument_id)).filter(Number.isInteger))];
   cache.quotes = { ...cache.quotes, ...await sahi.quotes(ids) };
@@ -250,6 +270,7 @@ app.get('/api/storage/sahi-trades', async (req, res) => {
     const to = String(req.query.to || '');
     const market = String(req.query.market || 'ALL').toUpperCase();
     await poll();
+    await refreshOrdersForStatistics();
     const storedOrders = await mongoStore.getSahiOrderRecords(from, to, market);
     // Include the latest SAHI order book immediately, even when an existing
     // broker order has not yet been captured by the background ledger poll.
@@ -284,6 +305,8 @@ app.get('/api/storage/sahi-trades', async (req, res) => {
       lastOrderSync: cache.times.orders || null,
       dataAvailableSince: orders.length ? orders.reduce((earliest, order) => order.date < earliest ? order.date : earliest, orders[0].date) : null,
       saveWarning: cache.niftyLedgerSaveError || null,
+      orderReadError: cache.errors.orders || null,
+      lastOrderAttempt: cache.attempted.orders || null,
       accountReadAt: currentSnapshot.status?.fetchedAt || null
     });
   } catch (error) { res.status(503).json({ error: error.message }); }

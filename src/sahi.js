@@ -269,7 +269,22 @@ const sahi = {
     return { configured: configured(), keyType: type, totpSecretConfigured: Boolean(env.SAHI_TOTP_SECRET) };
   },
   async positions() { return (await get('/positions')).positions || []; },
-  async orders() { return (await get('/orders')).orders || []; },
+  async orders() {
+    const body = await get('/orders');
+    // The documented Sahi order book is { orders: [...] }. Accept common
+    // transport wrappers too, but never silently turn an unexpected response
+    // into an empty order book: that makes a failed/mismatched read look like
+    // the user has no trades.
+    const orders = Array.isArray(body) ? body
+      : Array.isArray(body?.orders) ? body.orders
+        : Array.isArray(body?.data?.orders) ? body.data.orders
+          : null;
+    if (!orders) {
+      const keys = body && typeof body === 'object' ? Object.keys(body).slice(0, 8).join(', ') : typeof body;
+      throw new Error(`SAHI order-book response did not contain an orders array (received: ${keys || 'empty response'}).`);
+    }
+    return orders;
+  },
   async placeOrder(order) { return request('POST', '/orders', order, { write: true }); },
   async modifyOrder(orderId, changes) { return request('PUT', `/orders/${encodeURIComponent(orderId)}`, changes, { write: true }); },
   async cancelOrder(orderId) { return request('DELETE', `/orders/${encodeURIComponent(orderId)}`, null, { write: true }); },
