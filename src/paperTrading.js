@@ -708,10 +708,11 @@ function simulate(payload) {
     return baseline;
   }
   const indexCandles = payload.indexCandles || {};
+  const giftNiftyContext = payload.giftNiftyContext || { status: 'UNAVAILABLE', message: 'No NSE IX GIFT Nifty report was supplied for this replay.' };
   const required = ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'];
   const missing = required.filter(name => !Array.isArray(indexCandles[name]) || indexCandles[name].length < 3);
   if (missing.length) {
-    baseline.riskOverlayStudy = { status: 'UNAVAILABLE', message: `The baseline replay completed, but the early-exit comparison needs aligned historical candles for all four indices. Missing: ${missing.join(', ')}.`, sourceStatus: payload.indexDataStatus || null, giftNifty: 'Not included: no historical GIFT Nifty series was supplied for this replay.' };
+    baseline.riskOverlayStudy = { status: 'UNAVAILABLE', message: `The baseline replay completed, but the early-exit comparison needs aligned historical candles for all four indices. Missing: ${missing.join(', ')}.`, sourceStatus: payload.indexDataStatus || null, giftNiftyContext };
     return baseline;
   }
   const baseSummary = pnlSummary(baseline);
@@ -738,7 +739,7 @@ function simulate(payload) {
     peerRule: `An exit candidate requires the held option to close below its breakout level twice without reclaiming it, NIFTY to close twice beyond its prior two-bar swing level with at least the scenario's adverse-move threshold, and at least 2 of Bank Nifty, Sensex and Fin Nifty to confirm with two adverse candles. It also requires marked option loss to reach the scenario threshold (50%, 75% or 100% of the current ₹${riskCap.toFixed(2)} per-trade cap). Exit is estimated at the completed option candle close. The existing hard stop remains active and is evaluated first.`,
     source: 'SAHI historical completed 5-minute index candles',
     sourceStatus: payload.indexDataStatus || null,
-    giftNifty: 'Not included: the official NSE IX current quote is not a historical series for this replay.'
+    giftNiftyContext
   };
   return baseline;
 }

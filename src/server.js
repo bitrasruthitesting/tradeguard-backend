@@ -8,6 +8,7 @@ const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
+const giftNiftyHistory = require('./giftNiftyHistory');
 const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const mongoStore = require('./mongoStore');
@@ -437,7 +438,8 @@ app.post('/api/paper/backtest', async (req, res) => {
         indexDataStatus = { available: false, missing: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'], readErrors: [error.message] };
       }
     }
-    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, indexCandles, indexDataStatus, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    const giftNiftyContext = isNifty ? await giftNiftyHistory.forBacktest(input.date) : null;
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, indexCandles, indexDataStatus, giftNiftyContext, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
     res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, catalogDate: pair.catalogDate, exactContractSnapshot: pair.exactSnapshot, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? Number(error.statusCode) : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }
