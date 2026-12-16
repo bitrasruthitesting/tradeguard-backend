@@ -410,7 +410,34 @@ app.post('/api/paper/backtest', async (req, res) => {
       const sourceNote = pair.exactSnapshot ? '' : ` The nearest saved contract snapshot is dated ${pair.catalogDate}.`;
       throw new Error(`SAHI returned no traded historical 5-minute candles for both selected option legs on ${input.date}.${sourceNote} The selected expiry or strike may not have traded on that date, or SAHI may not retain its expired-contract history.`);
     }
-    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    let indexCandles = {};
+    let indexDataStatus = { available: false, message: 'Cross-market data was not requested.' };
+    if (isNifty) {
+      try {
+        const catalog = await scripMaster.niftyRiskIndicesForDate(input.date);
+        const entries = Object.entries(catalog.indices || {}).filter(([, item]) => item?.instrumentId);
+        const fetched = await Promise.all(entries.map(async ([name, instrument]) => {
+          try { return [name, await sahi.candles(instrument.instrumentId, '5m', from, to, false), null]; }
+          catch (error) { return [name, [], error.message]; }
+        }));
+        const readErrors = [];
+        for (const [name, candles, error] of fetched) {
+          indexCandles[name] = candles;
+          if (error) readErrors.push(`${name}: ${error}`);
+        }
+        const missing = ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'].filter(name => !Array.isArray(indexCandles[name]) || indexCandles[name].length < 3);
+        indexDataStatus = {
+          available: missing.length === 0,
+          catalogDate: catalog.catalogDate || null,
+          missing,
+          catalogMessage: catalog.error || null,
+          readErrors
+        };
+      } catch (error) {
+        indexDataStatus = { available: false, missing: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'], readErrors: [error.message] };
+      }
+    }
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, indexCandles, indexDataStatus, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
     res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, catalogDate: pair.catalogDate, exactContractSnapshot: pair.exactSnapshot, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? Number(error.statusCode) : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }

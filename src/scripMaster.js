@@ -225,6 +225,25 @@ async function niftyIndexForDate(date = tradingDayIST()) {
   return { instrumentId: index?.id || null, archived: true, error: index ? null : 'NIFTY 50 index instrument is missing from this date’s SAHI scrip master.' };
 }
 
+async function niftyRiskIndicesForDate(date = tradingDayIST()) {
+  const catalog = await instrumentsForDate(date, 'NIFTY');
+  if (!catalog.archived) return { indices: {}, archived: false, error: catalog.error };
+  const nameOf = item => `${item.companyName || ''} ${item.symbol || ''} ${item.underlying || ''}`.toUpperCase();
+  const rows = catalog.instruments.filter(item => ['IDX', 'INDEX'].includes(String(item.instrumentType).toUpperCase()));
+  const find = (key, predicate) => {
+    const row = rows.find(item => predicate(nameOf(item)));
+    return row ? { instrumentId: row.id, symbol: row.symbol, companyName: row.companyName } : null;
+  };
+  const indices = {
+    NIFTY: find('NIFTY', name => /NIFTY\s*50|NIFTY50/.test(name) && !/NEXT|BANK|FINANCIAL|MIDCAP|SMALLCAP/.test(name)),
+    BANKNIFTY: find('BANKNIFTY', name => /NIFTY\s*BANK|BANK\s*NIFTY/.test(name)),
+    SENSEX: find('SENSEX', name => /SENSEX/.test(name)),
+    FINNIFTY: find('FINNIFTY', name => /NIFTY\s*FINANCIAL|NIFTY\s*FIN|FIN\s*NIFTY/.test(name))
+  };
+  const missing = Object.entries(indices).filter(([, item]) => !item).map(([key]) => key);
+  return { indices, archived: true, catalogDate: catalog.catalogDate, exactSnapshot: catalog.exactSnapshot, error: missing.length ? `Missing SAHI index instruments: ${missing.join(', ')}.` : null };
+}
+
 async function goldMiniFutureForDate(expiry, date = tradingDayIST()) {
   const catalog = await instrumentsForDate(date, 'GOLDM');
   if (!catalog.archived) return { instrumentId: null, archived: false, error: catalog.error };
@@ -243,4 +262,4 @@ async function goldMiniFutureForDate(expiry, date = tradingDayIST()) {
   return { instrumentId: futures[0].id, symbol: futures[0].symbol, expiry: futures[0].expiry, archived: true, error: null };
 }
 
-module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, optionPair: optionPairForDate, optionPairs, niftyIndexForDate, goldMiniFutureForDate, archiveScripMaster };
+module.exports = { forPositions, niftyOptionPair: niftyOptionPairForDate, niftyOptionPairs, optionPair: optionPairForDate, optionPairs, niftyIndexForDate, niftyRiskIndicesForDate, goldMiniFutureForDate, archiveScripMaster };
