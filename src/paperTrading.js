@@ -28,63 +28,6 @@ function isEntryCutoffReached(underlying, timestamp = Date.now()) {
 const parse = candle => ({ timestamp: candle[0], open: candle[1] / 100, high: candle[2] / 100, low: candle[3] / 100, close: candle[4] / 100, volume: candle[5] || 0, openInterest: Number(candle[6]) > 0 ? Number(candle[6]) : null });
 const money = value => Math.round(value * 100) / 100;
 
-function crossMarketRiskSignal(indexCandles, timestamp, optionType, minMoveBps, heldOptionCandles, breakoutLevel, peersRequired = 2) {
-  const indexes = Object.fromEntries(Object.entries(indexCandles || {}).map(([name, series]) => [name, new Map((series || []).map(raw => {
-    const candle = parse(raw);
-    return [candle.timestamp, candle];
-  }))]));
-  const t0 = timestamp - 10 * 60_000;
-  const t1 = timestamp - 5 * 60_000;
-  const t2 = timestamp;
-  const heldOption = new Map((heldOptionCandles || []).map(raw => {
-    const candle = parse(raw);
-    return [candle.timestamp, candle];
-  }));
-  const optionBefore = heldOption.get(t1);
-  const optionNow = heldOption.get(t2);
-  const breakoutFailed = Boolean(optionBefore && optionNow && optionBefore.close < breakoutLevel && optionNow.close < breakoutLevel);
-  const nifty = [indexes.NIFTY?.get(t0), indexes.NIFTY?.get(t1), indexes.NIFTY?.get(t2)];
-  if (nifty.some(item => !item)) return { confirmed: false, reason: 'NIFTY index candle alignment is incomplete.' };
-  const bullishPosition = optionType === 'CE';
-  const adverseCandle = candle => bullishPosition ? candle.close < candle.open : candle.close > candle.open;
-  const structureFailed = bullishPosition
-    ? nifty[1].close < nifty[0].low && nifty[2].close < nifty[0].low
-    : nifty[1].close > nifty[0].high && nifty[2].close > nifty[0].high;
-  const niftyMoveBps = Math.abs((nifty[2].close - nifty[0].close) / nifty[0].close) * 10000;
-  const niftyMoveAdverse = bullishPosition ? nifty[2].close < nifty[0].close : nifty[2].close > nifty[0].close;
-  const peerNames = ['BANKNIFTY', 'SENSEX', 'FINNIFTY'];
-  const adversePeers = peerNames.filter(name => {
-    const bars = [indexes[name]?.get(t0), indexes[name]?.get(t1), indexes[name]?.get(t2)];
-    if (bars.some(item => !item)) return false;
-    const netAdverse = bullishPosition ? bars[2].close < bars[0].close : bars[2].close > bars[0].close;
-    return adverseCandle(bars[1]) && adverseCandle(bars[2]) && netAdverse;
-  });
-  return {
-    confirmed: breakoutFailed && structureFailed && niftyMoveAdverse && niftyMoveBps >= minMoveBps && adversePeers.length >= peersRequired,
-    breakoutFailed,
-    structureFailed,
-    niftyMoveBps: money(niftyMoveBps),
-    adversePeers,
-    peersRequired,
-    reason: !breakoutFailed ? 'The held option has not closed below its breakout level twice; the setup has not confirmed a failed reclaim.'
-      : !structureFailed ? 'NIFTY has not closed twice beyond its prior two-bar swing level.'
-      : !niftyMoveAdverse || niftyMoveBps < minMoveBps ? `NIFTY adverse move ${niftyMoveBps.toFixed(1)} bps is below the ${minMoveBps} bps study threshold.`
-        : `${adversePeers.length}/${peerNames.length} peer indices confirm; ${peersRequired} are required.`
-  };
-}
-
-function pnlSummary(run) {
-  let cumulative = 0;
-  let peak = 0;
-  let maxDrawdown = 0;
-  for (const trade of run.trades || []) {
-    cumulative = money(cumulative + Number(trade.grossPnl || 0));
-    peak = Math.max(peak, cumulative);
-    maxDrawdown = Math.max(maxDrawdown, peak - cumulative);
-  }
-  return { grossPnl: Number(run.grossPnl || 0), trades: (run.trades || []).length, maxDrawdown: money(maxDrawdown), earlyExits: (run.events || []).filter(event => event.type === 'CROSS_MARKET_EARLY_EXIT').length };
-}
-
 function validate(input) {
   const date = String(input.date || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) throw new Error('Choose a valid backtest date.');
@@ -137,7 +80,7 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
 }
 
-function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles, initializeOnly = false, indexCandles = {}, riskOverlay = null }) {
+function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles, initializeOnly = false }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -423,18 +366,6 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)}; exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'OPPOSITE_LEG_REVERSAL' }; exitIndex = i; closed = true; break;
       }
-      if (riskOverlay && levels.underlying === 'NIFTY') {
-        const signal = crossMarketRiskSignal(indexCandles, timestamp, entrySide, Number(riskOverlay.minMoveBps), entrySide === 'CE' ? ceCandles : peCandles, Number(levels.high), Number(riskOverlay.peersRequired) || 2);
-        const markedLoss = Math.max(0, -((bar.close - current.entryPrice) * remainingLots * pnlScale));
-        const lossTrigger = Number(riskOverlay.lossThresholdInr);
-        if (signal.confirmed && markedLoss >= lossTrigger) {
-          const fill = money(bar.close);
-          const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
-          realized += pnl;
-          events.push({ timestamp, type: 'CROSS_MARKET_EARLY_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, niftyMoveBps: signal.niftyMoveBps, confirmingPeers: signal.adversePeers, markedLoss, lossThresholdInr: lossTrigger, message: `Paper-only early exit: the held ${entrySide} option closed below High ₹${Number(levels.high).toFixed(2)} twice without reclaiming it; NIFTY also closed twice beyond its prior two-bar swing level and moved ${signal.niftyMoveBps.toFixed(1)} bps against the position. ${signal.adversePeers.join(', ')} confirmed, and marked loss ₹${markedLoss.toFixed(2)} reached the ₹${lossTrigger.toFixed(2)} study threshold. Estimated exit at option candle close ₹${fill.toFixed(2)}. The original hard stop remains the last-resort protection.` });
-          remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'CROSS_MARKET_EARLY_EXIT' }; exitIndex = i; closed = true; break;
-        }
-      }
       if (Number(levels.takeProfit) > 0 && bar.high >= Number(levels.takeProfit)) {
         const fill = money(Number(levels.takeProfit));
         const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
@@ -561,7 +492,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
 // After the original breakout is invalidated, a separate setup requires a
 // reset candle. A still-valid breakout can generate repeated re-entries inside
 // simulateSingleCycle, each with fresh per-trade and shared daily-risk checks.
-function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize = true, indexCandles = {}, riskOverlay = null }) {
+function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize = true }) {
   const ceByTime = new Map(ceCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const peByTime = new Map(peCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const times = [...ceByTime.keys()].filter(timestamp => peByTime.has(timestamp)).sort((a, b) => a - b);
@@ -612,7 +543,7 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize 
       ceCandles: ceCandles.filter(item => Number(item[0]) >= signalTime),
       peCandles: peCandles.filter(item => Number(item[0]) >= signalTime)
     };
-    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize, realizedDailyPnl: cumulativePnl, vwapCeCandles: ceCandles, vwapPeCandles: peCandles, indexCandles, riskOverlay });
+    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize, realizedDailyPnl: cumulativePnl, vwapCeCandles: ceCandles, vwapPeCandles: peCandles });
     const nextCycleNumber = result.cycleCount + 1;
     for (const event of cycle.events) {
       const copied = { ...event };
@@ -701,48 +632,7 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize 
   return result;
 }
 
-function simulate(payload) {
-  const baseline = simulateStrategy(payload);
-  if (String(payload.levels?.underlying || 'NIFTY').toUpperCase() !== 'NIFTY') {
-    baseline.riskOverlayStudy = { status: 'NOT_APPLICABLE', message: 'This cross-index filter is NIFTY-specific. GOLDM needs gold-market and currency inputs, not equity-index confirmation.' };
-    return baseline;
-  }
-  const indexCandles = payload.indexCandles || {};
-  const giftNiftyContext = payload.giftNiftyContext || { status: 'UNAVAILABLE', message: 'No NSE IX GIFT Nifty report was supplied for this replay.' };
-  const required = ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'];
-  const missing = required.filter(name => !Array.isArray(indexCandles[name]) || indexCandles[name].length < 3);
-  if (missing.length) {
-    baseline.riskOverlayStudy = { status: 'UNAVAILABLE', message: `The baseline replay completed, but the early-exit comparison needs aligned historical candles for all four indices. Missing: ${missing.join(', ')}.`, sourceStatus: payload.indexDataStatus || null, giftNiftyContext };
-    return baseline;
-  }
-  const baseSummary = pnlSummary(baseline);
-  const riskCap = tradeRisk.marketRiskLimits().NIFTY;
-  const scenarios = [5, 10, 20].flatMap(minMoveBps => [0.5, 0.75, 1].map(lossFraction => {
-    const lossThresholdInr = money(riskCap * lossFraction);
-    const candidate = simulateStrategy({ ...payload, riskOverlay: { minMoveBps, peersRequired: 2, lossThresholdInr } });
-    const summary = pnlSummary(candidate);
-    return {
-      minMoveBps,
-      lossFraction,
-      lossThresholdInr,
-      peersRequired: 2,
-      ...summary,
-      pnlChangeVsBaseline: money(summary.grossPnl - baseSummary.grossPnl),
-      exits: (candidate.events || []).filter(event => event.type === 'CROSS_MARKET_EARLY_EXIT').map(event => ({ timestamp: event.timestamp, pnl: event.pnl, price: event.price, message: event.message }))
-    };
-  }));
-  baseline.riskOverlayStudy = {
-    status: 'COMPLETE',
-    mode: 'PAPER_BACKTEST_ONLY',
-    baseline: baseSummary,
-    scenarios,
-    peerRule: `An exit candidate requires the held option to close below its breakout level twice without reclaiming it, NIFTY to close twice beyond its prior two-bar swing level with at least the scenario's adverse-move threshold, and at least 2 of Bank Nifty, Sensex and Fin Nifty to confirm with two adverse candles. It also requires marked option loss to reach the scenario threshold (50%, 75% or 100% of the current ₹${riskCap.toFixed(2)} per-trade cap). Exit is estimated at the completed option candle close. The existing hard stop remains active and is evaluated first.`,
-    source: 'SAHI historical completed 5-minute index candles',
-    sourceStatus: payload.indexDataStatus || null,
-    giftNiftyContext
-  };
-  return baseline;
-}
+function simulate(payload) { return simulateStrategy(payload); }
 
 function saveRun(run) {
   const savedRun = { ...run, createdAt: new Date().toISOString() };

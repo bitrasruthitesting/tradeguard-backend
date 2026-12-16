@@ -8,7 +8,7 @@ const scripMaster = require('./scripMaster');
 const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
-const giftNiftyHistory = require('./giftNiftyHistory');
+const giftNiftyCandles = require('./giftNiftyCandles');
 const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const mongoStore = require('./mongoStore');
@@ -160,6 +160,16 @@ app.get('/api/health', (_req, res) => {
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
   res.json({ ok: true, mode: 'SAHI NIFTY and GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, manualSahiOrderSyncAvailable: typeof liveNifty.startManualOrderTracking === 'function' && typeof liveNifty.stopManualOrderTracking === 'function', goldmSahiMonitor: goldmMonitorStatus(), readPause });
 });
+function giftNiftySessionStatus(at = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
+  const minute = Number(parts.hour) * 60 + Number(parts.minute);
+  const weekday = parts.weekday;
+  const beforeDawn = !['Sun', 'Mon'].includes(weekday) && minute < 2 * 60 + 45;
+  const daytime = !['Sat', 'Sun'].includes(weekday) && minute >= 3 * 60 + 15 && minute < 15 * 60 + 55;
+  const evening = !['Sat', 'Sun'].includes(weekday) && minute >= 16 * 60 + 5;
+  return { marketState: beforeDawn || daytime || evening ? 'OPEN' : 'CLOSED', checkedAt: at, source: 'NSE IX session schedule', feedStatus: 'NOT_CONNECTED', quote: null, currentCandle: null, note: 'A verified real-time NSE IX market-data connection is required for live quotes and 5-minute candles. No live price is being inferred from a webpage or historical file.' };
+}
+app.get('/api/gift-nifty/live', (_req, res) => res.json(giftNiftySessionStatus()));
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
   const configured = Boolean(process.env.APP_OWNER_PASSWORD && (process.env.APP_SESSION_SECRET || process.env.DATABASE_ACCESS_KEY || process.env.APP_DATA_KEY));
@@ -389,6 +399,27 @@ app.put('/api/paper/contracts/archive/:date', express.text({ type: ['text/csv', 
   try { res.json({ archive: scripMaster.archiveScripMaster(req.params.date, req.body || '') }); }
   catch (error) { res.status(400).json({ error: error.message }); }
 });
+app.get('/api/paper/gift-nifty/:date', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const record = await mongoStore.getGiftNiftyCandles(req.params.date);
+    const start = paperTrading.istTimestamp(req.params.date, '09:15:00');
+    const end = paperTrading.istTimestamp(req.params.date, '15:30:00');
+    const alignedNiftySessionCandles = (record?.candles || []).filter(candle => candle[0] >= start && candle[0] < end).length;
+    res.json({ date: req.params.date, uploaded: Boolean(record), source: record?.source || null, symbol: record?.symbol || null, candleCount: record?.candles?.length || 0, alignedNiftySessionCandles, uploadedAt: record?.uploadedAt || null, candles: record?.candles || [] });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.put('/api/paper/gift-nifty/:date', appAuth.requireOwnerSession, express.text({ type: ['text/csv', 'text/plain', 'application/octet-stream'], limit: '2mb' }), async (req, res) => {
+  try {
+    if (!mongoStore.status().connected) return res.status(503).json({ error: 'MongoDB persistence is required to save GIFT Nifty candles.' });
+    const parsed = giftNiftyCandles.parseCsv(req.body || '', req.params.date);
+    const record = { ...parsed, source: 'User-uploaded 5-minute CSV', uploadedAt: new Date() };
+    await mongoStore.putGiftNiftyCandles(record);
+    const start = paperTrading.istTimestamp(parsed.date, '09:15:00');
+    const end = paperTrading.istTimestamp(parsed.date, '15:30:00');
+    const inNiftySession = parsed.candles.filter(candle => candle[0] >= start && candle[0] < end);
+    res.json({ ok: true, date: parsed.date, symbol: parsed.symbol, candleCount: parsed.candles.length, alignedNiftySessionCandles: inNiftySession.length, uploadedAt: record.uploadedAt, message: inNiftySession.length ? 'Intraday candles overlap NIFTY cash hours and are available as replay context.' : 'CSV saved. Its candles do not overlap the selected day’s NIFTY cash session, so they will not be used as same-day intraday confirmation.' });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
 app.get('/api/paper/runs', (_req, res) => res.json({ runs: paperTrading.recentRuns() }));
 app.post('/api/paper/backtest', async (req, res) => {
   if (paperBacktestBusy) return res.status(429).json({ error: 'A paper backtest is already running. Wait for it to finish before starting another.', code: 'BACKTEST_ALREADY_RUNNING' });
@@ -411,35 +442,14 @@ app.post('/api/paper/backtest', async (req, res) => {
       const sourceNote = pair.exactSnapshot ? '' : ` The nearest saved contract snapshot is dated ${pair.catalogDate}.`;
       throw new Error(`SAHI returned no traded historical 5-minute candles for both selected option legs on ${input.date}.${sourceNote} The selected expiry or strike may not have traded on that date, or SAHI may not retain its expired-contract history.`);
     }
-    let indexCandles = {};
-    let indexDataStatus = { available: false, message: 'Cross-market data was not requested.' };
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    const giftRecord = isNifty ? await mongoStore.getGiftNiftyCandles(input.date) : null;
     if (isNifty) {
-      try {
-        const catalog = await scripMaster.niftyRiskIndicesForDate(input.date);
-        const entries = Object.entries(catalog.indices || {}).filter(([, item]) => item?.instrumentId);
-        const fetched = await Promise.all(entries.map(async ([name, instrument]) => {
-          try { return [name, await sahi.candles(instrument.instrumentId, '5m', from, to, false), null]; }
-          catch (error) { return [name, [], error.message]; }
-        }));
-        const readErrors = [];
-        for (const [name, candles, error] of fetched) {
-          indexCandles[name] = candles;
-          if (error) readErrors.push(`${name}: ${error}`);
-        }
-        const missing = ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'].filter(name => !Array.isArray(indexCandles[name]) || indexCandles[name].length < 3);
-        indexDataStatus = {
-          available: missing.length === 0,
-          catalogDate: catalog.catalogDate || null,
-          missing,
-          catalogMessage: catalog.error || null,
-          readErrors
-        };
-      } catch (error) {
-        indexDataStatus = { available: false, missing: ['NIFTY', 'BANKNIFTY', 'SENSEX', 'FINNIFTY'], readErrors: [error.message] };
-      }
+      const start = paperTrading.istTimestamp(input.date, '09:15:00');
+      const end = paperTrading.istTimestamp(input.date, '15:30:00');
+      const aligned = (giftRecord?.candles || []).filter(candle => candle[0] >= start && candle[0] < end);
+      run.giftNiftyContext = { status: aligned.length ? 'ALIGNED' : giftRecord ? 'OUTSIDE_SESSION' : 'NOT_UPLOADED', source: giftRecord?.source || null, symbol: giftRecord?.symbol || null, uploadedAt: giftRecord?.uploadedAt || null, totalCandles: giftRecord?.candles?.length || 0, alignedCandles: aligned.length, appliedToExitDecisions: false, message: aligned.length ? `${aligned.length} uploaded 5-minute candles overlap this replay’s NIFTY cash session. They are shown for comparison; the baseline strategy remains identical to live.` : giftRecord ? 'CSV is saved, but its timestamps do not overlap this replay’s NIFTY cash session. It was excluded to prevent stale/look-ahead confirmation.' : 'Upload a GIFT Nifty 5-minute CSV for this date to store it with the replay. No GIFT values were applied.' };
     }
-    const giftNiftyContext = isNifty ? await giftNiftyHistory.forBacktest(input.date) : null;
-    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, indexCandles, indexDataStatus, giftNiftyContext, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     paperTrading.saveRun(run);
     res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, catalogDate: pair.catalogDate, exactContractSnapshot: pair.exactSnapshot, dataSource: 'SAHI historical 5-minute candles' });
   } catch (error) { res.status(Number(error.statusCode) >= 400 && Number(error.statusCode) < 600 ? Number(error.statusCode) : 400).json({ error: error.message, ...(error.code ? { code: error.code } : {}) }); }

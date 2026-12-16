@@ -36,6 +36,7 @@ async function initialize() {
     db.collection('live_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('temporary_data').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('paper_runs').createIndex({ createdAt: -1 }),
+    db.collection('gift_nifty_candles').createIndex({ date: 1 }, { unique: true }),
     db.collection('nifty_order_ledger').createIndex({ orderId: 1 }, { unique: true }),
     db.collection('nifty_order_ledger').createIndex({ date: -1, orderTime: -1 }),
     db.collection('nifty_order_ledger').createIndex({ symbol: 1, date: -1 }),
@@ -154,6 +155,21 @@ async function recentPaperRuns(limit = 25) {
   return c.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(limit).toArray();
 }
 
+async function putGiftNiftyCandles(record) {
+  const c = collection('gift_nifty_candles');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  if (!isValidDate(record?.date) || !Array.isArray(record?.candles)) throw new Error('A valid date and candle series are required.');
+  await c.updateOne({ date: record.date }, { $set: { ...record, uploadedAt: new Date() } }, { upsert: true });
+  return true;
+}
+
+async function getGiftNiftyCandles(date) {
+  if (!isValidDate(date)) throw new Error('A valid YYYY-MM-DD date is required.');
+  const c = collection('gift_nifty_candles');
+  if (!c) return null;
+  return c.findOne({ date }, { projection: { _id: 0 } });
+}
+
 async function saveNiftyOrderRecords(records) {
   const c = collection('nifty_order_ledger');
   if (!c || !Array.isArray(records) || !records.length) return 0;
@@ -247,6 +263,6 @@ async function close() { clearTimeout(inputCleanupTimer); if (client) await clie
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
-  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, getSahiOrderRecords, saveNiftyOrderRealizedPnl,
+  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, putGiftNiftyCandles, getGiftNiftyCandles, saveNiftyOrderRecords, getNiftyOrderRecords, getSahiOrderRecords, saveNiftyOrderRealizedPnl,
   loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
 };
