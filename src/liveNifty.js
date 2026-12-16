@@ -884,9 +884,15 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     return;
   }
   const riskLimit = tradeRisk.marketRiskLimits().NIFTY;
-  const riskPlan = tradeRisk.estimateStopRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+  const entryRiskLimit = Math.min(riskLimit, riskBudget);
+  const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: limit, referenceStop: plan.currentStop, quantity: plan.qty, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: entryRiskLimit, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
   if (!riskPlan) {
     skipEntryForTradeRisk(limit);
+    return;
+  }
+  if (!riskPlan.thresholdMet) {
+    plan.noMoreEntries = true;
+    setState('DAILY_RISK_LOCK', `NIFTY entry blocked: remaining shared daily risk ₹${riskBudget.toFixed(2)} is below the minimum protected risk ₹${riskPlan.estimatedRisk.toFixed(2)} for ${plan.qty} units. No broker order was sent.`);
     return;
   }
   const response = await sahi.placeOrder({ exchange_segment: 'NFO', symbol: plan.entrySymbol, txn_type: 'B', qty: plan.qty, order_type: 'SL-LMT', product: plan.public.product, validity: 'DAY', price: rupeesToPaise(limit), trigger_price: rupeesToPaise(triggerPrice) });
@@ -900,7 +906,8 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   plan.continuationMinTargetIndex = 0;
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. Estimated loss to strategy stop ₹${riskPlan.stop.toFixed(2)} is ₹${riskPlan.estimatedRisk.toFixed(2)} at the limit price. The trade is not blocked by this estimate; after fill, the protective stop is calculated from the actual average fill against MAX_TRADE_RISK_NIFTY_INR ₹${riskLimit.toFixed(2)}.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
+  plan.dailyRiskBudgetAtEntry = riskBudget;
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The planned protective stop is ₹${riskPlan.stop.toFixed(2)} with estimated risk ₹${riskPlan.estimatedRisk.toFixed(2)}, within the remaining shared daily budget ₹${riskBudget.toFixed(2)} and per-trade cap ₹${riskLimit.toFixed(2)}.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -979,7 +986,8 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const riskThreshold = tradeRisk.marketRiskLimits().NIFTY;
     const requestedStop = plan.currentStop;
     const strategyRiskPlan = tradeRisk.estimateStopRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
-    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: riskThreshold, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
+    const fillRiskLimit = Math.min(riskThreshold, Number(plan.dailyRiskBudgetAtEntry) > 0 ? Number(plan.dailyRiskBudgetAtEntry) : riskThreshold);
+    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: plan.entryPrice, referenceStop: requestedStop, quantity: filled, multiplier: Number(plan.pair.priceMultiplier || 1), maxLoss: fillRiskLimit, tickSize: plan.public.tickSize, exitBufferPrice: 0.5 });
     if (!strategyRiskPlan || !riskPlan) {
       setState('PROTECTION_FAILED', 'Entry filled, but the strategy stop is not valid below the actual fill. Protect or exit the position directly in SAHI immediately.');
       guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY live position needs protection', message: 'Entry filled but no valid strategy stop could be calculated below its average price.', action: 'Check the NIFTY position and place or confirm protection directly in SAHI.' });

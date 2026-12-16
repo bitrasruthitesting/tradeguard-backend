@@ -364,9 +364,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid initial stop below it (planned stop ₹${requestedStop.toFixed(2)}). No simulated entry was opened.` });
       break;
     }
-    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: perTradeLimit, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
+    const availableTradeRisk = Math.min(perTradeLimit, dailyRiskBudget);
+    const riskPlan = tradeRisk.limitStopAtRisk({ entryPrice: current.entryPrice, referenceStop: requestedStop, quantity: levels.lotSize * levels.lots, multiplier, maxLoss: availableTradeRisk, tickSize: instruments.tickSize || 0.05, exitBufferPrice: 0.5 });
     if (!riskPlan) {
       events.push({ timestamp: times[current.entryIndex], type: 'ENTRY_PROTECTION_INVALID', message: `Entry at ₹${current.entryPrice.toFixed(2)} has no valid protective stop below it. No simulated entry was opened.` });
+      break;
+    }
+    if (!riskPlan.thresholdMet) {
+      events.push({ timestamp: times[current.entryIndex], type: 'FRESH_SIGNAL_BLOCKED_DAILY_RISK', message: `No new simulated entry: only ₹${dailyRiskBudget.toFixed(2)} of the daily risk budget remains, below the minimum protected risk of ₹${riskPlan.estimatedRisk.toFixed(2)} for ${levels.lots} lot(s). Existing per-trade stop protection remains unchanged.` });
       break;
     }
     current = { ...current, stop: riskPlan.stop };
@@ -638,6 +643,8 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize 
       requireReset = true;
       continue;
     }
+
+    if (cycle.events?.some(event => ['FRESH_SIGNAL_BLOCKED_DAILY_RISK', 'RISK_BUDGET_TOO_SMALL'].includes(event.type))) break;
 
     // A signal that never entered or was invalidated can be followed by a
     // later, independent setup, but only after the same reset candle.
