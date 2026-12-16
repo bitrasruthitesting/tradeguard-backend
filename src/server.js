@@ -140,7 +140,7 @@ app.get('/api/health', (_req, res) => {
   const readPause = { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() };
 
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
-  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhan: { configured: dhanApi.status().configured, rateLimit: dhanApi.rateLimitStatus(), planPaused: Boolean(dhanLive.status().livePlans?.GOLDM?.plan?.paused) }, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, liveOrdersEnabled: dhanLive.status().enabled, readPause });
+  res.json({ ok: true, mode: 'SAHI NIFTY and Dhan GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), dhan: { configured: dhanApi.status().configured, rateLimit: dhanApi.rateLimitStatus(), planPaused: Boolean(dhanLive.status().livePlans?.GOLDM?.plan?.paused) }, niftySahiLiveOrdersEnabled: liveNifty.status().enabled, manualSahiOrderSyncAvailable: typeof liveNifty.startManualOrderTracking === 'function' && typeof liveNifty.stopManualOrderTracking === 'function', liveOrdersEnabled: dhanLive.status().enabled, readPause });
 });
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
@@ -790,7 +790,14 @@ app.post('/api/nifty/live-plan/recovery/orders', async (req, res) => {
   }
 });
 app.post('/api/nifty/live-plan/manual-order/start', async (req, res) => {
-  try { res.json(await liveNifty.startManualOrderTracking(req.body || {}, req.get('X-Live-Order-Key'), req.body?.orderId)); }
+  try {
+    if (typeof liveNifty.startManualOrderTracking !== 'function') {
+      const error = new Error('Backend deployment is incomplete: server.js has the manual-order route, but liveNifty.js is missing its tracker. Deploy both files from backend main and restart the service.');
+      error.status = 503;
+      throw error;
+    }
+    res.json(await liveNifty.startManualOrderTracking(req.body || {}, req.get('X-Live-Order-Key'), req.body?.orderId));
+  }
   catch (error) {
     const rateLimited = error.status === 429;
     const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
@@ -800,7 +807,14 @@ app.post('/api/nifty/live-plan/manual-order/start', async (req, res) => {
   }
 });
 app.post('/api/nifty/live-plan/manual-order/stop', async (req, res) => {
-  try { res.json(liveNifty.stopManualOrderTracking(req.get('X-Live-Order-Key'))); }
+  try {
+    if (typeof liveNifty.stopManualOrderTracking !== 'function') {
+      const error = new Error('Backend deployment is incomplete: deploy liveNifty.js and server.js together, then restart the backend.');
+      error.status = 503;
+      throw error;
+    }
+    res.json(liveNifty.stopManualOrderTracking(req.get('X-Live-Order-Key')));
+  }
   catch (error) { res.status(Number(error.status) >= 400 ? Number(error.status) : 400).json({ error: error.message, livePlan: liveNifty.status() }); }
 });
 app.post('/api/nifty/live-plan/recovery/confirm', async (req, res) => {
