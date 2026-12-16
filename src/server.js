@@ -59,6 +59,18 @@ const config = {
 };
 const cache = { positions: [], orders: [], quotes: {}, multipliers: {}, times: { positions: 0, orders: 0, quotes: 0 }, attempted: { positions: 0, orders: 0, quotes: 0 }, errors: {}, polling: false };
 let paperBacktestBusy = false;
+const GOLDM_SAHI_MONITOR_KEY = 'sahi-goldm-live-monitor';
+const goldmSahiMonitor = { active: false, input: null, startedAt: null, startedDate: null, lastAttemptAt: null, lastSuccessAt: null, snapshot: null, error: null, timer: null, inFlight: false };
+function goldmMonitorSessionOpen(at = Date.now()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
+  const minute = Number(parts.hour) * 60 + Number(parts.minute);
+  return !['Sat', 'Sun'].includes(parts.weekday) && minute >= 9 * 60 && minute < 23 * 60 + 20;
+}
+function goldmMonitorStatus() {
+  const readPause = sahi.readPauseStatus();
+  const paused = Boolean(readPause.manualPaused || readPause.cooldownActive);
+  return { active: goldmSahiMonitor.active, state: !goldmSahiMonitor.active ? 'STOPPED' : paused ? 'PAUSED' : goldmMonitorSessionOpen() ? (goldmSahiMonitor.error ? 'ERROR' : 'MONITORING') : 'OUTSIDE_SESSION', input: goldmSahiMonitor.input, startedAt: goldmSahiMonitor.startedAt, lastAttemptAt: goldmSahiMonitor.lastAttemptAt, lastSuccessAt: goldmSahiMonitor.lastSuccessAt, error: goldmSahiMonitor.error, snapshot: goldmSahiMonitor.snapshot, readPause };
+}
 
 async function refreshPositions() {
   cache.positions = await sahi.positions();
@@ -429,6 +441,8 @@ const goldmSahiMonitorHandler = async (req, res) => {
     const signalCycleAlreadyEntered = Boolean(signal && activeEntry && Number(activeEntry.timestamp) >= Number(signal.timestamp) && !activeExit);
     const simulatedPositionOpen = Boolean(activeEntry && !activeExit);
     const brokerGoldmPositionOpen = cache.positions.some(position => [pair.ce.symbol, pair.pe.symbol].some(symbol => String(position.symbol || '').toUpperCase() === String(symbol).toUpperCase()) && Number(position.net_qty || 0) !== 0);
+    const activeStopMove = activeEntry ? run.events.filter(event => event.type === 'STOP_MOVE' && Number(event.timestamp || 0) >= Number(activeEntry.timestamp || 0)).at(-1) : null;
+    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: pendingFreshEntry ? null : (activeEntry?.price ?? null), simulatedExit: activeExit?.price ?? null, simulatedStop: pendingFreshEntry ? input.low : activeEntry ? (activeStopMove?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
     if (paperTrading.isEntryCutoffReached('GOLDM') && !signalCycleAlreadyEntered && !simulatedPositionOpen && !brokerGoldmPositionOpen) {
       recommendation.state = 'ENTRY_CUTOFF';
       recommendation.nextStep = 'GOLDM new entries and re-entries are closed after 11:15 pm IST. No new order is recommended; manage any existing position and protection in SAHI.';
@@ -438,8 +452,6 @@ const goldmSahiMonitorHandler = async (req, res) => {
     const targetReentryWait = [...run.events].reverse().find(event => ['TARGET_REENTRY_WAIT', 'TARGET_REENTRY_SKIPPED'].includes(event.type));
     const breakReentryWait = [...run.events].reverse().find(event => event.type === 'BREAK_REENTRY_WAIT');
     const momentumReentryWait = [...run.events].reverse().find(event => event.type === 'MOMENTUM_REENTRY_WAIT');
-    const activeStopMove = activeEntry ? run.events.filter(event => event.type === 'STOP_MOVE' && Number(event.timestamp || 0) >= Number(activeEntry.timestamp || 0)).at(-1) : null;
-    const recommendation = { state: run.status, breakSide, entrySide, entryLtp, simulatedEntry: pendingFreshEntry ? null : (activeEntry?.price ?? null), simulatedExit: activeExit?.price ?? null, simulatedStop: pendingFreshEntry ? input.low : activeEntry ? (activeStopMove?.stop ?? activeEntry.initialStop) : input.low, nextStep: 'Waiting for a completed 5-minute setup. This monitor never sends or changes a broker order.' };
     const manualRiskForEntry = (entryPrice, referenceStop = input.low) => {
       const now = Date.now();
       const snapshotsFresh = cache.times.positions > 0 && cache.times.orders > 0
@@ -586,6 +598,93 @@ const goldmSahiMonitorHandler = async (req, res) => {
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
 };
+async function runGoldmSahiMonitor(input) {
+  const captured = { statusCode: 200, body: null, status(code) { this.statusCode = code; return this; }, json(body) { this.body = body; return this; } };
+  await goldmSahiMonitorHandler({ body: input }, captured);
+  if (captured.statusCode >= 400) throw new Error(captured.body?.error || `SAHI GOLDM monitor failed (HTTP ${captured.statusCode}).`);
+  return captured.body;
+}
+async function tickGoldmSahiMonitor() {
+  if (!goldmSahiMonitor.active || goldmSahiMonitor.inFlight) return;
+  if (goldmSahiMonitor.startedDate !== mongoStore.todayIST()) {
+    goldmSahiMonitor.active = false;
+    goldmSahiMonitor.input = null;
+    goldmSahiMonitor.snapshot = null;
+    if (goldmSahiMonitor.timer) clearInterval(goldmSahiMonitor.timer);
+    goldmSahiMonitor.timer = null;
+    try { await mongoStore.putTemporary(GOLDM_SAHI_MONITOR_KEY, { active: false }); } catch (error) { console.error(`Could not clear the expired GOLDM SAHI monitor: ${error.message}`); }
+    return;
+  }
+  goldmSahiMonitor.lastAttemptAt = Date.now();
+  if (!goldmMonitorSessionOpen()) return;
+  const readPause = sahi.readPauseStatus();
+  if (readPause.manualPaused || readPause.cooldownActive) return;
+  goldmSahiMonitor.inFlight = true;
+  try {
+    const snapshot = await runGoldmSahiMonitor(goldmSahiMonitor.input);
+    if (!goldmSahiMonitor.active) return;
+    goldmSahiMonitor.snapshot = snapshot;
+    goldmSahiMonitor.lastSuccessAt = Date.now();
+    goldmSahiMonitor.error = null;
+    const events = goldmSahiMonitor.snapshot?.run?.events || [];
+    if (events.length) {
+      try {
+        const date = mongoStore.todayIST();
+        const existing = await mongoStore.getTimeline('GOLDM', date);
+        const keyOf = event => `${event.type || event.state}:${event.timestamp || event.at || ''}:${event.target || ''}:${event.price || ''}`;
+        const known = new Set(existing.map(keyOf));
+        const additions = events.filter(event => !known.has(keyOf(event)));
+        if (additions.length) await mongoStore.putTimeline('GOLDM', date, [...existing, ...additions].slice(-500));
+      } catch (error) { console.error(`Could not save background GOLDM monitor timeline: ${error.message}`); }
+    }
+  } catch (error) {
+    if (goldmSahiMonitor.active) {
+      goldmSahiMonitor.error = error.message || 'GOLDM SAHI monitor refresh failed.';
+      console.error(`Background GOLDM SAHI monitor failed: ${goldmSahiMonitor.error}`);
+    }
+  } finally { goldmSahiMonitor.lastAttemptAt = Date.now(); goldmSahiMonitor.inFlight = false; }
+}
+function startGoldmSahiMonitorScheduler() {
+  if (!goldmSahiMonitor.timer) {
+    const interval = Math.max(30000, Number(process.env.SAHI_GOLDM_MONITOR_INTERVAL_MS || 30000));
+    goldmSahiMonitor.timer = setInterval(() => { tickGoldmSahiMonitor().catch(error => console.error(`GOLDM SAHI monitor tick failed: ${error.message}`)); }, interval);
+    goldmSahiMonitor.timer.unref?.();
+    console.log(`Read-only GOLDM SAHI monitor scheduler enabled; polling every ${interval}ms while active and in session.`);
+  }
+  tickGoldmSahiMonitor().catch(error => console.error(`Initial GOLDM SAHI monitor read failed: ${error.message}`));
+}
+app.get('/api/sahi/goldm/live-monitor/status', appAuth.requireOwnerSession, (_req, res) => res.json(goldmMonitorStatus()));
+app.post('/api/sahi/goldm/live-monitor/start', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI read-only market-data credentials before starting the GOLDM monitor.' });
+    const date = mongoStore.todayIST();
+    const input = paperTrading.validate({ ...(req.body || {}), underlying: 'GOLDM', date });
+    // Persist the monitor plan until midnight IST. The backend worker keeps
+    // refreshing while the browser navigates, reloads, or closes its tab.
+    await mongoStore.putTemporary(GOLDM_SAHI_MONITOR_KEY, { active: true, input, date, startedAt: Date.now() }, date);
+    goldmSahiMonitor.active = true;
+    goldmSahiMonitor.input = input;
+    goldmSahiMonitor.startedAt = Date.now();
+    goldmSahiMonitor.startedDate = date;
+    goldmSahiMonitor.lastAttemptAt = null;
+    goldmSahiMonitor.lastSuccessAt = null;
+    goldmSahiMonitor.snapshot = null;
+    goldmSahiMonitor.error = null;
+    startGoldmSahiMonitorScheduler();
+    res.json(goldmMonitorStatus());
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
+app.post('/api/sahi/goldm/live-monitor/stop', appAuth.requireOwnerSession, async (_req, res) => {
+  goldmSahiMonitor.active = false;
+  if (goldmSahiMonitor.timer) clearInterval(goldmSahiMonitor.timer);
+  goldmSahiMonitor.timer = null;
+  goldmSahiMonitor.input = null;
+  goldmSahiMonitor.snapshot = null;
+  goldmSahiMonitor.error = null;
+  try { await mongoStore.putTemporary(GOLDM_SAHI_MONITOR_KEY, { active: false }, mongoStore.todayIST()); }
+  catch (error) { return res.status(503).json({ error: `Monitor stopped in this backend process, but its saved start state could not be cleared: ${error.message}`, ...goldmMonitorStatus() }); }
+  res.json(goldmMonitorStatus());
+});
 // Read-only SAHI market monitor for GOLDM. This endpoint only reads option
 // candles and quotes; it never submits, modifies, or cancels broker orders.
 app.post('/api/sahi/goldm/live-monitor', appAuth.requireOwnerSession, goldmSahiMonitorHandler);
@@ -717,6 +816,15 @@ async function start() {
   if (process.env.MONGODB_URI && !mongoConnected) throw new Error('MongoDB was configured but could not be initialized.');
   if (mongoConnected) {
     await Promise.all([guardian.initializeMongo(), paperTrading.initializeMongo(), livePlanHistory.initializeMongo()]);
+    const savedGoldmMonitor = await mongoStore.getTemporary(GOLDM_SAHI_MONITOR_KEY);
+    if (savedGoldmMonitor?.active && savedGoldmMonitor.date === mongoStore.todayIST() && savedGoldmMonitor.input && sahi.configured()) {
+      goldmSahiMonitor.active = true;
+      goldmSahiMonitor.input = savedGoldmMonitor.input;
+      goldmSahiMonitor.startedAt = Number(savedGoldmMonitor.startedAt) || Date.now();
+      goldmSahiMonitor.startedDate = savedGoldmMonitor.date;
+      startGoldmSahiMonitorScheduler();
+      console.log('Restored today’s active read-only GOLDM SAHI monitor from MongoDB.');
+    }
   }
   app.listen(port, host, () => {
     dhanLive.start();
