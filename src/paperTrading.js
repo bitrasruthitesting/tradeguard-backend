@@ -5,6 +5,7 @@ const tradeRisk = require('./tradeRisk');
 const mongoStore = require('./mongoStore');
 const continuationRules = require('./continuationRules');
 const { strategyProfile } = require('./strategyProfile');
+const niftyEarlyExit = require('./niftyEarlyExit');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
 let runs = [];
@@ -80,7 +81,7 @@ function structureTrailCandidate(candles, index, { afterCandleTime = -1, entryPr
   return nextStop > Number(existingStop) ? { stop: nextStop, pivotLow: pivot.low, buffer } : null;
 }
 
-function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles, initializeOnly = false }) {
+function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize = true, realizedDailyPnl = 0, vwapCeCandles = ceCandles, vwapPeCandles = peCandles, marketCandles = {}, giftCandles = [], initializeOnly = false }) {
   const ce = new Map(ceCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const pe = new Map(peCandles.map(item => { const row = parse(item); return [row.timestamp, row]; }));
   const times = [...ce.keys()].filter(timestamp => pe.has(timestamp)).sort((a, b) => a - b);
@@ -96,6 +97,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   if (!Number.isFinite(multiplier) || multiplier <= 0) throw new Error('The selected SAHI contract has no valid price multiplier; P&L cannot be calculated safely.');
   const result = { id: crypto.randomUUID(), mode: 'PAPER_BACKTEST', date: levels.date, underlying: levels.underlying || 'NIFTY', strike: levels.strike, expiry: levels.expiry, candleSize: '5m', levels: { high: levels.high, low: levels.low, targets: levels.targets, takeProfit: levels.takeProfit ?? null }, lotSize: levels.lotSize, priceMultiplier: multiplier, lateEntryOffset: levels.lateEntryOffset ?? strategyProfile(levels.underlying).entryOffset, requestedLots: levels.lots, requestedQty: levels.lotSize * levels.lots, ce: instruments.ce.symbol, pe: instruments.pe.symbol, status: 'NO_TRADE', entry: null, exit: null, trades: [], grossPnl: 0, events, candleCount: times.length, createdAt: Date.now(), fillModel: 'OHLC candles; per-trade loss stop is intrabar and stop-first on ambiguous candles; stop fills reserve the ₹0.50 SL-LMT gap; a target rejection exits at the completed 5-minute close; accepted target protection applies to later candles; accepted T2+ trails below confirmed 5-minute swing lows and exits on candle close; separate fixed take-profit exits when reached; contract price multiplier applied; no brokerage or taxes.' };
   const isGoldm = String(levels.underlying || 'NIFTY').toUpperCase() === 'GOLDM';
+  const crossMarketEnabled = !isGoldm;
+  const parsedMarkets = crossMarketEnabled ? Object.fromEntries(Object.entries(marketCandles).map(([name, candles]) => [name, niftyEarlyExit.fromSahi(candles)])) : {};
+  const parsedGift = crossMarketEnabled ? niftyEarlyExit.fromGiftCsv(giftCandles) : [];
+  result.earlyExitRules = crossMarketEnabled ? { ...niftyEarlyExit.RULES, enabled: true, marketData: Object.keys(parsedMarkets).filter(name => parsedMarkets[name].length), giftCandles: parsedGift.length } : { enabled: false };
   const goldmT5EntryBlocked = price => isGoldm && Number(price) >= Number(levels.targets[4]);
   if (initializeOnly) return result;
 
@@ -289,7 +294,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   }
 
   let cumulativePnl = 0;
-  let current = { entryIndex, manageFromIndex, entryPrice, stop: startingStop, targetIndex: startingTargetIndex, lateEntry, continuation: continuationEntries > 0 };
+  let current = { entryIndex, manageFromIndex, entryPrice, stop: startingStop, targetIndex: startingTargetIndex, lateEntry, continuation: continuationEntries > 0, entryReference: levels.high };
   let lastLeg = null;
   result.trades = [];
   while (current) {
@@ -365,6 +370,25 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         realized += pnl;
         events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)}; exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'OPPOSITE_LEG_REVERSAL' }; exitIndex = i; closed = true; break;
+      }
+      if (crossMarketEnabled && remainingLots > 0) {
+        const early = niftyEarlyExit.evaluate({
+          entrySide, entryTime: times[current.entryIndex], entryPrice: current.entryPrice,
+          entryReference: current.entryReference || levels.high,
+          optionCandles: times.map(time => entrySeries.get(time)), marketCandles: parsedMarkets,
+          giftCandles: parsedGift, quantity: remainingLots * qty, multiplier,
+          riskCap: perTradeLimit
+        });
+        if (early.triggered) {
+          const fill = money(bar.close);
+          const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
+          realized += pnl;
+          const giftNote = early.gift.applied
+            ? ` GIFT Nifty was ${early.gift.status.toLowerCase()} (${early.gift.moveBps > 0 ? '+' : ''}${early.gift.moveBps} bps).`
+            : ' GIFT Nifty was not applied because no aligned historical candle was available.';
+          events.push({ timestamp, type: 'NIFTY_CROSS_MARKET_EARLY_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, niftyMoveBps: early.niftyMoveBps, peerConfirmations: early.peerConfirmations, estimatedLoss: early.markLoss, lossThreshold: early.lossThreshold, gift: early.gift, message: `Early-loss guard exited at the completed 5-minute close ₹${fill.toFixed(2)}: two held-option closes failed to hold entry reference ₹${Number(current.entryReference || levels.high).toFixed(2)}, NIFTY moved ${early.niftyMoveBps} bps against the ${entrySide} trade, and ${early.peerConfirmations.join(', ')} confirmed. Estimated loss ₹${early.markLoss.toFixed(2)} reached the ₹${early.lossThreshold.toFixed(2)} guard level.${giftNote} The hard protective stop remains the last-resort rule.` });
+          remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'CROSS_MARKET_EARLY_EXIT' }; exitIndex = i; closed = true; break;
+        }
       }
       if (Number(levels.takeProfit) > 0 && bar.high >= Number(levels.takeProfit)) {
         const fill = money(Number(levels.takeProfit));
@@ -445,7 +469,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     if (dailyRiskBlocked && trade.exit?.reason === 'TARGET_REJECTION' && trade.grossPnl > 0) {
       events.push({ timestamp: trade.exit.timestamp, type: 'REENTRY_BLOCKED_DAILY_RISK', message: `Target-reclaim entry skipped because replay P&L ₹${money(cumulativePnl).toFixed(2)} has reached the configured daily loss limit ₹${dailyLossLimit.toFixed(2)}.` });
     }
-    const breakReentry = !dailyRiskBlocked && exitIndex >= 0 && trade.exit?.reason !== 'OPPOSITE_LEG_REVERSAL'
+    const breakReentry = !dailyRiskBlocked && exitIndex >= 0 && !['OPPOSITE_LEG_REVERSAL', 'CROSS_MARKET_EARLY_EXIT'].includes(trade.exit?.reason)
       ? findBreakReentry(exitIndex + 1)
       : { candidate: null, signalStillValid: false, reason: 'The shared daily-loss lock prevents another entry.' };
     const reentryTargetIndex = rejectedIndex ?? (trade.exit?.reason === 'STRUCTURE_TRAIL' ? lastLeg.highestTarget : -1);
@@ -459,14 +483,14 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       const candidate = breakReentry.candidate;
       const ind = candidate.indicators;
       events.push({ timestamp: times[candidate.index], type: 'BREAK_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, target: candidate.targetIndex + 1, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: `After the exit, ${breakSide} remained below Low and ${entrySide} reclaimed High. Re-entry confirmed by premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}; repeat only while the signal and risk checks remain valid.` });
-      current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: candidate.price > levels.high, continuation: false, sameSignalReentry: true };
+      current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: candidate.price > levels.high, continuation: false, sameSignalReentry: true, entryReference: levels.high };
     } else if (trendReentry) {
       const candidate = trendReentry;
       const ind = candidate.indicators;
       events.push({ timestamp: times[candidate.index], type: 'MOMENTUM_REENTRY_SIGNAL', breakSide, entrySide, price: candidate.price, stop: candidate.stop, riskStop: candidate.indicators.riskStop, reference: levels.targets[reentryTargetIndex], target: candidate.targetIndex + 1, runnerTarget: (candidate.indicators.runnerTargetIndex ?? candidate.targetIndex) + 1, targetReclaim: rejectedIndex != null, rsi: ind.rsi, vwap: ind.vwap, volumeRatio: ind.volumeRatio, oi: ind.oi, oiSkew: ind.oiSkew, message: rejectedIndex != null
         ? `After the profitable T${reentryTargetIndex + 1} rejection exit, a strong completed candle reclaimed T${reentryTargetIndex + 1}: body at least 50%, close in the top 30%, premium above session VWAP, volume ${ind.volumeRatio}× average, RSI(14) ${ind.rsi} (rising or at least 60), and no adverse paired OI; the opposite leg stayed below Low. Re-entry ₹${candidate.price.toFixed(2)}; T${candidate.targetIndex + 1} is the next checkpoint; T${candidate.indicators.runnerTargetIndex + 1} offers 1:1 runway versus the cap-based stop near ₹${candidate.indicators.riskStop.toFixed(2)}. Standard target-close trailing continues toward T3 and beyond.`
         : `After the profitable T${reentryTargetIndex + 1} exit, ${entrySide} reclaimed that level with a positive completed candle, premium above session VWAP, rising RSI(14) ${ind.rsi}, volume ${ind.volumeRatio}× recent average, and paired OI ${ind.oi}${ind.oiSkew == null ? '' : ` (${ind.oiSkew}pp skew)`}; the opposite leg remained below Low. Entry ₹${candidate.price.toFixed(2)}, structural stop ₹${candidate.stop.toFixed(2)}, next objective T${candidate.targetIndex + 1}. Repeat entries are allowed only on a new qualifying candle and after fresh risk checks.` });
-      current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true, sameSignalReentry: true };
+      current = { entryIndex: candidate.index, manageFromIndex: candidate.index + 1, entryPrice: candidate.price, stop: candidate.stop, targetIndex: candidate.targetIndex, lateEntry: true, continuation: true, sameSignalReentry: true, entryReference: levels.targets[Math.max(0, candidate.targetIndex - 1)] || levels.high };
     } else if (breakReentry.signalStillValid) {
       const lastChecked = times.filter(mayConfirmEntry).at(-1) ?? trade.exit.timestamp;
       const roomMessage = breakReentry.reason === 'The entry price left no configured target ahead.'
@@ -484,7 +508,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
   }
   result.grossPnl = money(cumulativePnl);
-  if (result.entry) result.status = result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'FIXED_TAKE_PROFIT' ? 'TAKE_PROFIT' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
+  if (result.entry) result.status = result.exit?.reason === 'SESSION_END' ? 'SESSION_CLOSED' : result.exit?.reason === 'FIXED_TAKE_PROFIT' ? 'TAKE_PROFIT' : result.exit?.reason === 'OPPOSITE_LEG_REVERSAL' ? 'CLOSED_ON_REVERSAL' : result.exit?.reason === 'CROSS_MARKET_EARLY_EXIT' ? 'EARLY_LOSS_EXIT' : result.exit?.reason === 'BREAKEVEN_STOP' ? 'BREAKEVEN_EXIT' : result.exit?.reason === 'TARGET_REJECTION' ? 'CLOSED_ON_TARGET_REJECTION' : result.exit?.reason === 'STRUCTURE_TRAIL' ? 'TRAIL_EXIT' : result.exit ? 'STOPPED' : 'OPEN';
   if (!result.entry) result.remainingLots = 0;
   return result;
 }
@@ -492,13 +516,13 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
 // After the original breakout is invalidated, a separate setup requires a
 // reset candle. A still-valid breakout can generate repeated re-entries inside
 // simulateSingleCycle, each with fresh per-trade and shared daily-risk checks.
-function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize = true }) {
+function simulateStrategy({ ceCandles, peCandles, levels, instruments, marketCandles = {}, giftCandles = [], finalize = true }) {
   const ceByTime = new Map(ceCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const peByTime = new Map(peCandles.map(item => { const candle = parse(item); return [candle.timestamp, candle]; }));
   const times = [...ceByTime.keys()].filter(timestamp => peByTime.has(timestamp)).sort((a, b) => a - b);
   if (!times.length) throw new Error('SAHI returned no matching 5-minute candles for both option legs on that date.');
 
-  const result = simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finalize, initializeOnly: true });
+  const result = simulateSingleCycle({ ceCandles, peCandles, levels, instruments, marketCandles, giftCandles, finalize, initializeOnly: true });
   result.trades = [];
   result.events = [];
   result.grossPnl = 0;
@@ -543,7 +567,7 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, finalize 
       ceCandles: ceCandles.filter(item => Number(item[0]) >= signalTime),
       peCandles: peCandles.filter(item => Number(item[0]) >= signalTime)
     };
-    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, finalize, realizedDailyPnl: cumulativePnl, vwapCeCandles: ceCandles, vwapPeCandles: peCandles });
+    const cycle = simulateSingleCycle({ ...cycleCandles, levels, instruments, marketCandles, giftCandles, finalize, realizedDailyPnl: cumulativePnl, vwapCeCandles: ceCandles, vwapPeCandles: peCandles });
     const nextCycleNumber = result.cycleCount + 1;
     for (const event of cycle.events) {
       const copied = { ...event };

@@ -9,6 +9,8 @@ const guardian = require('./guardian');
 const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 const { modifyProtectiveStop } = require('./liveStopModification');
+const niftyEarlyExit = require('./niftyEarlyExit');
+const giftNiftyLive = require('./giftNiftyLive');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
@@ -63,7 +65,7 @@ function status() {
   return {
     enabled: process.env.SAHI_POLLING_ENABLED === 'true' && process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
-    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), manualPosition: plan.manualPosition || null, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), manualPosition: plan.manualPosition || null, earlyLossGuard: { enabled: true, ...niftyEarlyExit.RULES, entryReference: plan.entryReference || plan.public.high, lastCheckedCandle: plan.earlyLossLastReportedCandle || null, exitTriggered: Boolean(plan.earlyLossExitTriggered) }, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     manualTracking: manualTracker ? { ...manualTracker.snapshot, startedAt: manualTracker.startedAt, lastCheckedAt: manualTracker.lastCheckedAt, contract: manualTracker.contract, autoManage: Boolean(manualTracker.autoManage), state: latest.state, message: latest.message } : null,
     state: latest.state,
     message: latest.message,
@@ -400,12 +402,14 @@ async function recoverExistingPosition(key, previewId, { monitorOwnsLock = false
   const { date, levels, pair, qty, avgPrice, side, instrument, reversalInstrument, symbol, trigger, stopLimit, estimatedRisk, maxLoss, latestClosed, targetProgress, action, existingStopId } = current;
   const product = String(process.env.SAHI_NIFTY_PRODUCT || 'I').toUpperCase();
   if (!['I', 'M'].includes(product)) throw new Error('SAHI_NIFTY_PRODUCT must be I or M.');
+  const riskMarket = await scripMaster.niftyRiskIndicesForDate(date);
   const recoveredLevels = { ...levels, lots: qty / pair.lotSize };
   const planQty = qty;
   plan = {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: recoveredLevels.lots, lotSize: pair.lotSize, qty: planQty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: existingStopId, stopSubmitStarted: true, signal: { type: 'RECOVERED_POSITION', time: Date.now(), breakSide: side === 'CE' ? 'PE' : 'CE', entrySide: side },
     entrySide: side, entrySymbol: symbol, entryInstrumentId: instrument.id, reversalInstrumentId: reversalInstrument.id, reversalExitTriggered: false, entryPrice: avgPrice,
+    riskIndices: riskMarket.indices, entryFilledAt: Date.now(), entryReference: levels.high, giftNiftyEntryPrice: null, earlyLossExitTriggered: false, earlyLossExitAttemptPending: false, earlyLossLastReportedCandle: 0,
     entryTrigger: levels.high, currentStop: trigger, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty: planQty, fillQty: qty, processedCandle: latestClosed.time, managedCandle: latestClosed.time - 1, nextTargetIndex: Math.min(targetProgress, levels.targets.length - 1),
     breakevenArmed: targetProgress > 0 || trigger >= avgPrice, t2ConfirmedAt: targetProgress > 1 ? latestClosed.time : null, trailingStop: null, structureTrailTriggered: false,
@@ -541,6 +545,7 @@ async function arm(input, key) {
   const levels = paperTrading.validate({ ...input, date });
   if (levels.lots > Number(process.env.MAX_LOTS_NIFTY || 1)) throw new Error(`Lots exceed MAX_LOTS_NIFTY (${process.env.MAX_LOTS_NIFTY || 1}).`);
   const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
+  const riskMarket = await scripMaster.niftyRiskIndicesForDate(date);
   if (!Number.isFinite(pair.tickSize) || pair.tickSize <= 0) throw new Error('SAHI scrip master did not provide a valid option tick size.');
   buyTriggerLimitPrices(levels.high, pair.tickSize);
   sellStopLimitPrice({ price: levels.low }, pair.tickSize);
@@ -557,6 +562,7 @@ async function arm(input, key) {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, qty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: null, stopSubmitStarted: false, signal: null, lastBreakSide: null, pendingBreakReentry: false,
     entrySide: null, entrySymbol: null, entryInstrumentId: null, reversalInstrumentId: null, reversalExitTriggered: false, entryPrice: null,
+    riskIndices: riskMarket.indices, entryFilledAt: null, entryReference: levels.high, giftNiftyEntryPrice: null, earlyLossExitTriggered: false, earlyLossExitAttemptPending: false, earlyLossLastReportedCandle: 0,
     entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
     breakevenArmed: false, t2ConfirmedAt: null, trailingStop: null, structureTrailTriggered: false,
@@ -564,7 +570,7 @@ async function arm(input, key) {
     trailingExitAttempted: false, finalExitAttempted: false, freshSignalResetSeen: true,
     armedAt: Date.now(), lastQuotesAt: 0, exitPending: false
   };
-  setState('ARMED_WAITING_SIGNAL', 'Armed. Watching completed 5-minute option candles; no order has been sent yet.');
+  setState('ARMED_WAITING_SIGNAL', `Armed. Watching completed 5-minute option candles; no order has been sent yet. After entry, a shared NIFTY early-loss guard checks two failed closes, NIFTY spot, at least two peer indices, fresh GIFT context and a 50% per-trade risk-cap loss threshold. The broker hard stop remains active as last-resort protection.`);
   return status();
 }
 
@@ -699,6 +705,22 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     plan.awaitingContinuation = false;
     plan.stopOrderId = null;
     setState('POSITION_CLOSED', `${reason}; the recovered position is closed. No new entry will be opened automatically.`);
+    return;
+  }
+  if (plan.earlyLossExitTriggered) {
+    plan.noMoreEntries = true;
+    plan.awaitingContinuation = false;
+    plan.pendingBreakReentry = false;
+    plan.entryOrderIds = [];
+    plan.stopOrderId = null;
+    plan.stopSubmitStarted = false;
+    plan.fillQty = 0;
+    plan.entryPrice = null;
+    plan.entrySide = null;
+    plan.entrySymbol = null;
+    plan.entryInstrumentId = null;
+    plan.reversalInstrumentId = null;
+    setState('EARLY_LOSS_EXIT', `${reason}; no automatic re-entry will follow this risk exit. Review the position and fills in SAHI.`);
     return;
   }
   const targetExitPending = plan.pendingReentry?.targetIndex != null;
@@ -979,6 +1001,13 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   if (filled > 0 && !plan.stopSubmitStarted) {
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
+    plan.entryFilledAt = Date.now();
+    plan.entryReference = Number(plan.entryTrigger || plan.public.high);
+    plan.earlyLossLastReportedCandle = 0;
+    plan.earlyLossExitTriggered = false;
+    plan.earlyLossExitAttemptPending = false;
+    const giftAtFill = giftNiftyLive.status();
+    plan.giftNiftyEntryPrice = giftAtFill.feedStatus === 'LIVE' ? Number(giftAtFill.quote?.lastPrice || 0) || null : null;
     plan.stopSubmitStarted = true;
     if (plan.signal?.type === 'TARGET_REENTRY') plan.pendingReentry = null;
     plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
@@ -1140,6 +1169,7 @@ async function closePosition(reason, orders) {
     plan.stopOrderId = stopId;
     plan.fillQty = remainingQty;
     plan.exitPending = false;
+    plan.earlyLossExitAttemptPending = false;
     setState('POSITION_PROTECTED', `${reason}; the LMT exit ${submitError ? `was not confirmed (${submitError.message})` : 'may have partially filled or remained unfilled'}. Remaining ${remainingQty} units are protected by a confirmed SL-LMT at ₹${plan.currentStop.toFixed(2)}.`, { lastEvent: { type: 'EXIT_LIMIT_RECONCILED', at: Date.now(), orderIds: plan.exitOrderIds, stopOrderId: stopId } });
   } catch (error) {
     plan.paused = true;
@@ -1231,6 +1261,79 @@ async function checkOppositeLegReversal(quote, orders) {
   return true;
 }
 
+async function checkEarlyLossGuard(heldCandles, orders) {
+  if (!(plan?.fillQty > 0) || !plan.entrySide || !(plan.entryPrice > 0) || !(plan.entryFilledAt > 0) || plan.earlyLossExitAttemptPending) return false;
+  const held = closedBars(heldCandles);
+  const latestHeld = held.at(-1);
+  if (!latestHeld || latestHeld.time <= Number(plan.earlyLossLastReportedCandle || 0)) return false;
+  const indices = plan.riskIndices || {};
+  const requests = Object.entries(indices).filter(([, item]) => Number(item?.instrumentId) > 0);
+  const from = paperTrading.istTimestamp(plan.public.date, '09:15:00');
+  const marketCandles = {};
+  const errors = [];
+  await Promise.all(requests.map(async ([name, item]) => {
+    try {
+      const candles = await sahi.candles(item.instrumentId, '5m', from, Date.now(), false);
+      if (!Array.isArray(candles) || candles.length > 500 || candles.some(candle => !Array.isArray(candle) || candle.length < 6 || !candle.slice(0, 6).every(value => Number.isFinite(Number(value))))) throw new Error('SAHI returned invalid or oversized index candles.');
+      marketCandles[name] = niftyEarlyExit.fromSahi(candles);
+    }
+    catch (error) { errors.push(`${name}: ${error.message}`); marketCandles[name] = []; }
+  }));
+  const giftStatus = giftNiftyLive.status();
+  const lastGift = giftStatus.feedStatus === 'LIVE' ? Number(giftStatus.quote?.lastPrice || 0) : null;
+  const missingFeeds = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'].filter(name => !marketCandles[name]?.length);
+  if (!indices.NIFTY?.instrumentId || errors.some(error => error.startsWith('NIFTY:'))) {
+    plan.earlyLossLastReportedCandle = latestHeld.time;
+    const detail = errors.length ? ` SAHI index-data issue: ${errors.join('; ')}.` : ' SAHI has no NIFTY spot index instrument for this session.';
+    setState('EARLY_LOSS_GUARD_DATA', `Early-loss guard checked ${new Date(latestHeld.time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}: NIFTY spot confirmation is unavailable, so no early exit was sent. The broker protective stop remains active.${detail}`, { lastEvent: { type: 'EARLY_LOSS_GUARD_DATA', at: latestHeld.time + 5 * 60_000, unavailable: true } });
+    return false;
+  }
+  const risk = tradeRisk.marketRiskLimits().NIFTY;
+  const result = niftyEarlyExit.evaluate({
+    entrySide: plan.entrySide, entryTime: plan.entryFilledAt,
+    entryPrice: plan.entryPrice, entryReference: Number(plan.entryReference || plan.public.high),
+    optionCandles: held, marketCandles,
+    giftEntryPrice: plan.giftNiftyEntryPrice, giftCurrentPrice: lastGift,
+    giftQuoteAgeMs: giftStatus.quoteAgeMs, quantity: plan.fillQty,
+    multiplier: Number(plan.pair.priceMultiplier || 1), riskCap: risk
+  });
+  plan.earlyLossLastReportedCandle = latestHeld.time;
+  const giftMessage = result.gift?.applied
+    ? `Fresh GIFT Nifty context is ${result.gift.status.toLowerCase()} (${result.gift.moveBps > 0 ? '+' : ''}${result.gift.moveBps} bps).`
+    : 'GIFT Nifty context was not applied because a fresh comparable quote was unavailable.';
+  const feedNote = missingFeeds.length ? ` Missing SAHI index candles: ${missingFeeds.join(', ')}${errors.length ? ` (${errors.join('; ')})` : ''}.` : '';
+  if (!result.triggered) {
+    const peers = result.peerConfirmations?.length ? result.peerConfirmations.join(', ') : 'fewer than two of Bank Nifty, Fin Nifty, and Sensex';
+    const summary = result.reason === 'WAITING_FOR_ALIGNED_COMPLETED_BARS'
+      ? `waiting for ${result.requiredBars} aligned completed candles`
+      : result.reason === 'OPTION_SETUP_NOT_FAILED'
+        ? `the held option has not closed below ₹${Number(plan.entryReference || plan.public.high).toFixed(2)} for two completed candles`
+        : result.reason === 'NIFTY_SPOT_HAS_NOT_CONFIRMED_ADVERSE_MOVE'
+          ? `NIFTY spot has not moved adversely by ${niftyEarlyExit.RULES.adverseMoveBps} bps from entry`
+          : result.reason === 'PEER_MARKETS_NOT_CONFIRMED'
+            ? `peer confirmation is insufficient (${peers})`
+        : result.reason === 'FRESH_GIFT_NOT_CONFIRMING'
+          ? 'fresh GIFT Nifty is not moving against this trade, so the extra GIFT confirmation failed'
+            : `the estimated loss has not reached ₹${Number(result.lossThreshold || risk * niftyEarlyExit.RULES.lossCapFraction).toFixed(2)}`;
+    setState('EARLY_LOSS_GUARD_CHECK', `Early-loss check at ${new Date(latestHeld.time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}: ${summary}. No early exit; the hard protective stop remains active. ${giftMessage}${feedNote}`, { lastEvent: { type: 'EARLY_LOSS_GUARD_CHECK', at: latestHeld.time + 5 * 60_000, reason: result.reason, peerConfirmations: result.peerConfirmations || [], niftyMoveBps: result.niftyMoveBps ?? null, missingFeeds, gift: result.gift } });
+    return false;
+  }
+  // If this candle also reached the hard stop, leave execution to that broker
+  // order and do not submit a competing manual exit.
+  if (latestHeld.low <= Number(plan.currentStop)) {
+    setState('EARLY_LOSS_GUARD_CHECK', `Cross-market early-exit conditions passed, but this candle also touched the active hard stop ₹${Number(plan.currentStop).toFixed(2)}. The app sent no competing exit; check the broker stop status and position in SAHI.`, { lastEvent: { type: 'EARLY_LOSS_GUARD_STOP_PRIORITY', at: latestHeld.time + 5 * 60_000, stop: plan.currentStop } });
+    return false;
+  }
+  plan.earlyLossExitTriggered = true;
+  plan.earlyLossExitAttemptPending = true;
+  plan.managedCandle = latestHeld.time;
+  const peers = result.peerConfirmations.join(', ');
+  const reason = `Early-loss guard: two completed held-option candles failed to hold the ₹${Number(plan.entryReference || plan.public.high).toFixed(2)} entry reference; NIFTY moved ${result.niftyMoveBps} bps against the ${plan.entrySide} trade; ${peers} also confirmed; estimated loss ₹${result.markLoss.toFixed(2)} reached the ₹${result.lossThreshold.toFixed(2)} guard threshold. ${giftMessage}${feedNote} Requesting a SAHI limit exit through the existing reconciliation flow; if quantity remains, the app restores and verifies its protective stop.`;
+  setState('EARLY_LOSS_EXIT_TRIGGERED', reason, { lastEvent: { type: 'NIFTY_CROSS_MARKET_EARLY_EXIT', at: result.timestamp + 5 * 60_000, estimatedLoss: result.markLoss, lossThreshold: result.lossThreshold, niftyMoveBps: result.niftyMoveBps, peerConfirmations: result.peerConfirmations, gift: result.gift } });
+  await closePosition(reason, orders);
+  return true;
+}
+
 async function tick() {
   if (process.env.SAHI_POLLING_ENABLED !== 'true' || (!plan && !manualTracker) || busy || actionBusy) return;
   busy = true;
@@ -1303,6 +1406,7 @@ async function tick() {
       }
       plan.fillQty = qty;
       if (await checkOppositeLegReversal(quoteData[String(plan.reversalInstrumentId)], orders)) return;
+      if (await checkEarlyLossGuard(plan.entrySide === 'CE' ? ce : pe, orders)) return;
       if (minuteOfDay >= niftyStrategy.cutoffMinute) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
       else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       return;
@@ -1410,6 +1514,7 @@ async function tick() {
         const stop = orders.find(order => String(order.order_id) === plan.stopOrderId);
         if (!stop || !activeOrder(stop)) { setState('PROTECTION_UNCONFIRMED', 'The position is open but SAHI has not confirmed an active protective stop. Check SAHI immediately.'); guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY stop is not confirmed', message: 'A live NIFTY position does not have a confirmed active stop in the latest order snapshot.', action: 'Check the broker position and place/confirm its stop directly in SAHI.' }); return; }
         if (await checkOppositeLegReversal(quoteData[String(plan.reversalInstrumentId)], orders)) return;
+        if (await checkEarlyLossGuard(plan.entrySide === 'CE' ? ce : pe, orders)) return;
         if (minuteOfDay >= niftyStrategy.cutoffMinute) await closePosition('Intraday session closing; exiting before the stop order expires', orders);
         else await manageCompletedBars(plan.entrySide === 'CE' ? ce : pe, orders);
       }

@@ -434,13 +434,35 @@ app.post('/api/paper/backtest', async (req, res) => {
       const sourceNote = pair.exactSnapshot ? '' : ` The nearest saved contract snapshot is dated ${pair.catalogDate}.`;
       throw new Error(`SAHI returned no traded historical 5-minute candles for both selected option legs on ${input.date}.${sourceNote} The selected expiry or strike may not have traded on that date, or SAHI may not retain its expired-contract history.`);
     }
-    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
     const giftRecord = isNifty ? await mongoStore.getGiftNiftyCandles(input.date) : null;
+    const marketCandles = {};
+    const riskMarket = isNifty ? await scripMaster.niftyRiskIndicesForDate(input.date) : { indices: {} };
+    const marketDataErrors = [];
     if (isNifty) {
-      const start = paperTrading.istTimestamp(input.date, '09:15:00');
-      const end = paperTrading.istTimestamp(input.date, '15:30:00');
-      const aligned = (giftRecord?.candles || []).filter(candle => candle[0] >= start && candle[0] < end);
-      run.giftNiftyContext = { status: aligned.length ? 'ALIGNED' : giftRecord ? 'OUTSIDE_SESSION' : 'NOT_UPLOADED', source: giftRecord?.source || null, symbol: giftRecord?.symbol || null, uploadedAt: giftRecord?.uploadedAt || null, totalCandles: giftRecord?.candles?.length || 0, alignedCandles: aligned.length, appliedToExitDecisions: false, message: aligned.length ? `${aligned.length} uploaded 5-minute candles overlap this replay’s NIFTY cash session. They are shown for comparison; the baseline strategy remains identical to live.` : giftRecord ? 'CSV is saved, but its timestamps do not overlap this replay’s NIFTY cash session. It was excluded to prevent stale/look-ahead confirmation.' : 'Upload a GIFT Nifty 5-minute CSV for this date to store it with the replay. No GIFT values were applied.' };
+      const indexRows = Object.entries(riskMarket.indices || {}).filter(([, instrument]) => Number(instrument?.instrumentId) > 0);
+      await Promise.all(indexRows.map(async ([name, instrument]) => {
+        try {
+          const candles = await sahi.candles(instrument.instrumentId, '5m', from, to, false);
+          const valid = Array.isArray(candles) && candles.length <= 500 && candles.every(candle => Array.isArray(candle) && candle.length >= 6 && candle.slice(0, 6).every(value => Number.isFinite(Number(value))));
+          if (!valid) { marketCandles[name] = []; marketDataErrors.push(`${name}: invalid or oversized SAHI candle data; ignored`); }
+          else marketCandles[name] = candles;
+        }
+        catch (error) { marketCandles[name] = []; marketDataErrors.push(`${name}: ${error.message}`); }
+      }));
+    }
+    const start = isNifty ? paperTrading.istTimestamp(input.date, '09:15:00') : 0;
+    const end = isNifty ? paperTrading.istTimestamp(input.date, '15:30:00') : 0;
+    const alignedGiftCandles = (giftRecord?.candles || []).filter(candle => isNifty && candle[0] >= start && candle[0] < end);
+    const run = await backtestRunner.simulateIsolated({ ceCandles, peCandles, marketCandles, giftCandles: alignedGiftCandles, levels: { ...input, expiry: input.expiry, lotSize: input.lotSize || pair.lotSize, priceMultiplier: pair.priceMultiplier }, instruments: pair });
+    if (isNifty) {
+      const earlyExitRan = run.events?.some(event => event.type === 'NIFTY_CROSS_MARKET_EARLY_EXIT');
+      const optionTimes = new Set(ceCandles.map(candle => Number(candle[0])).filter(time => peCandles.some(item => Number(item[0]) === time)));
+      const niftyTimes = new Set((marketCandles.NIFTY || []).map(candle => Number(candle[0])));
+      const guardGiftCandles = alignedGiftCandles.filter(candle => optionTimes.has(Number(candle[0])) && niftyTimes.has(Number(candle[0])));
+      const giftAvailableForGuard = guardGiftCandles.length >= 2;
+      const exitTriggeredWithGiftConfirmation = Boolean(earlyExitRan && run.events.find(event => event.type === 'NIFTY_CROSS_MARKET_EARLY_EXIT')?.gift?.status === 'ADVERSE');
+      run.giftNiftyContext = { status: alignedGiftCandles.length ? 'ALIGNED' : giftRecord ? 'OUTSIDE_SESSION' : 'NOT_UPLOADED', source: giftRecord?.source || null, symbol: giftRecord?.symbol || null, uploadedAt: giftRecord?.uploadedAt || null, totalCandles: giftRecord?.candles?.length || 0, alignedCandles: alignedGiftCandles.length, guardAlignedCandles: guardGiftCandles.length, availableForExitConfirmation: giftAvailableForGuard, appliedToExitDecisions: exitTriggeredWithGiftConfirmation, exitTriggeredWithGiftConfirmation, message: alignedGiftCandles.length ? `${guardGiftCandles.length} uploaded 5-minute candles align with the SAHI NIFTY option and index series used for this replay. When both guard candles align, GIFT direction is an additional adverse-move confirmation; missing or unaligned candles are ignored.` : giftRecord ? 'CSV is saved, but its timestamps do not overlap this replay’s NIFTY session. GIFT was excluded from early-exit decisions to prevent stale/look-ahead confirmation.' : 'Upload a GIFT Nifty 5-minute CSV for this date. No GIFT confirmation was applied.' };
+      run.earlyExitMarketData = { available: Object.keys(marketCandles).filter(name => marketCandles[name]?.length), errors: [...marketDataErrors, ...(riskMarket.error ? [riskMarket.error] : [])] };
     }
     paperTrading.saveRun(run);
     res.json({ run, contract: { underlying: pair.underlying, market: pair.market, ce: pair.ce, pe: pair.pe, lotSize: pair.lotSize, tickSize: pair.tickSize, priceMultiplier: pair.priceMultiplier }, catalogDate: pair.catalogDate, exactContractSnapshot: pair.exactSnapshot, dataSource: 'SAHI historical 5-minute candles' });

@@ -37,6 +37,7 @@ function simulateIsolated(payload) {
   if (active) return Promise.reject(failure('A paper backtest is already running. Wait for it to finish before starting another.', 429, 'BACKTEST_ALREADY_RUNNING'));
   validateCandleSeries(payload.ceCandles, 'CE');
   validateCandleSeries(payload.peCandles, 'PE');
+  for (const [market, candles] of Object.entries(payload.marketCandles || {})) validateCandleSeries(candles, `${market} index`);
 
   active = true;
   return new Promise((resolve, reject) => {
