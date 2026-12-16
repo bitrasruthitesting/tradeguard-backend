@@ -789,6 +789,20 @@ app.post('/api/nifty/live-plan/recovery/orders', async (req, res) => {
     res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveNifty.status() });
   }
 });
+app.post('/api/nifty/live-plan/manual-order/start', async (req, res) => {
+  try { res.json(await liveNifty.startManualOrderTracking(req.body || {}, req.get('X-Live-Order-Key'), req.body?.orderId)); }
+  catch (error) {
+    const rateLimited = error.status === 429;
+    const retryAfterSeconds = rateLimited ? Math.max(1, Math.ceil(Number(error.retryAfterMs || 0) / 1000)) : undefined;
+    if (retryAfterSeconds) res.set('Retry-After', String(retryAfterSeconds));
+    const statusCode = rateLimited ? 429 : (Number(error.status) >= 400 && Number(error.status) < 600 ? Number(error.status) : 400);
+    res.status(statusCode).json({ error: error.message, ...(retryAfterSeconds ? { retryAfterSeconds } : {}), readPause: { ...sahi.readPauseStatus(), livePlanArmed: anyLivePlanArmed() }, livePlan: liveNifty.status() });
+  }
+});
+app.post('/api/nifty/live-plan/manual-order/stop', async (req, res) => {
+  try { res.json(liveNifty.stopManualOrderTracking(req.get('X-Live-Order-Key'))); }
+  catch (error) { res.status(Number(error.status) >= 400 ? Number(error.status) : 400).json({ error: error.message, livePlan: liveNifty.status() }); }
+});
 app.post('/api/nifty/live-plan/recovery/confirm', async (req, res) => {
   try { res.json(await liveNifty.recoverExistingPosition(req.get('X-Live-Order-Key'), req.body?.previewId)); }
   catch (error) {

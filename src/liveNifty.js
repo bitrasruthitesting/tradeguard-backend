@@ -12,6 +12,7 @@ const { modifyProtectiveStop } = require('./liveStopModification');
 
 const IST = 'Asia/Kolkata';
 let plan = null;
+let manualTracker = null;
 let busy = false;
 let actionBusy = false;
 let lastBrokerCheckAt = null;
@@ -58,6 +59,7 @@ function status() {
     enabled: process.env.SAHI_POLLING_ENABLED === 'true' && process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
     plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), manualPosition: plan.manualPosition || null, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    manualTracking: manualTracker ? { ...manualTracker.snapshot, startedAt: manualTracker.startedAt, lastCheckedAt: manualTracker.lastCheckedAt, contract: manualTracker.contract, state: latest.state, message: latest.message } : null,
     state: latest.state,
     message: latest.message,
     updatedAt: latest.updatedAt || null,
@@ -66,6 +68,45 @@ function status() {
     lastEvent: latest.lastEvent || null,
     history: livePlanHistory.get('NIFTY')
   };
+}
+
+async function pollManualOrderTracker() {
+  if (!manualTracker || Number(manualTracker.retryAt) > Date.now()) return;
+  const [orders, positions] = await Promise.all([sahi.orders(), sahi.positions()]);
+  const order = orders.find(item => String(item.order_id || '') === manualTracker.orderId);
+  const position = positions.find(item => String(item.symbol || '').toUpperCase() === manualTracker.symbol && Number(item.net_qty || 0) !== 0);
+  const now = Date.now();
+  lastBrokerCheckAt = now;
+  manualTracker.lastCheckedAt = now;
+  if (!order) {
+    manualTracker.snapshot = { ...(manualTracker.snapshot || {}), found: false, active: false, status: 'NOT_RETURNED', position: position ? { symbol: manualTracker.symbol, qty: Number(position.net_qty), avgPrice: Number(position.net_avg_price || 0) / 100 } : null };
+    if (latest.state !== 'MANUAL_ORDER_NOT_RETURNED') setState('MANUAL_ORDER_NOT_RETURNED', `SAHI did not return tracked order ${manualTracker.orderId} in the latest order book. No broker changes were made; check the order directly in SAHI.`);
+    return;
+  }
+  const active = brokerOrderActive(order);
+  const filledQty = Number(order.filled_qty ?? order.filled_quantity ?? 0);
+  const snapshot = {
+    found: true, active, status: String(order.status || order.order_status || normalizeStatus(order)),
+    orderId: String(order.order_id), symbol: String(order.symbol || '').toUpperCase(),
+    side: String(order.txn_type || order.transaction_type || '').toUpperCase(),
+    type: String(order.order_type || order.orderType || '').toUpperCase(),
+    qty: Number(order.qty ?? order.quantity ?? 0), filledQty,
+    price: paiseToRupees(Number(order.price ?? order.limit_price ?? 0)),
+    triggerPrice: paiseToRupees(Number(order.trigger_price ?? order.triggerPrice ?? 0)),
+    position: position ? { symbol: String(position.symbol || '').toUpperCase(), qty: Number(position.net_qty), avgPrice: Number(position.net_avg_price || 0) / 100 } : null
+  };
+  const changed = !manualTracker.snapshot || snapshot.status !== manualTracker.snapshot.status || snapshot.filledQty !== manualTracker.snapshot.filledQty || snapshot.position?.qty !== manualTracker.snapshot.position?.qty;
+  manualTracker.snapshot = snapshot;
+  if (active) {
+    const message = `Read-only sync: SAHI order ${snapshot.orderId} is ${snapshot.status}, ${snapshot.filledQty}/${snapshot.qty} filled${snapshot.position ? `; open ${snapshot.position.symbol} position ${snapshot.position.qty} units` : ''}. No order or protection is being changed. Wait for this order to finish before managed handover.`;
+    if (changed || latest.state !== 'MANUAL_ORDER_TRACKING') setState('MANUAL_ORDER_TRACKING', message, { lastEvent: { type: 'MANUAL_ORDER_SYNC', at: now, orderId: snapshot.orderId, status: snapshot.status, filledQty, qty: snapshot.qty } });
+  } else if (position) {
+    const message = `SAHI order ${snapshot.orderId} is ${snapshot.status}. The ${snapshot.position.qty}-unit ${snapshot.position.symbol} position remains open; managed handover is available after active conflicting orders are cleared and protection is reviewed.`;
+    if (changed || latest.state !== 'MANUAL_POSITION_READY') setState('MANUAL_POSITION_READY', message, { lastEvent: { type: 'MANUAL_POSITION_READY', at: now, orderId: snapshot.orderId, symbol: snapshot.symbol, qty: snapshot.position.qty } });
+  } else {
+    const message = `SAHI order ${snapshot.orderId} is ${snapshot.status} and no matching position is open. The app made no broker changes.`;
+    if (changed || latest.state !== 'MANUAL_ORDER_FINISHED') setState('MANUAL_ORDER_FINISHED', message, { lastEvent: { type: 'MANUAL_ORDER_FINISHED', at: now, orderId: snapshot.orderId, status: snapshot.status, filledQty } });
+  }
 }
 
 function setState(state, message, details = {}) {
@@ -407,12 +448,63 @@ async function listRecoveryOrders(input, key) {
   };
 }
 
+async function startManualOrderTracking(input, key, orderId) {
+  if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to sync a SAHI order.');
+  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !sahi.configured()) throw new Error('SAHI read-only tracking is not enabled or configured on the backend.');
+  if (plan) throw new Error('Disarm or reconcile the existing NIFTY live plan before syncing a separate manual order.');
+  if (manualTracker) throw new Error('A manual SAHI order is already being tracked. Stop that tracker before syncing another order.');
+  if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try syncing again in a few seconds.'); error.status = 409; throw error; }
+  busy = true;
+  let context;
+  try {
+    const date = isoToday();
+    const levels = paperTrading.validate({ ...input, date });
+    const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
+    const symbols = [pair.ce.symbol.toUpperCase(), pair.pe.symbol.toUpperCase()];
+    const [orders, positions] = await Promise.all([sahi.orders(), sahi.positions()]);
+    const id = String(orderId || '').trim();
+    const order = orders.find(item => String(item.order_id || '') === id && symbols.includes(String(item.symbol || '').toUpperCase()));
+    if (!order) throw new Error('That order ID was not returned by SAHI for the selected NIFTY option pair. Refresh the order list and try again.');
+    if (!brokerOrderActive(order)) throw new Error('Only an active SAHI order can be synced for ongoing tracking.');
+    context = { levels, order, position: positions.find(item => String(item.symbol || '').toUpperCase() === String(order.symbol || '').toUpperCase() && Number(item.net_qty || 0) !== 0) || null };
+  } finally { busy = false; }
+  const { levels, order, position } = context;
+  const id = String(orderId || '').trim();
+  if (!order) throw new Error('That order ID was not returned by SAHI for the selected NIFTY option pair. Refresh the order list and try again.');
+  if (!brokerOrderActive(order)) throw new Error('Only an active SAHI order can be synced for ongoing tracking.');
+  const symbol = String(order.symbol || '').toUpperCase();
+  manualTracker = {
+    orderId: id, symbol, contract: `${levels.expiry} · ${symbol}`, startedAt: Date.now(), lastCheckedAt: Date.now(),
+    levels, retryAt: 0, snapshot: {
+      found: true, active: brokerOrderActive(order), status: String(order.status || order.order_status || normalizeStatus(order)),
+      orderId: id, symbol, side: String(order.txn_type || order.transaction_type || '').toUpperCase(),
+      type: String(order.order_type || order.orderType || '').toUpperCase(), qty: Number(order.qty ?? order.quantity ?? 0),
+      filledQty: Number(order.filled_qty ?? order.filled_quantity ?? 0),
+      price: paiseToRupees(Number(order.price ?? order.limit_price ?? 0)),
+      triggerPrice: paiseToRupees(Number(order.trigger_price ?? order.triggerPrice ?? 0)),
+      position: position ? { symbol: String(position.symbol || '').toUpperCase(), qty: Number(position.net_qty), avgPrice: Number(position.net_avg_price || 0) / 100 } : null
+    }
+  };
+  setState('MANUAL_ORDER_TRACKING', `Read-only SAHI sync started for order ${id} (${symbol}). The open position and order status will be checked in the background. The app will not submit, cancel, or modify broker orders.` , { lastEvent: { type: 'MANUAL_ORDER_SYNC_STARTED', at: Date.now(), orderId: id, symbol } });
+  return status();
+}
+
+function stopManualOrderTracking(key) {
+  if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to stop the read-only tracker.');
+  if (!manualTracker) return status();
+  const { orderId } = manualTracker;
+  manualTracker = null;
+  setState('MANUAL_TRACKING_STOPPED', `Read-only tracking for SAHI order ${orderId} stopped. The broker order and position were not changed.`, { lastEvent: { type: 'MANUAL_ORDER_SYNC_STOPPED', at: Date.now(), orderId } });
+  return status();
+}
+
 async function arm(input, key) {
   if (process.env.LIVE_ORDERS_ENABLED !== 'true') throw new Error('Live order placement is disabled on the backend. Set LIVE_ORDERS_ENABLED=true after reviewing the live-order settings.');
   if (!String(process.env.LIVE_ORDER_ARM_KEY || '').trim()) throw new Error('Set a private LIVE_ORDER_ARM_KEY on the backend before arming a live plan.');
   if (!String(key || '').trim()) throw new Error('The backend did not receive the X-Live-Order-Key header. Check the frontend request and API proxy configuration.');
   if (!keyMatches(key)) throw new Error('The live-order arm key is incorrect.');
   if (plan) throw new Error('A NIFTY live plan is already armed. Disarm it before creating another.');
+  if (manualTracker) throw new Error('A manual SAHI order is being tracked. Stop or reconcile it before arming another live plan.');
   if (!sahi.configured()) throw new Error('SAHI credentials are not configured.');
   const date = isoToday();
   const levels = paperTrading.validate({ ...input, date });
@@ -1101,10 +1193,19 @@ async function checkOppositeLegReversal(quote, orders) {
 }
 
 async function tick() {
-  if (process.env.SAHI_POLLING_ENABLED !== 'true' || !plan || busy || actionBusy) return;
+  if (process.env.SAHI_POLLING_ENABLED !== 'true' || (!plan && !manualTracker) || busy || actionBusy) return;
   busy = true;
   const writeAttemptCountAtStart = sahi.orderWriteCount();
   try {
+    if (!plan && manualTracker) {
+      try { await pollManualOrderTracker(); }
+      catch (error) {
+        const retryAfter = Math.max(1000, Number(error.retryAfterMs || 0));
+        manualTracker.retryAt = Date.now() + retryAfter;
+        if (latest.state !== 'MANUAL_TRACKING_READ_ERROR' || latest.message !== error.message) setState('MANUAL_TRACKING_READ_ERROR', `SAHI read-only order sync failed: ${error.message}. No broker changes were made; automatic checks will resume after the broker retry delay.`, { lastEvent: { type: 'MANUAL_TRACKING_READ_ERROR', at: Date.now(), orderId: manualTracker.orderId, retryAfterMs: retryAfter } });
+      }
+      return;
+    }
     const today = isoToday();
     if (plan.public.date !== today) { setState('PLAN_EXPIRED', 'Trading date changed. Plan is disarmed; check SAHI for any open position and stop.'); plan = null; return; }
     const now = new Date();
@@ -1359,5 +1460,6 @@ module.exports = { status, keyMatches,
   refreshTrackedEntryOrder: exclusiveAction(refreshTrackedEntryOrder),
   previewProtectionRestore: exclusiveAction(previewProtectionRestore), restoreProtection: exclusiveAction(restoreProtection),
   previewExistingPosition: exclusiveAction(previewExistingPosition), recoverExistingPosition: exclusiveAction(recoverExistingPosition),
-  listRecoveryOrders: exclusiveAction(listRecoveryOrders)
+  listRecoveryOrders: exclusiveAction(listRecoveryOrders),
+  startManualOrderTracking: exclusiveAction(startManualOrderTracking), stopManualOrderTracking: exclusiveAction(stopManualOrderTracking)
 };
