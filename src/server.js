@@ -9,6 +9,7 @@ const guardian = require('./guardian');
 const paperTrading = require('./paperTrading');
 const backtestRunner = require('./backtestRunner');
 const giftNiftyCandles = require('./giftNiftyCandles');
+const giftNiftyLive = require('./giftNiftyLive');
 const tradeRisk = require('./tradeRisk');
 const liveNifty = require('./liveNifty');
 const mongoStore = require('./mongoStore');
@@ -160,16 +161,7 @@ app.get('/api/health', (_req, res) => {
   if (readPause.retryAfterSeconds) res.set('Retry-After', String(readPause.retryAfterSeconds));
   res.json({ ok: true, mode: 'SAHI NIFTY and GOLDM', storage: mongoStore.status(), sahiPollingEnabled: sahiPollingEnabled(), sahiPaused: Boolean(readPause.manualPaused || readPause.cooldownActive || liveNifty.status().plan?.paused), niftySahiLiveOrdersEnabled: liveNifty.status().enabled, manualSahiOrderSyncAvailable: typeof liveNifty.startManualOrderTracking === 'function' && typeof liveNifty.stopManualOrderTracking === 'function', goldmSahiMonitor: goldmMonitorStatus(), readPause });
 });
-function giftNiftySessionStatus(at = Date.now()) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(at)).map(part => [part.type, part.value]));
-  const minute = Number(parts.hour) * 60 + Number(parts.minute);
-  const weekday = parts.weekday;
-  const beforeDawn = !['Sun', 'Mon'].includes(weekday) && minute < 2 * 60 + 45;
-  const daytime = !['Sat', 'Sun'].includes(weekday) && minute >= 3 * 60 + 15 && minute < 15 * 60 + 55;
-  const evening = !['Sat', 'Sun'].includes(weekday) && minute >= 16 * 60 + 5;
-  return { marketState: beforeDawn || daytime || evening ? 'OPEN' : 'CLOSED', checkedAt: at, source: 'NSE IX session schedule', feedStatus: 'NOT_CONNECTED', quote: null, currentCandle: null, note: 'A verified real-time NSE IX market-data connection is required for live quotes and 5-minute candles. No live price is being inferred from a webpage or historical file.' };
-}
-app.get('/api/gift-nifty/live', (_req, res) => res.json(giftNiftySessionStatus()));
+app.get('/api/gift-nifty/live', (_req, res) => res.json(giftNiftyLive.status()));
 const loginAttempts = new Map();
 app.get('/api/auth/session', (req, res) => {
   const configured = Boolean(process.env.APP_OWNER_PASSWORD && (process.env.APP_SESSION_SECRET || process.env.DATABASE_ACCESS_KEY || process.env.APP_DATA_KEY));
@@ -954,6 +946,7 @@ app.post('/api/discipline/event', (req, res) => {
 const port = Number(process.env.PORT || 4000);
 const host = process.env.HOST || '127.0.0.1';
 async function start() {
+  giftNiftyLive.schedule();
   const mongoConnected = await mongoStore.initialize();
   if (process.env.MONGODB_URI && !mongoConnected) throw new Error('MongoDB was configured but could not be initialized.');
   if (mongoConnected) {
