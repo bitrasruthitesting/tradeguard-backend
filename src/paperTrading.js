@@ -107,24 +107,20 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     const t = times[i];
     if (!mayConfirmEntry(t)) break;
     const ceBar = ce.get(t); const peBar = pe.get(t);
-    const ceDeepBreak = ceBar.volume > 0 && ceBar.low < levels.low - deepThreshold;
-    const peDeepBreak = peBar.volume > 0 && peBar.low < levels.low - deepThreshold;
-    if (ceDeepBreak && peDeepBreak) {
+    const ceDeepBreak = ceBar.volume > 0 && ceBar.close <= levels.low - deepThreshold;
+    const peDeepBreak = peBar.volume > 0 && peBar.close <= levels.low - deepThreshold;
+    const ceBreak = ceBar.volume > 0 && ceBar.high < levels.low;
+    const peBreak = peBar.volume > 0 && peBar.high < levels.low;
+    if ((ceDeepBreak || ceBreak) && (peDeepBreak || peBreak)) {
       result.status = 'AMBIGUOUS_SIGNAL';
-      events.push({ timestamp: t, type: 'SKIP', message: `Both ${levels.underlying || 'NIFTY'} option candles traded more than ₹${deepThreshold.toFixed(2)} below Low ₹${levels.low.toFixed(2)} in the same 5-minute bar; direction is ambiguous.` });
+      const bothDeep = ceDeepBreak && peDeepBreak;
+      events.push({ timestamp: t, type: 'SKIP', message: bothDeep ? `Both ${levels.underlying || 'NIFTY'} option candles closed at least ₹${deepThreshold.toFixed(2)} below Low ₹${levels.low.toFixed(2)} in the same 5-minute bar; direction is ambiguous.` : 'Both CE and PE produced a qualifying full-range or deep-close break in the same 5-minute bar; direction is ambiguous.' });
       return result;
     }
     if (ceDeepBreak || peDeepBreak) {
       breakSide = ceDeepBreak ? 'CE' : 'PE'; signalIndex = i; earlyDeepBreak = true; break;
     }
     // Require the entire candle range, including its wick, to sit below Low.
-    const ceBreak = ceBar.volume > 0 && ceBar.high < levels.low;
-    const peBreak = peBar.volume > 0 && peBar.high < levels.low;
-    if (ceBreak && peBreak) {
-      result.status = 'AMBIGUOUS_SIGNAL';
-      events.push({ timestamp: t, type: 'SKIP', message: 'Both CE and PE full candle ranges were below Low in the same 5-minute candle; direction is ambiguous.' });
-      return result;
-    }
     if (ceBreak || peBreak) { breakSide = ceBreak ? 'CE' : 'PE'; signalIndex = i; break; }
   }
   if (!breakSide) {
@@ -155,10 +151,10 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     entryPrice = money(signalClose.close + result.lateEntryOffset);
     lateEntry = true;
-    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} candle traded more than ₹${deepThreshold.toFixed(2)} below Low. The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ${result.lateEntryOffset}. The next candle is not assumed to close below Low.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
+    events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak ? `${breakSide} completed 5-minute candle closed at least ₹${deepThreshold.toFixed(2)} below Low ₹${levels.low.toFixed(2)} (close ₹${reversalSeries.get(signalTime).close.toFixed(2)}). The ${entrySide} close was above High; OHLC proxy entry is signal-bar close + ₹${result.lateEntryOffset}.` : `${breakSide} full candle range closed below Low. ${entrySide} was above High at confirmation; simulated entry at confirmation LTP + ${result.lateEntryOffset}.` });
   } else {
     events.push({ timestamp: signalTime, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', breakSide, entrySide, message: earlyDeepBreak
-      ? `${breakSide} candle traded more than ₹${deepThreshold.toFixed(2)} below Low. The ${entrySide} close was not above High. Any High touch inside this signal candle happened before confirmation or has ambiguous ordering, so no same-bar fill is assumed; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
+      ? `${breakSide} completed 5-minute candle closed at least ₹${deepThreshold.toFixed(2)} below Low ₹${levels.low.toFixed(2)} (close ₹${reversalSeries.get(signalTime).close.toFixed(2)}). The ${entrySide} close was not above High; waiting for a later candle to trigger at High (or open +₹${result.lateEntryOffset} if it gaps above).`
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
@@ -508,6 +504,7 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
   let cumulativePnl = 0;
   const dailyLossLimit = Number(process.env.MAX_DAILY_LOSS_INR || 2000);
   const entryCutoff = istTimestamp(levels.date, entryCutoffTime(levels.underlying));
+  const deepThreshold = deepBreakThreshold(levels.underlying);
 
   while (cursor < times.length) {
     let signalIndex = -1;
@@ -516,8 +513,8 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
       if (entryCutoff != null && times[index] + 5 * 60_000 >= entryCutoff) break;
       const ce = ceByTime.get(times[index]);
       const pe = peByTime.get(times[index]);
-      const ceBreak = ce.volume > 0 && ce.high < levels.low;
-      const peBreak = pe.volume > 0 && pe.high < levels.low;
+      const ceBreak = ce.volume > 0 && (ce.high < levels.low || ce.close <= levels.low - deepThreshold);
+      const peBreak = pe.volume > 0 && (pe.high < levels.low || pe.close <= levels.low - deepThreshold);
       if (!ceBreak && !peBreak) {
         resetSeen = true;
         continue;
@@ -591,24 +588,30 @@ function simulate({ ceCandles, peCandles, levels, instruments, finalize = true }
     let ceBreaks = 0;
     let peBreaks = 0;
     let simultaneousBreaks = 0;
+    let ceDeepCloses = 0;
+    let peDeepCloses = 0;
     for (const timestamp of eligibleTimes) {
       const ce = ceByTime.get(timestamp);
       const pe = peByTime.get(timestamp);
-      const ceBreak = ce.volume > 0 && ce.high < levels.low;
-      const peBreak = pe.volume > 0 && pe.high < levels.low;
+      const ceDeep = ce.volume > 0 && ce.close <= levels.low - deepThreshold;
+      const peDeep = pe.volume > 0 && pe.close <= levels.low - deepThreshold;
+      const ceBreak = ce.volume > 0 && (ce.high < levels.low || ceDeep);
+      const peBreak = pe.volume > 0 && (pe.high < levels.low || peDeep);
       if (ceBreak) ceBreaks += 1;
       if (peBreak) peBreaks += 1;
+      if (ceDeep) ceDeepCloses += 1;
+      if (peDeep) peDeepCloses += 1;
       if (ceBreak && peBreak) simultaneousBreaks += 1;
     }
     const market = String(levels.underlying || 'NIFTY').toUpperCase();
     const reason = ceBreaks === 0 && peBreaks === 0
-      ? `No traded CE or PE candle had its full 5-minute range below Low ₹${levels.low.toFixed(2)}.`
+      ? `No completed CE or PE candle had its full range below Low ₹${levels.low.toFixed(2)} or closed at least ₹${deepThreshold.toFixed(2)} below Low.`
       : simultaneousBreaks > 0
         ? `${simultaneousBreaks} bar(s) broke below Low in both legs at once, so those signals are ambiguous.`
         : 'No unique full-range break passed the replay reset and entry rules.';
     result.events.push({
       type: 'NO_TRADE_DIAGNOSTIC',
-      message: `${market} replay checked ${eligibleTimes.length} eligible aligned 5-minute bars. ${reason} CE qualifying bars: ${ceBreaks}; PE qualifying bars: ${peBreaks}. No entry was opened.`
+      message: `${market} replay checked ${eligibleTimes.length} eligible aligned 5-minute bars. ${reason} CE qualifying bars: ${ceBreaks} (${ceDeepCloses} deep-close); PE qualifying bars: ${peBreaks} (${peDeepCloses} deep-close). No entry was opened.`
     });
   }
   if (times.some(timestamp => timestamp + 5 * 60_000 >= entryCutoff)

@@ -7,6 +7,7 @@ const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 const { modifyProtectiveStop } = require('./liveStopModification');
 const continuationRules = require('./continuationRules');
+const { strategyProfile } = require('./strategyProfile');
 
 const IST = 'Asia/Kolkata';
 const GOLDM_CLOSE_MINUTES = 23 * 60;
@@ -723,30 +724,36 @@ async function tick() {
     const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time + 5 * 60_000 < cutoff && time > plan.processedCandle).sort((a, b) => a - b);
     for (const time of times) {
       const ceBar = ceBars.get(time); const peBar = peBars.get(time);
+      const deepBreak = strategyProfile('GOLDM').deepBreak;
+      const ceDeepBreak = ceBar.volume > 0 && ceBar.close <= plan.public.low - deepBreak;
+      const peDeepBreak = peBar.volume > 0 && peBar.close <= plan.public.low - deepBreak;
       const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
       const peBreak = peBar.volume > 0 && peBar.high < plan.public.low;
+      const ceSignal = ceDeepBreak || ceBreak;
+      const peSignal = peDeepBreak || peBreak;
       plan.processedCandle = time;
       const hadReset = plan.freshSignalResetSeen;
-      if (!ceBreak && !peBreak) plan.freshSignalResetSeen = true;
-      if (ceBreak && peBreak) {
+      if (!ceSignal && !peSignal) plan.freshSignalResetSeen = true;
+      if (ceSignal && peSignal) {
         plan.freshSignalResetSeen = false;
-        setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low on this candle. Skipping this ambiguous break and waiting for a reset and a fresh signal.');
+        setState('AMBIGUOUS_SIGNAL', ceDeepBreak && peDeepBreak ? `Both GOLDM option candles closed at least ₹${deepBreak} below Low on this completed bar. Skipping the ambiguous break and waiting for a reset.` : 'Both CE and PE produced a qualifying break on the same completed candle. Skipping the ambiguous break and waiting for a reset.');
         continue;
       }
-      if ((ceBreak || peBreak) && hadReset) {
-        const breakSide = ceBreak ? 'CE' : 'PE';
+      if ((ceSignal || peSignal) && hadReset) {
+        const breakSide = ceSignal ? 'CE' : 'PE';
+        const earlyDeepBreak = ceDeepBreak || peDeepBreak;
         plan.freshSignalResetSeen = false;
-        plan.signal = { time, breakSide };
+        plan.signal = { time, breakSide, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK' : 'SIGNAL' };
         plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.currentStop = plan.public.low; plan.entryTrigger = plan.public.high; plan.nextTargetIndex = 0;
         plan.reentriesByTarget = {}; plan.continuationEntries = 0;
-        setState('SIGNAL_CONFIRMED', `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
+        setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak ? `${breakSide} completed 5-minute candle closed at ₹${(ceDeepBreak ? ceBar.close : peBar.close).toFixed(2)}, at least ₹${deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Watching opposite ${plan.entrySide}; the quote must still pass High, risk, target-room and broker checks before any order is sent.` : `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
         break;
       }
-      if (ceBreak || peBreak) plan.freshSignalResetSeen = false;
+      if (ceSignal || peSignal) plan.freshSignalResetSeen = false;
     }
     if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
   } catch (error) {

@@ -1166,31 +1166,6 @@ async function tick() {
       await placeEntry(entryQuote, quoteData[String(plan.reversalInstrumentId)], orders);
       return;
     }
-    if (!plan.awaitingContinuation && !plan.signal && !plan.entryOrderIds.length && plan.freshSignalResetSeen) {
-      const ceLtp = paiseToRupees(Number(quoteData[String(plan.pair.ce.id)]?.last_trade_price || 0));
-      const peLtp = paiseToRupees(Number(quoteData[String(plan.pair.pe.id)]?.last_trade_price || 0));
-      const ceDeepBreak = ceLtp > 0 && ceLtp < plan.public.low - niftyStrategy.deepBreak;
-      const peDeepBreak = peLtp > 0 && peLtp < plan.public.low - niftyStrategy.deepBreak;
-      if (ceDeepBreak && peDeepBreak) {
-        plan.freshSignalResetSeen = false;
-        setState('AMBIGUOUS_SIGNAL', `Both NIFTY option quotes are more than ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. No order sent; waiting for a reset and one unambiguous break.`);
-        return;
-      }
-      if (ceDeepBreak || peDeepBreak) {
-        const breakSide = ceDeepBreak ? 'CE' : 'PE';
-        const breakLtp = ceDeepBreak ? ceLtp : peLtp;
-        plan.lastBreakSide = breakSide;
-        plan.freshSignalResetSeen = false;
-        plan.signal = { type: 'EARLY_DEEP_BREAK', time: Date.now(), breakSide };
-        plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
-        plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
-        plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-        plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-        setState('EARLY_DEEP_BREAK_SIGNAL', `${breakSide} live premium ₹${breakLtp.toFixed(2)} is more than ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Triggering the opposite ${plan.entrySide} now: High ₹${plan.public.high.toFixed(2)} if not crossed, otherwise live quote +₹${niftyStrategy.entryOffset}. Normal stop, risk, and reversal checks still apply.`, { lastEvent: { type: 'EARLY_DEEP_BREAK_SIGNAL', at: Date.now(), breakSide, entrySide: plan.entrySide, breakLtp, threshold: plan.public.low - niftyStrategy.deepBreak } });
-        await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
-        return;
-      }
-    }
     if (plan.awaitingContinuation) {
       const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
       const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
@@ -1251,11 +1226,15 @@ async function tick() {
     const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
     for (const time of times) {
       const ceBar = ceBars.get(time); const peBar = peBars.get(time);
+      const ceDeepBreak = ceBar.volume > 0 && ceBar.close <= plan.public.low - niftyStrategy.deepBreak;
+      const peDeepBreak = peBar.volume > 0 && peBar.close <= plan.public.low - niftyStrategy.deepBreak;
       const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
       const peBreak = peBar.volume > 0 && peBar.high < plan.public.low;
+      const ceSignal = ceDeepBreak || ceBreak;
+      const peSignal = peDeepBreak || peBreak;
       plan.processedCandle = time;
       const hadReset = plan.freshSignalResetSeen;
-      if (!ceBreak && !peBreak) {
+      if (!ceSignal && !peSignal) {
         plan.freshSignalResetSeen = true;
         if (plan.postStopResetPending) {
           plan.postStopResetPending = false;
@@ -1264,22 +1243,23 @@ async function tick() {
           setState('WAITING_FOR_FRESH_SIGNAL', `No fresh full-range break on the completed candle closed ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}. The reset condition remains valid; continuing to monitor subsequent completed candles.`, { lastEvent: { type: 'FRESH_SIGNAL_SCAN', at: time + 5 * 60_000 } });
         }
       }
-      if (ceBreak && peBreak) { plan.freshSignalResetSeen = false; setState('AMBIGUOUS_SIGNAL', 'Both CE and PE full candle ranges closed below Low. No trade was placed; waiting for a reset and an unambiguous fresh break.'); continue; }
-      if ((ceBreak || peBreak) && hadReset) {
+      if (ceSignal && peSignal) { plan.freshSignalResetSeen = false; setState('AMBIGUOUS_SIGNAL', ceDeepBreak && peDeepBreak ? `Both CE and PE completed candles closed at least ₹${niftyStrategy.deepBreak} below Low. No order sent; waiting for a reset and a one-sided break.` : 'Both CE and PE produced a qualifying break on the same completed candle. No order was sent; waiting for a reset and an unambiguous break.'); continue; }
+      if ((ceSignal || peSignal) && hadReset) {
         plan.freshSignalResetSeen = false;
-        const breakSide = ceBreak ? 'CE' : 'PE';
+        const breakSide = ceSignal ? 'CE' : 'PE';
+        const earlyDeepBreak = ceDeepBreak || peDeepBreak;
         plan.lastBreakSide = breakSide;
-        plan.signal = { time, breakSide };
+        plan.signal = { time, breakSide, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK' : 'SIGNAL' };
         plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-        setState('SIGNAL_CONFIRMED', `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
+        setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak ? `${breakSide} completed 5-minute candle closed at ₹${(ceDeepBreak ? ceBar.close : peBar.close).toFixed(2)}, at least ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Watching opposite ${plan.entrySide}; the quote must still pass High, risk, target-room and broker checks before any order is sent.` : `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
         break;
       }
-      if (ceBreak || peBreak) {
+      if (ceSignal || peSignal) {
         plan.freshSignalResetSeen = false;
-        setState('WAITING_FOR_FRESH_SIGNAL', `A full-range break occurred on the candle closed ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}, before a clean post-exit reset candle. It was ignored; waiting for a completed reset candle and then a new break.`, { lastEvent: { type: 'FRESH_SIGNAL_BEFORE_RESET', at: time + 5 * 60_000 } });
+        setState('WAITING_FOR_FRESH_SIGNAL', `${ceDeepBreak || peDeepBreak ? `A completed candle closed at least ₹${niftyStrategy.deepBreak} below Low` : 'A full-range break occurred'} before the required clean reset candle. It was ignored; waiting for a completed reset candle and then a new break.`, { lastEvent: { type: 'FRESH_SIGNAL_BEFORE_RESET', at: time + 5 * 60_000 } });
       }
     }
     if (plan?.signal) await placeEntry(quoteData[String(plan.entryInstrumentId)], quoteData[String(plan.reversalInstrumentId)], orders);
