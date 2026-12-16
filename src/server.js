@@ -250,7 +250,15 @@ app.get('/api/storage/sahi-trades', async (req, res) => {
     const to = String(req.query.to || '');
     const market = String(req.query.market || 'ALL').toUpperCase();
     await poll();
-    const orders = await mongoStore.getSahiOrderRecords(from, to, market);
+    const storedOrders = await mongoStore.getSahiOrderRecords(from, to, market);
+    // Include the latest SAHI order book immediately, even when an existing
+    // broker order has not yet been captured by the background ledger poll.
+    const latestOrders = cache.orders
+      .map(order => niftyOrderLedger.normalizeOrder(order))
+      .filter(order => order && order.date >= from && order.date <= to && (market === 'ALL' || order.market === market));
+    const ordersById = new Map(storedOrders.map(order => [order.orderId, order]));
+    for (const order of latestOrders) ordersById.set(order.orderId, { ...ordersById.get(order.orderId), ...order });
+    const orders = [...ordersById.values()].sort((a, b) => String(b.orderTime).localeCompare(String(a.orderTime)));
     const analytics = niftyOrderLedger.summarize(orders);
     const currentSnapshot = snapshot();
     const currentPositions = (currentSnapshot.positions || [])
