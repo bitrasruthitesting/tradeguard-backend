@@ -671,7 +671,12 @@ app.post('/api/sahi/goldm/live-monitor/start', appAuth.requireOwnerSession, asyn
     goldmSahiMonitor.snapshot = null;
     goldmSahiMonitor.error = null;
     startGoldmSahiMonitorScheduler();
-    res.json(goldmMonitorStatus());
+    const startedEvent = { type: 'MONITOR_STARTED', timestamp: Date.now(), message: 'Read-only GOLDM monitoring started. SAHI market data is checked every 30 seconds during the session; no broker orders are placed.' };
+    try {
+      const history = await mongoStore.getTimeline('GOLDM', date);
+      await mongoStore.putTimeline('GOLDM', date, [...history, startedEvent].slice(-500));
+    } catch (error) { console.error(`Could not save GOLDM monitor start event: ${error.message}`); }
+    res.json({ ...goldmMonitorStatus(), startedEvent });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
 app.post('/api/sahi/goldm/live-monitor/stop', appAuth.requireOwnerSession, async (_req, res) => {
