@@ -28,13 +28,12 @@ async function initialize() {
   const strategyInputs = db.collection('strategy_inputs');
   // Backtest inputs are keyed by replay date and remain saved. Only live inputs
   // carry a midnight IST TTL.
-  await strategyInputs.updateMany({ scope: { $in: ['paper', 'dhan-paper'] }, expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
+  await strategyInputs.updateMany({ scope: 'paper', expiresAt: { $exists: true } }, { $unset: { expiresAt: '' } });
   await Promise.all([
     db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
     db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_timelines').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('live_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
-    db.collection('dhan_plan_history').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('temporary_data').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('paper_runs').createIndex({ createdAt: -1 }),
     db.collection('nifty_order_ledger').createIndex({ orderId: 1 }, { unique: true }),
@@ -42,8 +41,8 @@ async function initialize() {
     db.collection('nifty_order_ledger').createIndex({ symbol: 1, date: -1 }),
     db.collection('guardian_state').createIndex({ key: 1 }, { unique: true })
   ]);
-  await strategyInputs.deleteMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $lte: new Date() } });
-  await strategyInputs.updateMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
+  await strategyInputs.deleteMany({ scope: { $ne: 'paper' }, expiresAt: { $lte: new Date() } });
+  await strategyInputs.updateMany({ scope: { $ne: 'paper' }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
   await db.collection('temporary_data').deleteMany({ expiresAt: { $lte: new Date() } });
   available = true;
   scheduleInputCleanup();
@@ -55,7 +54,7 @@ function scheduleInputCleanup() {
   if (!available || !db) return;
   const midnight = nextMidnightIST(todayIST()).getTime();
   inputCleanupTimer = setTimeout(async () => {
-    try { await db.collection('strategy_inputs').deleteMany({ scope: { $nin: ['paper', 'dhan-paper'] }, expiresAt: { $lte: new Date() } }); }
+    try { await db.collection('strategy_inputs').deleteMany({ scope: { $ne: 'paper' }, expiresAt: { $lte: new Date() } }); }
     catch (error) { console.error(`Could not clear expired strategy inputs: ${error.message}`); }
     scheduleInputCleanup();
   }, Math.max(1, midnight - Date.now() + 25));
@@ -84,7 +83,7 @@ async function putInput(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  const persists = ['paper', 'dhan-paper'].includes(scope);
+  const persists = scope === 'paper';
   const set = { ...safeValue, scope, market, date, updatedAt: new Date() };
   if (!persists) set.expiresAt = nextMidnightIST();
   await c.updateOne({ scope, market, date }, { $set: set, ...(persists ? { $unset: { expiresAt: '' } } : {}) }, { upsert: true });
@@ -97,7 +96,7 @@ async function importInputIfMissing(scope, market, date, value) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   const safeValue = { ...value };
   delete safeValue.scope; delete safeValue.market; delete safeValue.date;
-  const expires = ['paper', 'dhan-paper'].includes(scope) ? {} : { expiresAt: nextMidnightIST() };
+  const expires = scope === 'paper' ? {} : { expiresAt: nextMidnightIST() };
   await c.updateOne({ scope, market, date }, { $setOnInsert: { ...safeValue, ...expires, scope, market, date, createdAt: new Date(), updatedAt: new Date() } }, { upsert: true });
   return true;
 }
@@ -136,23 +135,6 @@ async function appendPlanHistory(market, item) {
 
 async function getPlanHistory(market, date = todayIST()) {
   const c = collection('live_plan_history');
-  if (!c) return [];
-  const found = await c.findOne({ _id: `${market}:${date}` }, { projection: { events: 1 } });
-  return found?.events || [];
-}
-
-async function appendDhanPlanHistory(market, item) {
-  const c = collection('dhan_plan_history');
-  if (!c) return;
-  const date = todayIST();
-  await c.updateOne({ _id: `${market}:${date}` }, {
-    $set: { market, date, expiresAt: nextMidnightIST(date) },
-    $push: { events: { $each: [item], $slice: -500 } }
-  }, { upsert: true });
-}
-
-async function getDhanPlanHistory(market, date = todayIST()) {
-  const c = collection('dhan_plan_history');
   if (!c) return [];
   const found = await c.findOne({ _id: `${market}:${date}` }, { projection: { events: 1 } });
   return found?.events || [];
@@ -252,6 +234,6 @@ async function close() { clearTimeout(inputCleanupTimer); if (client) await clie
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
-  appendPlanHistory, getPlanHistory, appendDhanPlanHistory, getDhanPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, saveNiftyOrderRealizedPnl,
+  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, saveNiftyOrderRealizedPnl,
   loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
 };
