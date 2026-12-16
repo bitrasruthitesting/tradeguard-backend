@@ -388,7 +388,7 @@ app.post('/api/nifty/live-monitor', async (req, res) => {
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
 });
-app.post('/api/goldm/live-monitor', async (req, res) => {
+const goldmSahiMonitorHandler = async (req, res) => {
   try {
     if (!sahi.configured()) return res.status(503).json({ error: 'Configure SAHI read-only market-data credentials before starting the GOLDM monitor.' });
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
@@ -585,7 +585,12 @@ app.post('/api/goldm/live-monitor', async (req, res) => {
     }
     res.json({ date: today, expiry: input.expiry, strike: input.strike, levels: { high: input.high, low: input.low, targets: input.targets }, liveQuotes: { ce: ceQuote, pe: peQuote }, recommendation, run });
   } catch (error) { res.status(400).json({ error: error.message }); }
-});
+};
+// Read-only SAHI market monitor for GOLDM. This endpoint only reads option
+// candles and quotes; it never submits, modifies, or cancels broker orders.
+app.post('/api/sahi/goldm/live-monitor', appAuth.requireOwnerSession, goldmSahiMonitorHandler);
+// Keep the previous path working for already deployed frontend versions.
+app.post('/api/goldm/live-monitor', appAuth.requireOwnerSession, goldmSahiMonitorHandler);
 app.get('/api/nifty/live-plan', async (_req, res) => {
   const live = liveNifty.status();
   // Reuse the shared account poll while the NIFTY status page is open.
