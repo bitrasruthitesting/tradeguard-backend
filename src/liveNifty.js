@@ -385,6 +385,7 @@ async function recoverExistingPosition(key, previewId) {
     rejectedTargetExits: [], reentriesByTarget: {}, pendingReentry: null, reentryTargetIndex: null, trailingExitAttempted: false, finalExitAttempted: false,
     freshSignalResetSeen: false, armedAt: Date.now(), lastQuotesAt: 0, exitPending: false, recoveredPosition: true, manualPosition: null, paused: true
   };
+  if (manualTracker?.symbol === symbol) manualTracker = null;
   if (action === 'PLACE') {
     plan.protectionRestoreAttemptAt = Date.now();
     let response;
@@ -470,8 +471,6 @@ async function startManualOrderTracking(input, key, orderId) {
   } finally { busy = false; }
   const { levels, order, position } = context;
   const id = String(orderId || '').trim();
-  if (!order) throw new Error('That order ID was not returned by SAHI for the selected NIFTY option pair. Refresh the order list and try again.');
-  if (!brokerOrderActive(order)) throw new Error('Only an active SAHI order can be synced for ongoing tracking.');
   const symbol = String(order.symbol || '').toUpperCase();
   manualTracker = {
     orderId: id, symbol, contract: `${levels.expiry} · ${symbol}`, startedAt: Date.now(), lastCheckedAt: Date.now(),
@@ -485,7 +484,7 @@ async function startManualOrderTracking(input, key, orderId) {
       position: position ? { symbol: String(position.symbol || '').toUpperCase(), qty: Number(position.net_qty), avgPrice: Number(position.net_avg_price || 0) / 100 } : null
     }
   };
-  setState('MANUAL_ORDER_TRACKING', `Read-only SAHI sync started for order ${id} (${symbol}). The open position and order status will be checked in the background. The app will not submit, cancel, or modify broker orders.` , { lastEvent: { type: 'MANUAL_ORDER_SYNC_STARTED', at: Date.now(), orderId: id, symbol } });
+  setState('MANUAL_ORDER_TRACKING', `Read-only SAHI sync started for order ${id} (${symbol}). The open position and order status will be checked in the background. The app will not submit, cancel, or modify broker orders.`, { lastEvent: { type: 'MANUAL_ORDER_SYNC_STARTED', at: Date.now(), orderId: id, symbol } });
   return status();
 }
 
