@@ -38,7 +38,7 @@ function assessContinuation({ candles, index, oppositeBar, oppositeCandles = nul
   const bar = candles[index];
   if (!bar || !(bar.volume > 0)) return { ok: false, reason: 'No completed, traded candle is available.' };
   if (!oppositeBar || !(oppositeBar.volume > 0)) return { ok: false, reason: 'The aligned opposite-leg candle is unavailable.' };
-  if (oppositeBar.high >= low) return { ok: false, invalidated: true, reason: `The opposite option recovered to Low ₹${Number(low).toFixed(2)}.` };
+  if (oppositeBar.close >= low) return { ok: false, invalidated: true, reason: `The opposite option's completed candle closed at or above Low ₹${Number(low).toFixed(2)}.` };
   if (!(bar.close > reference)) return { ok: false, reason: `The selected option has not closed back above ₹${Number(reference).toFixed(2)}.` };
   if (!(bar.close >= bar.open)) return { ok: false, reason: 'The reclaim candle closed red; waiting for a positive premium candle.' };
   if (targetReclaim) {

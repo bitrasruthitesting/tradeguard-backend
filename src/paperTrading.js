@@ -144,9 +144,9 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let invalidationIndex = -1;
   if (alreadyAboveHigh) {
     const signalBreakBar = reversalSeries.get(signalTime);
-    if (!signalBreakBar || signalBreakBar.volume <= 0 || signalBreakBar.high >= levels.low) {
+    if (!signalBreakBar || signalBreakBar.volume <= 0 || signalBreakBar.close >= levels.low) {
       result.status = 'SIGNAL_INVALIDATED';
-      events.push({ timestamp: signalTime, type: 'SIGNAL_INVALIDATED', message: `The ${breakSide} break leg did not remain fully below Low ₹${levels.low.toFixed(2)} through the confirmation candle. The already-above-High ${entrySide} entry was rejected.` });
+      events.push({ timestamp: signalTime, type: 'SIGNAL_INVALIDATED', message: `The completed ${breakSide} candle closed at or above Low ₹${levels.low.toFixed(2)} through the confirmation candle. The already-above-High ${entrySide} entry was rejected.` });
       return result;
     }
     entryPrice = money(signalClose.close + result.lateEntryOffset);
@@ -158,7 +158,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
+      if (oppositeBar?.volume > 0 && oppositeBar.close >= levels.low) { invalidationIndex = i; break; }
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
       entryIndex = i;
@@ -169,7 +169,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (invalidationIndex >= 0) {
       result.status = 'SIGNAL_INVALIDATED';
-      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)} before the entry trigger. No trade was opened.` });
+      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg's completed candle closed at or above Low ₹${levels.low.toFixed(2)} before the entry trigger. Intrabar wicks alone do not invalidate the setup.` });
       return result;
     }
     if (entryPrice == null) {
@@ -197,8 +197,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     for (let i = fromIndex; i < times.length; i += 1) {
       if (!mayConfirmEntry(times[i])) break;
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
-        continuationSearchReason = `The opposite leg recovered to Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
+      if (oppositeBar?.volume > 0 && oppositeBar.close >= levels.low) {
+        continuationSearchReason = `The opposite leg's completed candle closed at or above Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
         return null;
       }
       const bar = entrySeries.get(times[i]);
@@ -235,8 +235,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       const breakBar = reversalSeries.get(timestamp);
       const entryBar = entrySeries.get(timestamp);
       if (!breakBar || !entryBar || breakBar.volume <= 0 || entryBar.volume <= 0) continue;
-      if (breakBar.high >= levels.low) {
-        return { candidate: null, signalStillValid: false, reason: 'The original signal leg recovered to Low.' };
+      if (breakBar.close >= levels.low) {
+        return { candidate: null, signalStillValid: false, reason: 'The original signal leg closed a completed candle at or above Low.' };
       }
       signalStillValid = true;
       if (entryBar.high < levels.high) continue;
@@ -467,7 +467,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       const roomMessage = breakReentry.reason === 'The entry price left no configured target ahead.'
         ? 'There is no configured target above the current entry price, so no new order is eligible under this target plan.'
         : `Waiting for another valid ${entrySide} entry at High ₹${levels.high.toFixed(2)}.`;
-      events.push({ timestamp: lastChecked, type: 'BREAK_REENTRY_WAIT', breakSide, entrySide, message: `${breakSide} remains fully below Low ₹${levels.low.toFixed(2)} after the exit. ${breakReentry.reason} ${roomMessage} A separate target-continuation entry also needs a completed bullish reclaim above session VWAP with rising RSI(14) and adequate volume; every attempt repeats the per-trade and shared daily-risk checks.` });
+      events.push({ timestamp: lastChecked, type: 'BREAK_REENTRY_WAIT', breakSide, entrySide, message: `${breakSide} has not closed a completed candle at or above Low ₹${levels.low.toFixed(2)} after the exit. ${breakReentry.reason} ${roomMessage} A separate target-continuation entry also needs a completed bullish reclaim above session VWAP with rising RSI(14) and adequate volume; every attempt repeats the per-trade and shared daily-risk checks.` });
       current = null;
     } else if (trendReentryAllowed) {
       const lastChecked = times.filter(mayConfirmEntry).at(-1) ?? trade.exit.timestamp;

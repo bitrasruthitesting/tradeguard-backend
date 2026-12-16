@@ -51,12 +51,13 @@ const activeOrderSummary = order => {
   return `${type}/${side}/${status}, ${Math.max(0, qty - filled)} of ${qty} units${trigger > 0 ? `, trigger ${paiseToRupees(trigger).toFixed(2)}` : ''}`;
 };
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0), openInterest: Number(c[6]) > 0 ? Number(c[6]) : null }));
+const closedBars = candles => bars(candles).filter(bar => bar.volume > 0 && bar.time + 5 * 60_000 <= Date.now()).sort((a, b) => a.time - b.time);
 
 function status() {
   return {
     enabled: process.env.SAHI_POLLING_ENABLED === 'true' && process.env.LIVE_ORDERS_ENABLED === 'true' && Boolean(process.env.LIVE_ORDER_ARM_KEY) && sahi.configured(),
     armed: Boolean(plan),
-    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
+    plan: plan ? { ...plan.public, brokerStop: plan.currentStop, trailingStop: plan.trailingStop, nextTargetIndex: plan.nextTargetIndex, recoveredPosition: Boolean(plan.recoveredPosition), manualPosition: plan.manualPosition || null, state: latest.state, message: latest.message, entryOrderIds: plan.entryOrderIds, entryTriggerPrice: plan.pendingEntryTrigger ?? null, entryLimitPrice: plan.pendingEntryLimit ?? null, entryOrder: plan.entryOrderSnapshot || null, stopOrderId: plan.stopOrderId, armedAt: plan.armedAt, updatedAt: latest.updatedAt || null } : null,
     state: latest.state,
     message: latest.message,
     updatedAt: latest.updatedAt || null,
@@ -78,6 +79,35 @@ function markReadRecovery() {
   if (!plan) return;
   plan.retryAt = 0;
   if (latest.state === 'RATE_LIMIT_RETRY') setState('MONITORING', 'SAHI reads recovered. NIFTY live monitoring has resumed with the existing plan.');
+}
+
+async function detectManualPosition() {
+  const now = Date.now();
+  if (now - Number(plan.manualPositionLastReadAt || 0) < Math.max(30_000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30_000))) return;
+  const positions = await sahi.positions();
+  plan.manualPositionLastReadAt = now;
+  markReadRecovery();
+  const symbols = new Set([plan.pair.ce.symbol, plan.pair.pe.symbol].map(value => String(value).toUpperCase()));
+  const matches = positions.filter(position => symbols.has(String(position.symbol || '').toUpperCase()) && Number(position.net_qty || 0) !== 0);
+  if (matches.length) {
+    const candidates = matches.map(position => ({ symbol: String(position.symbol || '').toUpperCase(), qty: Number(position.net_qty || 0), avgPrice: Number(position.net_avg_price || 0) / 100 }));
+    const ambiguous = candidates.length !== 1 || candidates.some(position => position.qty <= 0);
+    const candidate = { ...candidates[0], ambiguous, candidates, detectedAt: now };
+    const previous = plan.manualPosition;
+    const changed = !previous || previous.ambiguous !== candidate.ambiguous || previous.symbol !== candidate.symbol || previous.qty !== candidate.qty || previous.avgPrice !== candidate.avgPrice;
+    plan.manualPosition = candidate;
+    if (changed || !['MANUAL_POSITION_DETECTED', 'MANUAL_POSITION_REVIEW'].includes(latest.state)) {
+      const message = ambiguous
+        ? `SAHI shows ${candidates.length} matching NIFTY position(s), or a short position, in the selected option pair. Automatic management is not attached; reconcile the broker position and orders before handover.`
+        : `SAHI shows an open ${candidate.symbol.endsWith('CE') ? 'CE' : 'PE'} position (${candidate.qty} units, average ₹${candidate.avgPrice.toFixed(2)}) that was not opened by this app. It is being detected only; use “Hand over manual position” to run a protection preflight and explicitly attach automated management.`;
+      setState(ambiguous ? 'MANUAL_POSITION_REVIEW' : 'MANUAL_POSITION_DETECTED', message, { lastEvent: { type: ambiguous ? 'MANUAL_POSITION_REVIEW' : 'MANUAL_POSITION_DETECTED', at: now, candidates } });
+    }
+    return;
+  }
+  if (plan.manualPosition) {
+    plan.manualPosition = null;
+    setState('SIGNAL_INVALIDATED', 'The previously detected manual NIFTY position is no longer open in SAHI. The invalidated strategy signal remains closed for today; confirm the broker exit directly.');
+  }
 }
 
 function keyMatches(candidate) {
@@ -201,10 +231,27 @@ async function restoreProtection(key, previewId) {
   } finally { busy = false; }
 }
 
+function assertPlanCanHandOver(levels, pair) {
+  if (!plan) return false;
+  const sameContract = String(plan.public.expiry) === String(levels.expiry)
+    && Number(plan.public.strike) === Number(levels.strike)
+    && String(plan.pair.ce.symbol).toUpperCase() === String(pair.ce.symbol).toUpperCase()
+    && String(plan.pair.pe.symbol).toUpperCase() === String(pair.pe.symbol).toUpperCase();
+  const sameLevels = Math.abs(Number(plan.public.high) - Number(levels.high)) < 0.005
+    && Math.abs(Number(plan.public.low) - Number(levels.low)) < 0.005
+    && plan.public.targets.length === levels.targets.length
+    && plan.public.targets.every((target, index) => Math.abs(Number(target) - Number(levels.targets[index])) < 0.005);
+  const idleInvalidatedPlan = plan.noMoreEntries
+    && ['SIGNAL_INVALIDATED', 'MANUAL_POSITION_DETECTED', 'MANUAL_POSITION_REVIEW'].includes(latest.state)
+    && Number(plan.fillQty || 0) === 0 && !plan.recoveredPosition && !plan.stopOrderId
+    && !plan.stopSubmitStarted && !(plan.entryOrderIds || []).length;
+  if (!sameContract || !sameLevels || !idleInvalidatedPlan) throw new Error('A NIFTY live plan is active and cannot be handed over with these settings or in its current state. Match the active contract and strategy inputs, then reconcile any tracked orders.');
+  return true;
+}
+
 async function existingPositionContext(input, key) {
   if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to recover this position.');
   if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order placement is not enabled or configured on the backend.');
-  if (plan) throw new Error('A NIFTY live plan is already active. Use its Restore protective stop control instead of recovering another plan.');
   if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try recovery preflight again in a few seconds.'); error.status = 409; throw error; }
   busy = true;
   try {
@@ -214,6 +261,7 @@ async function existingPositionContext(input, key) {
     const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
     if (!Number.isFinite(pair.tickSize) || pair.tickSize <= 0) throw new Error('SAHI scrip master did not provide a valid option tick size.');
     if (levels.lotSize !== pair.lotSize) throw new Error(`Lot size must match today’s SAHI contract master (${pair.lotSize}).`);
+    const handoverFromActivePlan = assertPlanCanHandOver(levels, pair);
     const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
     const symbols = [pair.ce.symbol.toUpperCase(), pair.pe.symbol.toUpperCase()];
     const matchingPositions = positions.filter(position => symbols.includes(String(position.symbol || '').toUpperCase()) && Number(position.net_qty || 0) !== 0);
@@ -261,7 +309,7 @@ async function existingPositionContext(input, key) {
     const action = existingStop ? (trigger > existingTrigger ? 'MODIFY' : 'KEEP') : 'PLACE';
     const stopLimit = action === 'KEEP' ? paiseToRupees(Number(existingStop.price || existingStop.limit_price || 0)) || computedStopLimit : computedStopLimit;
     const estimatedRisk = trigger >= avgPrice ? 0 : Number(Math.max(0, (avgPrice - Math.min(trigger, stopLimit)) * qty * Number(pair.priceMultiplier || 1)).toFixed(2));
-    return { date, levels, pair, position, symbol, side, instrument, reversalInstrument, qty, avgPrice, ltp, latestClosed, targetProgress, trigger, stopLimit, estimatedRisk, maxLoss, action, existingStopId: existingStop ? String(existingStop.order_id) : null };
+    return { date, levels, pair, position, symbol, side, instrument, reversalInstrument, qty, avgPrice, ltp, latestClosed, targetProgress, trigger, stopLimit, estimatedRisk, maxLoss, action, existingStopId: existingStop ? String(existingStop.order_id) : null, handoverFromActivePlan };
   } finally { busy = false; }
 }
 
@@ -270,7 +318,7 @@ async function previewExistingPosition(input, key) {
   for (const [id, value] of recoveryPreviews) if (value.expiresAt < Date.now()) recoveryPreviews.delete(id);
   const previewId = require('node:crypto').randomBytes(24).toString('hex');
   recoveryPreviews.set(previewId, { ...context, expiresAt: Date.now() + 60_000 });
-  return { preview: { previewId, symbol: context.symbol, qty: context.qty, avgPrice: context.avgPrice, ltp: context.ltp, trigger: context.trigger, stopLimit: context.stopLimit, estimatedRisk: context.estimatedRisk, maxLoss: context.maxLoss, targetProgress: context.targetProgress, action: context.action, existingStopId: context.existingStopId, expiresInSeconds: 60 } };
+  return { preview: { previewId, symbol: context.symbol, qty: context.qty, avgPrice: context.avgPrice, ltp: context.ltp, trigger: context.trigger, stopLimit: context.stopLimit, estimatedRisk: context.estimatedRisk, maxLoss: context.maxLoss, targetProgress: context.targetProgress, action: context.action, existingStopId: context.existingStopId, handoverFromActivePlan: context.handoverFromActivePlan, expiresInSeconds: 60 } };
 }
 
 async function recoverExistingPosition(key, previewId) {
@@ -278,7 +326,7 @@ async function recoverExistingPosition(key, previewId) {
   recoveryPreviews.delete(String(previewId || ''));
   if (!approved || approved.expiresAt < Date.now()) throw new Error('Position recovery preview expired. Run the preflight again.');
   const current = await existingPositionContext(approved.levels, key);
-  if (current.symbol !== approved.symbol || current.qty !== approved.qty || current.avgPrice !== approved.avgPrice || current.trigger !== approved.trigger || current.stopLimit !== approved.stopLimit || current.action !== approved.action || current.existingStopId !== approved.existingStopId) {
+  if (current.symbol !== approved.symbol || current.qty !== approved.qty || current.avgPrice !== approved.avgPrice || current.trigger !== approved.trigger || current.stopLimit !== approved.stopLimit || current.action !== approved.action || current.existingStopId !== approved.existingStopId || current.handoverFromActivePlan !== approved.handoverFromActivePlan) {
     const error = new Error('The broker position, stop, or proposed protection changed after preview. No order was sent; run recovery preflight again.'); error.status = 409; throw error;
   }
   const { date, levels, pair, qty, avgPrice, side, instrument, reversalInstrument, symbol, trigger, stopLimit, estimatedRisk, maxLoss, latestClosed, targetProgress, action, existingStopId } = current;
@@ -294,7 +342,7 @@ async function recoverExistingPosition(key, previewId) {
     qty: planQty, fillQty: qty, processedCandle: latestClosed.time, managedCandle: latestClosed.time - 1, nextTargetIndex: Math.min(targetProgress, levels.targets.length - 1),
     breakevenArmed: targetProgress > 0 || trigger >= avgPrice, t2ConfirmedAt: targetProgress > 1 ? latestClosed.time : null, trailingStop: null, structureTrailTriggered: false,
     rejectedTargetExits: [], reentriesByTarget: {}, pendingReentry: null, reentryTargetIndex: null, trailingExitAttempted: false, finalExitAttempted: false,
-    freshSignalResetSeen: false, armedAt: Date.now(), lastQuotesAt: 0, exitPending: false, recoveredPosition: true, paused: true
+    freshSignalResetSeen: false, armedAt: Date.now(), lastQuotesAt: 0, exitPending: false, recoveredPosition: true, manualPosition: null, paused: true
   };
   if (action === 'PLACE') {
     plan.protectionRestoreAttemptAt = Date.now();
@@ -325,13 +373,13 @@ async function recoverExistingPosition(key, previewId) {
 async function recoveryOrderContext(input, key) {
   if (!String(key || '').trim() || !keyMatches(key)) throw new Error('Enter the correct backend live-order arm key to review SAHI orders.');
   if (process.env.LIVE_ORDERS_ENABLED !== 'true' || !sahi.configured()) throw new Error('Live SAHI order tracking is not enabled or configured on the backend.');
-  if (plan) throw new Error('A NIFTY live plan is already active. Manage its orders through the active plan controls.');
   if (busy) { const error = new Error('The NIFTY monitor is processing a broker update. Try again in a few seconds.'); error.status = 409; throw error; }
   busy = true;
   try {
     const date = isoToday();
     const levels = paperTrading.validate({ ...input, date });
     const pair = await scripMaster.niftyOptionPair(levels.strike, levels.expiry, date);
+    assertPlanCanHandOver(levels, pair);
     const [positions, orders] = await Promise.all([sahi.positions(), sahi.orders()]);
     const symbols = [pair.ce.symbol.toUpperCase(), pair.pe.symbol.toUpperCase()];
     const matching = positions.filter(item => symbols.includes(String(item.symbol || '').toUpperCase()) && Number(item.net_qty || 0) !== 0);
@@ -643,14 +691,14 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'The setup was confirmed, but SAHI returned no usable entry-option quote. No order was sent; the plan will retry its normal data check.');
     return;
   }
-  const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
-  if (plan.reversalInstrumentId && (!Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0)) {
-    setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the opposite signal leg before entry. No trigger order was submitted.');
+  const reversalClose = Number(plan.latestReversalBar?.close);
+  if (plan.reversalInstrumentId && !Number.isFinite(reversalClose)) {
+    setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the latest completed opposite-leg candle before entry. No trigger order was submitted.');
     return;
   }
-  if (plan.reversalInstrumentId && paiseToRupees(reversalLtpPaise) >= plan.public.low) {
+  if (plan.reversalInstrumentId && reversalClose >= plan.public.low) {
     plan.noMoreEntries = true;
-    setState('SIGNAL_INVALIDATED', `The opposite signal leg recovered to Low ₹${plan.public.low.toFixed(2)} before entry. No order was placed.`);
+    setState('SIGNAL_INVALIDATED', `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. The signal is invalidated; an intrabar quote or wick alone does not invalidate it. No order was placed.`);
     return;
   }
   const ltp = paiseToRupees(ltpPaise);
@@ -753,12 +801,11 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   }
   if (filled === 0 && activeOrder(entry)) {
     const ltp = paiseToRupees(Number(quote?.last_trade_price || 0));
-    const reversalLtpPaise = Number(reversalQuote?.last_trade_price);
-    const reversalDataMissing = !Number.isFinite(reversalLtpPaise) || reversalLtpPaise <= 0;
-    const reversalLtp = reversalDataMissing ? null : paiseToRupees(reversalLtpPaise);
+    const reversalClose = Number(plan.latestReversalBar?.close);
+    const reversalDataMissing = !Number.isFinite(reversalClose);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= niftyStrategy.cutoffMinute;
-    const reversalInvalidated = reversalLtp != null && reversalLtp >= plan.public.low;
+    const reversalInvalidated = reversalClose >= plan.public.low;
     const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
       try {
@@ -781,7 +828,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       plan.entryOrderIds = [];
       if (cancelForReversalSafety) {
         plan.noMoreEntries = true;
-        setState('SIGNAL_INVALIDATED', reversalInvalidated ? 'Opposite signal leg recovered to Low before the trigger filled. Pending entry cancelled; no retry will be sent.' : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
+        setState('SIGNAL_INVALIDATED', reversalInvalidated ? `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. Pending entry cancelled; no retry will be sent.` : 'Could not verify the latest completed opposite-leg candle. Pending entry cancelled for risk control; no retry will be sent.');
       } else if (atCloseCutoff) {
         plan.noMoreEntries = true;
         plan.awaitingContinuation = false;
@@ -1072,7 +1119,8 @@ async function tick() {
     if (Number(plan.retryAt) > Date.now()) return;
     if (plan.retryAt) plan.retryAt = 0;
     const retryRiskReservation = latest.state === 'RISK_RESERVATION_BLOCKED';
-    if (minuteOfDay < 9 * 60 + 15 || (plan.noMoreEntries && !retryRiskReservation)) return;
+    if (minuteOfDay < 9 * 60 + 15) return;
+    if (plan.noMoreEntries && !retryRiskReservation) { await detectManualPosition(); return; }
     if (plan.exitPending) {
       const positions = await sahi.positions();
       markReadRecovery();
@@ -1097,6 +1145,11 @@ async function tick() {
       sahi.orders()
     ]);
     markReadRecovery();
+    if (plan.reversalInstrumentId) {
+      const reversalCandles = plan.reversalInstrumentId === plan.pair.ce.id ? ce : pe;
+      const latestReversalBar = closedBars(reversalCandles).at(-1);
+      if (latestReversalBar) plan.latestReversalBar = latestReversalBar;
+    }
     if (plan.recoveredPosition) {
       const position = (await sahi.positions()).find(item => String(item.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(item.net_qty || 0) > 0);
       if (!position) { plan.noMoreEntries = true; setState('POSITION_CLOSED', 'SAHI no longer shows the recovered NIFTY position. No new entry will be sent; confirm the exit and P&L in SAHI.'); return; }
@@ -1126,17 +1179,18 @@ async function tick() {
       plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
       plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
       const breakInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+      const breakClosedBar = closedBars(breakSide === 'CE' ? ce : pe).at(-1);
       const breakLtp = paiseToRupees(Number(quoteData[String(breakInstrumentId)]?.last_trade_price || 0));
-      if (!(breakLtp > 0)) {
-        setState('BREAK_REENTRY_WAIT', 'The previous breakout is awaiting a fresh quote. No order sent; retrying the signal check on the next market-data poll.');
+      if (!breakClosedBar || !(breakLtp > 0)) {
+        setState('BREAK_REENTRY_WAIT', 'The previous breakout is awaiting a fresh completed candle and quote. No order sent; retrying the signal check on the next market-data poll.');
         return;
       }
-      if (breakLtp >= plan.public.low) {
+      if (breakClosedBar.close >= plan.public.low) {
         plan.pendingBreakReentry = false;
         plan.lastBreakSide = null;
         plan.freshSignalResetSeen = false;
         plan.processedCandle = latestClosedCandleCursor();
-        setState('WAITING_FOR_FRESH_SIGNAL', `The original ${breakSide} breakout recovered to Low ₹${plan.public.low.toFixed(2)}. That signal is invalid; waiting for a new reset and fresh break.`);
+        setState('WAITING_FOR_FRESH_SIGNAL', `The latest completed ${breakSide} candle closed at ₹${breakClosedBar.close.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. That breakout is invalid; waiting for a reset and fresh break.`);
         return;
       }
       const entryQuote = quoteData[String(plan.entryInstrumentId)];
@@ -1254,6 +1308,7 @@ async function tick() {
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+        plan.latestReversalBar = closedBars(breakSide === 'CE' ? ce : pe).at(-1) || (breakSide === 'CE' ? ceBar : peBar);
         setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak ? `${breakSide} completed 5-minute candle closed at ₹${(ceDeepBreak ? ceBar.close : peBar.close).toFixed(2)}, at least ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Watching opposite ${plan.entrySide}; the quote must still pass High, risk, target-room and broker checks before any order is sent.` : `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
         break;
       }
