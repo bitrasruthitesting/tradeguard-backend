@@ -24,6 +24,9 @@ function niftyOrderWindowOpen(at = Date.now()) {
   const minute = Number(parts.hour) * 60 + Number(parts.minute);
   return minute >= 9 * 60 + 15 && minute < 15 * 60 + 30;
 }
+function sahiOrderWindowOpen(at = Date.now()) {
+  return niftyOrderWindowOpen(at) || goldmMonitorSessionOpen(at);
+}
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173,https://meteoric-forestgreen-cassowary-34.hostingersite.com')
@@ -81,7 +84,7 @@ async function refreshOrders() {
     const changed = await mongoStore.saveNiftyOrderRecords(records);
     if (changed) {
       for (const date of new Set(records.map(item => item.date))) {
-        const dayOrders = await mongoStore.getNiftyOrderRecords(date, date);
+        const dayOrders = await mongoStore.getSahiOrderRecords(date, date);
         const { matches } = niftyOrderLedger.summarize(dayOrders);
         await mongoStore.saveNiftyOrderRealizedPnl(dayOrders, matches);
       }
@@ -89,7 +92,7 @@ async function refreshOrders() {
     cache.niftyLedgerSaveError = null;
   } catch (error) {
     cache.niftyLedgerSaveError = error.message;
-    console.error(`Could not persist the NIFTY SAHI order snapshot: ${error.message}`);
+    console.error(`Could not persist the SAHI order snapshot: ${error.message}`);
   }
 }
 async function refreshQuotes() {
@@ -98,7 +101,7 @@ async function refreshQuotes() {
 }
 async function poll() {
   const readPause = sahi.readPauseStatus();
-  if (!sahiPollingEnabled() || !niftyOrderWindowOpen() || !sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
+  if (!sahiPollingEnabled() || !sahiOrderWindowOpen() || !sahi.configured() || cache.polling || readPause.manualPaused || readPause.cooldownActive) return;
   cache.polling = true;
   try {
     const now = Date.now();
@@ -239,6 +242,42 @@ app.get('/api/storage/nifty-trades', async (req, res) => {
       };
     });
     res.json({ ...analytics, orders, currentPositions: current, lastOrderSync: cache.times.orders || null, saveWarning: cache.niftyLedgerSaveError || null });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+app.get('/api/storage/sahi-trades', async (req, res) => {
+  try {
+    const from = String(req.query.from || '');
+    const to = String(req.query.to || '');
+    const market = String(req.query.market || 'ALL').toUpperCase();
+    await poll();
+    const orders = await mongoStore.getSahiOrderRecords(from, to, market);
+    const analytics = niftyOrderLedger.summarize(orders);
+    const currentSnapshot = snapshot();
+    const currentPositions = (currentSnapshot.positions || [])
+      .filter(position => /^(NIFTY|GOLDM)/i.test(String(position.symbol || '')) && Number(position.net_qty || 0) !== 0)
+      .map(position => ({
+        market: String(position.symbol).toUpperCase().startsWith('NIFTY') ? 'NIFTY' : 'GOLDM',
+        symbol: position.symbol,
+        quantity: Number(position.net_qty),
+        entryPrice: position.entryPrice,
+        lastPrice: position.ltp,
+        openPnl: position.pnl,
+        brokerRealizedPnl: Number(position.realised_pnl || 0) / 100,
+        product: position.product ?? null,
+        quoteTime: position.quoteTime ?? null
+      }));
+    const supportedOrders = cache.orders.filter(order => /^(NIFTY|GOLDM)/i.test(String(order.symbol || order.trading_symbol || order.tradingsymbol || '')));
+    const openOrders = supportedOrders.filter(order => /^(OPEN|OPENPENDING|TRIGGERPENDING|AMO|PENDING|PARTIALLYFILLED|OPENPARTIAL)$/i.test(String(order.status || order.order_status || '').replace(/[\s_-]/g, '')));
+    res.json({
+      ...analytics,
+      orders,
+      currentPositions: currentPositions.filter(position => market === 'ALL' || position.market === market),
+      openOrders: market === 'ALL' ? openOrders : openOrders.filter(order => String(order.symbol || order.trading_symbol || order.tradingsymbol || '').toUpperCase().startsWith(market)),
+      lastOrderSync: cache.times.orders || null,
+      dataAvailableSince: orders.length ? orders.reduce((earliest, order) => order.date < earliest ? order.date : earliest, orders[0].date) : null,
+      saveWarning: cache.niftyLedgerSaveError || null,
+      accountReadAt: currentSnapshot.status?.fetchedAt || null
+    });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 app.put('/api/storage/timeline/:market', async (req, res) => {
@@ -866,7 +905,7 @@ async function start() {
       poll().catch(error => console.error(`Initial SAHI order sync failed: ${error.message}`));
       const ledgerTimer = setInterval(() => poll().catch(error => console.error(`Background SAHI order sync failed: ${error.message}`)), ledgerPollMs);
       ledgerTimer.unref();
-      console.log(`MongoDB NIFTY order ledger enabled; background SAHI refresh every ${ledgerPollMs}ms.`);
+      console.log(`MongoDB SAHI NIFTY/GOLDM order ledger enabled; background refresh every ${ledgerPollMs}ms during supported sessions.`);
     }
   });
 }

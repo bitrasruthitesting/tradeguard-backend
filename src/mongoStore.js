@@ -157,7 +157,7 @@ async function recentPaperRuns(limit = 25) {
 async function saveNiftyOrderRecords(records) {
   const c = collection('nifty_order_ledger');
   if (!c || !Array.isArray(records) || !records.length) return 0;
-  const valid = records.filter(item => item?.orderId && item?.date && item?.symbol?.startsWith('NIFTY'));
+  const valid = records.filter(item => item?.orderId && item?.date && /^(NIFTY|GOLDM)/.test(item?.symbol || ''));
   if (!valid.length) return 0;
   const ids = valid.map(item => item.orderId);
   const previous = await c.find({ orderId: { $in: ids } }, { projection: { orderId: 1, snapshotSignature: 1 } }).toArray();
@@ -185,6 +185,19 @@ async function getNiftyOrderRecords(from, to) {
   if (!c) throw new Error('MongoDB persistence is unavailable.');
   return c.find({ date: { $gte: from, $lte: to } }, { projection: { _id: 0 } })
     .sort({ date: -1, orderTime: -1, orderId: -1 }).toArray();
+}
+
+async function getSahiOrderRecords(from, to, market = 'ALL') {
+  if (!isValidDate(from) || !isValidDate(to) || from > to) throw new Error('Supply a valid SAHI order date range.');
+  const normalizedMarket = String(market || 'ALL').toUpperCase();
+  if (!['ALL', 'NIFTY', 'GOLDM'].includes(normalizedMarket)) throw new Error('Market must be ALL, NIFTY, or GOLDM.');
+  const c = collection('nifty_order_ledger');
+  if (!c) throw new Error('MongoDB persistence is unavailable.');
+  const filter = { date: { $gte: from, $lte: to } };
+  if (normalizedMarket === 'NIFTY') filter.symbol = /^NIFTY/;
+  else if (normalizedMarket === 'GOLDM') filter.symbol = /^GOLDM/;
+  else filter.symbol = /^(NIFTY|GOLDM)/;
+  return c.find(filter, { projection: { _id: 0 } }).sort({ date: -1, orderTime: -1, orderId: -1 }).toArray();
 }
 
 async function saveNiftyOrderRealizedPnl(orders, matches) {
@@ -234,6 +247,6 @@ async function close() { clearTimeout(inputCleanupTimer); if (client) await clie
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput, getTimeline, putTimeline,
-  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, saveNiftyOrderRealizedPnl,
+  appendPlanHistory, getPlanHistory, savePaperRun, recentPaperRuns, saveNiftyOrderRecords, getNiftyOrderRecords, getSahiOrderRecords, saveNiftyOrderRealizedPnl,
   loadGuardianState, saveGuardianState, getTemporary, putTemporary, close
 };

@@ -21,7 +21,8 @@ function istDate(date) {
 
 function normalizeOrder(order, capturedAt = new Date()) {
   const symbol = String(order.symbol || order.trading_symbol || order.tradingsymbol || '').trim().toUpperCase();
-  if (!symbol.startsWith('NIFTY')) return null;
+  const market = symbol.startsWith('NIFTY') ? 'NIFTY' : symbol.startsWith('GOLDM') ? 'GOLDM' : null;
+  if (!market) return null;
   const orderId = String(order.order_id ?? order.orderId ?? order.id ?? '').trim();
   if (!orderId) return null;
   const time = toDate(order.created_at ?? order.placed_at ?? order.order_time ?? order.exchange_time ?? order.last_modified_at) || capturedAt;
@@ -30,6 +31,7 @@ function normalizeOrder(order, capturedAt = new Date()) {
   const triggerPriceRaw = numberOrNull(order.trigger_price ?? order.triggerPrice);
   const normalized = {
     orderId,
+    market,
     date: istDate(time),
     orderTime: time.toISOString(),
     symbol,
@@ -62,14 +64,13 @@ function normalizeOrder(order, capturedAt = new Date()) {
 function summarize(orders) {
   const grouped = new Map();
   for (const order of orders) {
-    const key = `${order.date}|${order.symbol}`;
+    const key = order.symbol;
     if (!grouped.has(key)) grouped.set(key, []);
     grouped.get(key).push(order);
   }
 
   const matches = [];
-  for (const [key, dayOrders] of grouped) {
-    const [date] = key.split('|');
+  for (const [symbol, dayOrders] of grouped) {
     dayOrders.sort((a, b) => String(a.orderTime).localeCompare(String(b.orderTime)) || String(a.orderId).localeCompare(String(b.orderId), undefined, { numeric: true }));
     const openLots = [];
     for (const order of dayOrders) {
@@ -83,8 +84,8 @@ function summarize(orders) {
         const pnl = (price - lot.price) * quantity * lot.direction;
         const isBuyFirst = lot.direction > 0;
         matches.push({
-          date,
-          symbol: order.symbol,
+          date: order.date,
+          symbol,
           entryOrderId: isBuyFirst ? lot.orderId : order.orderId,
           exitOrderId: isBuyFirst ? order.orderId : lot.orderId,
           entryTime: isBuyFirst ? lot.orderTime : order.orderTime,
