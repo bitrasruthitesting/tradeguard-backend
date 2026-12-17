@@ -12,4 +12,15 @@ function strategyProfile(market) {
   return profile;
 }
 
-module.exports = { strategyProfile };
+// Shared, strict breakout test for live NIFTY and paper replay. A normal break
+// needs the whole completed candle below Low; the early break needs its close
+// at least the market-specific distance below Low.
+function breakCandleType(bar, low, market = 'NIFTY') {
+  if (!bar || !(Number(bar.volume) > 0) || !Number.isFinite(Number(low))) return null;
+  const profile = strategyProfile(market);
+  if (Number(bar.close) <= Number(low) - profile.deepBreak) return 'EARLY_DEEP_BREAK';
+  if (Number(bar.high) < Number(low)) return 'FULL_RANGE_BREAK';
+  return null;
+}
+
+module.exports = { strategyProfile, breakCandleType };

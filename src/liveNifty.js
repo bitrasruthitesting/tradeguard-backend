@@ -2,7 +2,7 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const continuationRules = require('./continuationRules');
-const { strategyProfile } = require('./strategyProfile');
+const { strategyProfile, breakCandleType } = require('./strategyProfile');
 const niftyStrategy = strategyProfile('NIFTY');
 const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
@@ -61,6 +61,7 @@ const activeOrderSummary = order => {
 };
 const bars = candles => candles.map(c => ({ time: Number(c[0]), open: Number(c[1]) / 100, high: Number(c[2]) / 100, low: Number(c[3]) / 100, close: Number(c[4]) / 100, volume: Number(c[5] || 0), openInterest: Number(c[6]) > 0 ? Number(c[6]) : null }));
 const closedBars = candles => bars(candles).filter(bar => bar.volume > 0 && bar.time + 5 * 60_000 <= Date.now()).sort((a, b) => a.time - b.time);
+const breakBarSnapshot = bar => bar ? { time: Number(bar.time), high: Number(bar.high), close: Number(bar.close), volume: Number(bar.volume) } : null;
 
 function status() {
   return {
@@ -828,12 +829,37 @@ function resumeAfterInvalidatedSignal(reason, event = {}) {
   if (!plan) return;
   plan.noMoreEntries = false;
   plan.entryOrderIds = [];
+  plan.entryOrderSnapshot = null;
   plan.pendingEntryTrigger = null;
   plan.pendingEntryLimit = null;
   plan.entrySide = null;
   plan.entrySymbol = null;
   plan.entryInstrumentId = null;
   plan.reversalInstrumentId = null;
+  plan.stopOrderId = null;
+  plan.stopSubmitStarted = false;
+  plan.fillQty = 0;
+  plan.entryPrice = null;
+  plan.entryFilledAt = null;
+  plan.entryReference = plan.public.high;
+  plan.currentStop = plan.public.low;
+  plan.entryTrigger = plan.public.high;
+  plan.nextTargetIndex = 0;
+  plan.continuationMinTargetIndex = 0;
+  plan.continuationEntries = 0;
+  plan.breakevenArmed = false;
+  plan.t2ConfirmedAt = null;
+  plan.trailingStop = null;
+  plan.structureTrailTriggered = false;
+  plan.rejectedTargetExits = [];
+  plan.reentriesByTarget = {};
+  plan.trailingExitAttempted = false;
+  plan.finalExitAttempted = false;
+  plan.pendingReentry = null;
+  plan.reentryTargetIndex = null;
+  plan.earlyLossExitTriggered = false;
+  plan.earlyLossExitAttemptPending = false;
+  plan.earlyLossLastReportedCandle = 0;
   plan.reversalExitTriggered = false;
   plan.reversalTouchObservedAt = 0;
   plan.reversalCancelAttemptPending = false;
@@ -867,6 +893,32 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   if (!Number.isFinite(ltpPaise) || ltpPaise <= 0) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'The setup was confirmed, but SAHI returned no usable entry-option quote. No order was sent; the plan will retry its normal data check.');
     return;
+  }
+  const setupType = plan.signal?.type;
+  if (['SIGNAL', 'EARLY_DEEP_BREAK', 'BREAK_REENTRY'].includes(setupType)) {
+    const breakBar = plan.signal?.breakBar;
+    const sessionStart = paperTrading.istTimestamp(plan.public.date, '09:15:00');
+    const observedType = breakCandleType(breakBar, plan.public.low, 'NIFTY');
+    const expectedType = setupType === 'SIGNAL' ? 'FULL_RANGE_BREAK'
+      : setupType === 'EARLY_DEEP_BREAK' ? 'EARLY_DEEP_BREAK' : observedType;
+    const isCurrentSessionBar = Number.isFinite(Number(breakBar?.time))
+      && Number(breakBar.time) >= sessionStart
+      && Number(breakBar.time) + 5 * 60_000 <= Date.now();
+    if (!isCurrentSessionBar || !observedType || observedType !== expectedType) {
+      resumeAfterInvalidatedSignal(`Entry blocked: the saved ${setupType === 'BREAK_REENTRY' ? 're-entry' : 'signal'} candle does not satisfy the strategy’s completed-candle breakout rule (normal: full range below Low ₹${plan.public.low.toFixed(2)}; early: close at least ₹${niftyStrategy.deepBreak.toFixed(2)} below Low). No broker order was submitted.`, {
+        signalType: setupType, signalCandle: breakBar || null, observedType, expectedType
+      });
+      return;
+    }
+    const latestBreakSideBar = plan.latestReversalBar;
+    if (plan.signal?.postBreakTouch || !latestBreakSideBar || Number(latestBreakSideBar.time) < Number(breakBar.time)
+        || Number(latestBreakSideBar.close) >= plan.public.low
+        || (Number(latestBreakSideBar.time) > Number(breakBar.time) && Number(latestBreakSideBar.high) >= plan.public.low)) {
+      resumeAfterInvalidatedSignal(`Entry blocked: the opposite ${plan.signal.breakSide} leg no longer confirms the break below Low ₹${plan.public.low.toFixed(2)} in the latest completed candle. No broker order was submitted.`, {
+        signalType: setupType, signalCandle: breakBar, latestOppositeCandle: breakBarSnapshot(latestBreakSideBar), low: plan.public.low
+      });
+      return;
+    }
   }
   const reversalClose = Number(plan.latestReversalBar?.close);
   const reversalLtp = paiseToRupees(Number(reversalQuote?.last_trade_price || 0));
@@ -964,7 +1016,15 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   plan.pendingEntryTrigger = triggerPrice;
   plan.pendingEntryLimit = limit;
   plan.dailyRiskBudgetAtEntry = riskBudget;
-  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The planned protective stop is ₹${riskPlan.stop.toFixed(2)} with estimated risk ₹${riskPlan.estimatedRisk.toFixed(2)}, within the remaining shared daily budget ₹${riskBudget.toFixed(2)} and per-trade cap ₹${riskLimit.toFixed(2)}.`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit } });
+  const breakBar = plan.signal?.breakBar || null;
+  const breakAudit = breakBar ? {
+    type: plan.signal.type, time: breakBar.time, high: breakBar.high, close: breakBar.close,
+    low: plan.public.low, laterOppositeTouch: plan.signal.postBreakTouch || null
+  } : null;
+  const breakAuditMessage = breakBar
+    ? ` Break validation: ${plan.signal.type === 'EARLY_DEEP_BREAK' ? 'completed close' : 'completed full range'} at ${new Date(breakBar.time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}; bar high ₹${Number(breakBar.high).toFixed(2)}, close ₹${Number(breakBar.close).toFixed(2)}, Low ₹${plan.public.low.toFixed(2)}.`
+    : '';
+  setState('ENTRY_TRIGGER_SUBMITTED', `SAHI trigger order is pending: buy ${plan.entrySide} when ₹${triggerPrice.toFixed(2)} triggers, with a ₹${limit.toFixed(2)} limit. The planned protective stop is ₹${riskPlan.stop.toFixed(2)} with estimated risk ₹${riskPlan.estimatedRisk.toFixed(2)}, within the remaining shared daily budget ₹${riskBudget.toFixed(2)} and per-trade cap ₹${riskLimit.toFixed(2)}.${breakAuditMessage}`, { lastEvent: { type: 'ENTRY_TRIGGER_SUBMITTED', at: Date.now(), orderIds: ids, trigger: triggerPrice, limit, riskBudget, stop: riskPlan.stop, estimatedRisk: riskPlan.estimatedRisk, riskLimit, breakAudit } });
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
@@ -994,8 +1054,19 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= niftyStrategy.cutoffMinute;
     const reversalInvalidated = reversalClose >= plan.public.low;
-    const reversalTouched = (reversalLtp > 0 && reversalLtp >= plan.public.low) || Boolean(plan.reversalTouchObservedAt);
-    const cancelForReversalSafety = reversalDataMissing || reversalInvalidated || reversalTouched;
+    const signalType = plan.signal?.type;
+    const signalNeedsBreakProof = ['SIGNAL', 'EARLY_DEEP_BREAK', 'BREAK_REENTRY'].includes(signalType);
+    const signalBreakBar = plan.signal?.breakBar;
+    const observedSignalBreak = breakCandleType(signalBreakBar, plan.public.low, 'NIFTY');
+    const expectedSignalBreak = signalType === 'SIGNAL' ? 'FULL_RANGE_BREAK'
+      : signalType === 'EARLY_DEEP_BREAK' ? 'EARLY_DEEP_BREAK' : observedSignalBreak;
+    const signalBarInvalid = signalNeedsBreakProof && (!signalBreakBar || !observedSignalBreak || observedSignalBreak !== expectedSignalBreak
+      || Number(signalBreakBar.time) < paperTrading.istTimestamp(plan.public.date, '09:15:00'));
+    const laterOppositeTouch = signalNeedsBreakProof && (Boolean(plan.signal?.postBreakTouch) || (plan.latestReversalBar
+      && Number(plan.latestReversalBar.time) > Number(signalBreakBar?.time)
+      && Number(plan.latestReversalBar.high) >= plan.public.low));
+    const reversalTouched = (reversalLtp > 0 && reversalLtp >= plan.public.low) || Boolean(plan.reversalTouchObservedAt) || Boolean(laterOppositeTouch);
+    const cancelForReversalSafety = reversalDataMissing || reversalInvalidated || reversalTouched || signalBarInvalid;
     if (plan.reversalCancelAttemptPending && !filled) {
       setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Opposite leg touched Low ₹${plan.public.low.toFixed(2)}; SAHI cancellation was requested. Waiting for the broker order book to confirm the pending entry is cancelled.`);
       return true;
@@ -1030,7 +1101,9 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
         // protection first, then the reversal watcher exits this position.
       } else if (cancelForReversalSafety) {
         resumeAfterInvalidatedSignal(reversalTouched
-          ? `The opposite-leg quote touched Low ₹${plan.public.low.toFixed(2)}; SAHI confirmed the pending entry was cancelled.`
+          ? `The opposite leg touched or crossed Low ₹${plan.public.low.toFixed(2)}; SAHI confirmed the pending entry was cancelled.`
+          : signalBarInvalid
+            ? 'The pending entry did not have a verifiable completed breakout candle matching the strategy rules. SAHI confirmed cancellation.'
           : reversalInvalidated
             ? `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. SAHI confirmed the pending entry was cancelled.`
             : 'The latest completed opposite-leg candle could not be verified, so SAHI confirmed the pending entry was cancelled for risk control.',
@@ -1052,7 +1125,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     }
     if (filled === 0) {
       const brokerOrder = plan.entryOrderSnapshot;
-      setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} ${brokerOrder?.orderType || 'SL-LMT'} is ${brokerOrder?.status || 'pending'}${brokerOrder?.triggerPrice != null ? ` at trigger ₹${brokerOrder.triggerPrice.toFixed(2)}` : ''}${brokerOrder?.limitPrice != null ? ` with limit ₹${brokerOrder.limitPrice.toFixed(2)}` : ''}; ${brokerOrder?.filledQty || 0}/${brokerOrder?.qty || plan.qty} filled; current premium ₹${ltp.toFixed(2)}. The app is tracking SAHI's current order values.`);
+      setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} ${brokerOrder?.orderType || 'SL-LMT'} is ${brokerOrder?.status || 'pending'}${brokerOrder?.triggerPrice != null ? ` at trigger ₹${brokerOrder.triggerPrice.toFixed(2)}` : ''}${brokerOrder?.limitPrice != null ? ` with limit ₹${brokerOrder.limitPrice.toFixed(2)}` : ''}; ${brokerOrder?.filledQty || 0}/${brokerOrder?.qty || plan.qty} filled; entry premium ₹${ltp.toFixed(2)}, opposite ${plan.signal?.breakSide || 'leg'} ₹${reversalLtp.toFixed(2)} vs Low ₹${plan.public.low.toFixed(2)}. The app is tracking SAHI's current order values.`);
       return true;
     }
   }
@@ -1506,10 +1579,16 @@ async function tick() {
     ]);
     markReadRecovery();
     plan.lastOrderSnapshot = orders;
+    const sessionBars = candles => bars(candles).filter(bar => bar.time >= from);
     if (plan.reversalInstrumentId) {
       const reversalCandles = plan.reversalInstrumentId === plan.pair.ce.id ? ce : pe;
-      const latestReversalBar = closedBars(reversalCandles).at(-1);
+      const sessionReversalClosedBars = closedBars(reversalCandles).filter(bar => bar.time >= from);
+      const latestReversalBar = sessionReversalClosedBars.at(-1);
       if (latestReversalBar) plan.latestReversalBar = latestReversalBar;
+      if (plan.signal?.breakBar && !plan.signal.postBreakTouch) {
+        const postBreakTouch = sessionReversalClosedBars.find(bar => Number(bar.time) > Number(plan.signal.breakBar.time) && Number(bar.high) >= plan.public.low);
+        if (postBreakTouch) plan.signal.postBreakTouch = breakBarSnapshot(postBreakTouch);
+      }
     }
     if (plan.recoveredPosition) {
       const position = (await sahi.positions()).find(item => String(item.symbol || '').toUpperCase() === plan.entrySymbol.toUpperCase() && Number(item.net_qty || 0) > 0);
@@ -1543,18 +1622,21 @@ async function tick() {
       plan.reversalTouchObservedAt = 0;
       plan.reversalCancelAttemptPending = false;
       const breakInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-      const breakClosedBar = closedBars(breakSide === 'CE' ? ce : pe).at(-1);
+      const breakClosedBar = closedBars(breakSide === 'CE' ? ce : pe).filter(bar => bar.time >= from).at(-1);
       const breakLtp = paiseToRupees(Number(quoteData[String(breakInstrumentId)]?.last_trade_price || 0));
       if (!breakClosedBar || !(breakLtp > 0)) {
         setState('BREAK_REENTRY_WAIT', 'The previous breakout is awaiting a fresh completed candle and quote. No order sent; retrying the signal check on the next market-data poll.');
         return;
       }
-      if (breakClosedBar.close >= plan.public.low) {
+      const breakType = breakCandleType(breakClosedBar, plan.public.low, 'NIFTY');
+      if (!breakType || breakLtp >= plan.public.low) {
         plan.pendingBreakReentry = false;
         plan.lastBreakSide = null;
         plan.freshSignalResetSeen = false;
         plan.processedCandle = latestClosedCandleCursor();
-        setState('WAITING_FOR_FRESH_SIGNAL', `The latest completed ${breakSide} candle closed at ₹${breakClosedBar.close.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. That breakout is invalid; waiting for a reset and fresh break.`);
+        setState('WAITING_FOR_FRESH_SIGNAL', !breakType
+          ? `The latest completed ${breakSide} candle no longer meets the breakout rule: normal breaks require the full range below Low ₹${plan.public.low.toFixed(2)}; early breaks require a close at least ₹${niftyStrategy.deepBreak.toFixed(2)} below Low. Waiting for a reset and fresh break.`
+          : `The live ${breakSide} quote ₹${breakLtp.toFixed(2)} recovered to Low ₹${plan.public.low.toFixed(2)}. That breakout is invalid; waiting for a reset and fresh break.`);
         return;
       }
       const entryQuote = quoteData[String(plan.entryInstrumentId)];
@@ -1563,8 +1645,8 @@ async function tick() {
         setState('WAITING_FOR_BREAK_REENTRY', `The original ${breakSide} signal remains valid below Low ₹${plan.public.low.toFixed(2)}. Waiting for ${plan.entrySide} to reach High ₹${plan.public.high.toFixed(2)}; current quote ₹${entryLtp.toFixed(2)}.`);
         return;
       }
-      const entryCandlesByTime = new Map(bars(plan.entrySide === 'CE' ? ce : pe).map(bar => [bar.time, bar]));
-      const oppositeCandlesByTime = new Map(bars(plan.reversalInstrumentId === plan.pair.ce.id ? ce : pe).map(bar => [bar.time, bar]));
+      const entryCandlesByTime = new Map(sessionBars(plan.entrySide === 'CE' ? ce : pe).map(bar => [bar.time, bar]));
+      const oppositeCandlesByTime = new Map(sessionBars(plan.reversalInstrumentId === plan.pair.ce.id ? ce : pe).map(bar => [bar.time, bar]));
       const commonCompletedTimes = [...entryCandlesByTime.keys()].filter(time => oppositeCandlesByTime.has(time) && time + 5 * 60_000 <= Date.now()).sort((a, b) => a - b);
       const entryCandleSeries = commonCompletedTimes.map(time => entryCandlesByTime.get(time));
       const oppositeCandleSeries = commonCompletedTimes.map(time => oppositeCandlesByTime.get(time));
@@ -1575,7 +1657,8 @@ async function tick() {
         setState('WAITING_FOR_BREAK_REENTRY', `The breakout remains active and the live quote reached High, but the latest completed candle has not passed the shared continuation filters. ${entryConfirmation.reason} Waiting for the next qualifying candle; no order sent.`);
         return;
       }
-      plan.signal = { type: 'BREAK_REENTRY', time: Date.now(), breakSide, entrySide: plan.entrySide };
+      plan.signal = { type: 'BREAK_REENTRY', time: Date.now(), breakSide, entrySide: plan.entrySide, breakBar: breakBarSnapshot(breakClosedBar) };
+      plan.latestReversalBar = breakClosedBar;
       plan.currentStop = entryConfirmation.stop;
       plan.entryTrigger = plan.public.high;
       plan.nextTargetIndex = plan.public.targets.findIndex(target => target > entryLtp + niftyStrategy.entryOffset);
@@ -1585,8 +1668,8 @@ async function tick() {
       return;
     }
     if (plan.awaitingContinuation) {
-      const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
-      const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
+      const ceBars = new Map(sessionBars(ce).map(bar => [bar.time, bar]));
+      const peBars = new Map(sessionBars(pe).map(bar => [bar.time, bar]));
       const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
       const alignedCompletedTimes = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now()).sort((a, b) => a - b);
       const entryBars = alignedCompletedTimes.map(time => (plan.entrySide === 'CE' ? ceBars : peBars).get(time));
@@ -1640,15 +1723,17 @@ async function tick() {
       }
       return;
     }
-    const ceBars = new Map(bars(ce).map(bar => [bar.time, bar]));
-    const peBars = new Map(bars(pe).map(bar => [bar.time, bar]));
+    const ceBars = new Map(sessionBars(ce).map(bar => [bar.time, bar]));
+    const peBars = new Map(sessionBars(pe).map(bar => [bar.time, bar]));
     const times = [...ceBars.keys()].filter(time => peBars.has(time) && time + 5 * 60_000 <= Date.now() && time > plan.processedCandle).sort((a, b) => a - b);
     for (const time of times) {
       const ceBar = ceBars.get(time); const peBar = peBars.get(time);
-      const ceDeepBreak = ceBar.volume > 0 && ceBar.close <= plan.public.low - niftyStrategy.deepBreak;
-      const peDeepBreak = peBar.volume > 0 && peBar.close <= plan.public.low - niftyStrategy.deepBreak;
-      const ceBreak = ceBar.volume > 0 && ceBar.high < plan.public.low;
-      const peBreak = peBar.volume > 0 && peBar.high < plan.public.low;
+      const ceBreakType = breakCandleType(ceBar, plan.public.low, 'NIFTY');
+      const peBreakType = breakCandleType(peBar, plan.public.low, 'NIFTY');
+      const ceDeepBreak = ceBreakType === 'EARLY_DEEP_BREAK';
+      const peDeepBreak = peBreakType === 'EARLY_DEEP_BREAK';
+      const ceBreak = ceBreakType === 'FULL_RANGE_BREAK';
+      const peBreak = peBreakType === 'FULL_RANGE_BREAK';
       const ceSignal = ceDeepBreak || ceBreak;
       const peSignal = peDeepBreak || peBreak;
       plan.processedCandle = time;
@@ -1670,13 +1755,20 @@ async function tick() {
         plan.reversalCancelAttemptPending = false;
         const earlyDeepBreak = ceDeepBreak || peDeepBreak;
         plan.lastBreakSide = breakSide;
-        plan.signal = { time, breakSide, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK' : 'SIGNAL' };
+        const signalBar = breakSide === 'CE' ? ceBar : peBar;
+        plan.signal = { time, breakSide, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK' : 'SIGNAL', breakBar: breakBarSnapshot(signalBar) };
         plan.entrySide = breakSide === 'CE' ? 'PE' : 'CE';
         plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
-        plan.latestReversalBar = closedBars(breakSide === 'CE' ? ce : pe).at(-1) || (breakSide === 'CE' ? ceBar : peBar);
-        setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak ? `${breakSide} completed 5-minute candle closed at ₹${(ceDeepBreak ? ceBar.close : peBar.close).toFixed(2)}, at least ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)}. Watching opposite ${plan.entrySide}; the quote must still pass High, risk, target-room and broker checks before any order is sent.` : `${breakSide} completed 5-minute candle had its entire range below Low. Watching opposite ${plan.entrySide} for the entry trigger.`, { lastEvent: { type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide } });
+        const reversalSessionBars = sessionBars(breakSide === 'CE' ? ce : pe);
+        const postBreakTouch = reversalSessionBars.find(bar => bar.time > time && bar.time + 5 * 60_000 <= Date.now() && bar.high >= plan.public.low);
+        if (postBreakTouch) plan.signal.postBreakTouch = breakBarSnapshot(postBreakTouch);
+        plan.latestReversalBar = closedBars(breakSide === 'CE' ? ce : pe).filter(bar => bar.time >= from).at(-1) || signalBar;
+        setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak
+          ? `${breakSide} completed 5-minute candle closed at ₹${signalBar.close.toFixed(2)}, at least ₹${niftyStrategy.deepBreak} below Low ₹${plan.public.low.toFixed(2)} (bar high ₹${signalBar.high.toFixed(2)}). Watching opposite ${plan.entrySide}; the quote must still pass High, risk, target-room and broker checks before any order is sent.`
+          : `${breakSide} completed 5-minute candle full range qualified below Low ₹${plan.public.low.toFixed(2)} (high ₹${signalBar.high.toFixed(2)}, close ₹${signalBar.close.toFixed(2)}). Watching opposite ${plan.entrySide} for the entry trigger.`,
+        { lastEvent: { type: earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL', at: time + 5 * 60_000, breakSide, entrySide: plan.entrySide, low: plan.public.low, signalBar: breakBarSnapshot(signalBar) } });
         break;
       }
       if (ceSignal || peSignal) {

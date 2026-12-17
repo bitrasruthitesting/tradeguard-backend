@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const tradeRisk = require('./tradeRisk');
 const mongoStore = require('./mongoStore');
 const continuationRules = require('./continuationRules');
-const { strategyProfile } = require('./strategyProfile');
+const { strategyProfile, breakCandleType } = require('./strategyProfile');
 const niftyEarlyExit = require('./niftyEarlyExit');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
@@ -112,10 +112,12 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     const t = times[i];
     if (!mayConfirmEntry(t)) break;
     const ceBar = ce.get(t); const peBar = pe.get(t);
-    const ceDeepBreak = ceBar.volume > 0 && ceBar.close <= levels.low - deepThreshold;
-    const peDeepBreak = peBar.volume > 0 && peBar.close <= levels.low - deepThreshold;
-    const ceBreak = ceBar.volume > 0 && ceBar.high < levels.low;
-    const peBreak = peBar.volume > 0 && peBar.high < levels.low;
+    const ceBreakType = breakCandleType(ceBar, levels.low, levels.underlying);
+    const peBreakType = breakCandleType(peBar, levels.low, levels.underlying);
+    const ceDeepBreak = ceBreakType === 'EARLY_DEEP_BREAK';
+    const peDeepBreak = peBreakType === 'EARLY_DEEP_BREAK';
+    const ceBreak = ceBreakType === 'FULL_RANGE_BREAK';
+    const peBreak = peBreakType === 'FULL_RANGE_BREAK';
     if ((ceDeepBreak || ceBreak) && (peDeepBreak || peBreak)) {
       result.status = 'AMBIGUOUS_SIGNAL';
       const bothDeep = ceDeepBreak && peDeepBreak;
@@ -163,7 +165,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.close >= levels.low) { invalidationIndex = i; break; }
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
       entryIndex = i;
@@ -174,7 +176,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (invalidationIndex >= 0) {
       result.status = 'SIGNAL_INVALIDATED';
-      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg's completed candle closed at or above Low ₹${levels.low.toFixed(2)} before the entry trigger. Intrabar wicks alone do not invalidate the setup.` });
+      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg touched or crossed Low ₹${levels.low.toFixed(2)} before the entry trigger; the pending-entry setup was invalidated.` });
       return result;
     }
     if (entryPrice == null) {
@@ -202,8 +204,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     for (let i = fromIndex; i < times.length; i += 1) {
       if (!mayConfirmEntry(times[i])) break;
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.close >= levels.low) {
-        continuationSearchReason = `The opposite leg's completed candle closed at or above Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
+        continuationSearchReason = `The opposite leg touched or crossed Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
         return null;
       }
       const bar = entrySeries.get(times[i]);
@@ -240,8 +242,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       const breakBar = reversalSeries.get(timestamp);
       const entryBar = entrySeries.get(timestamp);
       if (!breakBar || !entryBar || breakBar.volume <= 0 || entryBar.volume <= 0) continue;
-      if (breakBar.close >= levels.low) {
-        return { candidate: null, signalStillValid: false, reason: 'The original signal leg closed a completed candle at or above Low.' };
+      if (breakBar.high >= levels.low) {
+        return { candidate: null, signalStillValid: false, reason: 'The original signal leg touched or crossed Low.' };
       }
       signalStillValid = true;
       if (entryBar.high < levels.high) continue;
