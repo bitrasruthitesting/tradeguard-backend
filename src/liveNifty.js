@@ -17,6 +17,7 @@ let plan = null;
 let manualTracker = null;
 let busy = false;
 let actionBusy = false;
+let reversalWatchBusy = false;
 let lastBrokerCheckAt = null;
 let latest = { state: 'DISARMED', message: 'No live NIFTY plan is armed.', updatedAt: Date.now() };
 const protectionPreviews = new Map();
@@ -408,7 +409,7 @@ async function recoverExistingPosition(key, previewId, { monitorOwnsLock = false
   plan = {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: recoveredLevels.lots, lotSize: pair.lotSize, qty: planQty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: existingStopId, stopSubmitStarted: true, signal: { type: 'RECOVERED_POSITION', time: Date.now(), breakSide: side === 'CE' ? 'PE' : 'CE', entrySide: side },
-    entrySide: side, entrySymbol: symbol, entryInstrumentId: instrument.id, reversalInstrumentId: reversalInstrument.id, reversalExitTriggered: false, entryPrice: avgPrice,
+    entrySide: side, entrySymbol: symbol, entryInstrumentId: instrument.id, reversalInstrumentId: reversalInstrument.id, reversalExitTriggered: false, reversalTouchObservedAt: 0, reversalCancelAttemptPending: false, entryPrice: avgPrice,
     riskIndices: riskMarket.indices, entryFilledAt: Date.now(), entryReference: levels.high, giftNiftyEntryPrice: null, earlyLossExitTriggered: false, earlyLossExitAttemptPending: false, earlyLossLastReportedCandle: 0,
     entryTrigger: levels.high, currentStop: trigger, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty: planQty, fillQty: qty, processedCandle: latestClosed.time, managedCandle: latestClosed.time - 1, nextTargetIndex: Math.min(targetProgress, levels.targets.length - 1),
@@ -561,7 +562,7 @@ async function arm(input, key) {
   plan = {
     public: { date, expiry: levels.expiry, strike: levels.strike, lots: levels.lots, lotSize: pair.lotSize, qty, high: levels.high, low: levels.low, targets: levels.targets, ce: pair.ce.symbol, pe: pair.pe.symbol, product, tickSize: pair.tickSize },
     pair, entryOrderIds: [], stopOrderId: null, stopSubmitStarted: false, signal: null, lastBreakSide: null, pendingBreakReentry: false,
-    entrySide: null, entrySymbol: null, entryInstrumentId: null, reversalInstrumentId: null, reversalExitTriggered: false, entryPrice: null,
+    entrySide: null, entrySymbol: null, entryInstrumentId: null, reversalInstrumentId: null, reversalExitTriggered: false, reversalTouchObservedAt: 0, reversalCancelAttemptPending: false, entryPrice: null,
     riskIndices: riskMarket.indices, entryFilledAt: null, entryReference: levels.high, giftNiftyEntryPrice: null, earlyLossExitTriggered: false, earlyLossExitAttemptPending: false, earlyLossLastReportedCandle: 0,
     entryTrigger: levels.high, currentStop: levels.low, awaitingContinuation: false, continuationMinTargetIndex: 0, continuationEntries: 0, lastContinuationCloseTargetIndex: -1, noMoreEntries: false,
     qty, fillQty: 0, processedCandle: 0, managedCandle: 0, nextTargetIndex: 0,
@@ -695,6 +696,7 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     plan.currentStop = plan.public.low; plan.entryTrigger = plan.public.high; plan.nextTargetIndex = 0;
     plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null; plan.structureTrailTriggered = false;
     plan.pendingReentry = null; plan.reentryTargetIndex = null; plan.reversalExitTriggered = false;
+    plan.reversalTouchObservedAt = 0; plan.reversalCancelAttemptPending = false;
     plan.freshSignalResetSeen = false; plan.postStopResetPending = true;
     plan.processedCandle = Date.now(); plan.managedCandle = plan.processedCandle;
     setState('WAITING_FOR_FRESH_SIGNAL', `${reason}; the opposite leg recovered to Low and invalidated the previous breakout. Waiting for a completed reset candle and a new signal; fresh entries remain subject to all existing risk and broker checks.`);
@@ -780,7 +782,7 @@ function queueSameSignalReentry(reason) {
   plan.pendingReentry = null; plan.reentryTargetIndex = null; plan.exitPending = false;
   plan.breakevenArmed = false; plan.t2ConfirmedAt = null; plan.trailingStop = null;
   plan.structureTrailTriggered = false; plan.trailingExitAttempted = false; plan.finalExitAttempted = false;
-  plan.reversalExitTriggered = false; plan.freshSignalResetSeen = false;
+  plan.reversalExitTriggered = false; plan.reversalTouchObservedAt = 0; plan.reversalCancelAttemptPending = false; plan.freshSignalResetSeen = false;
   setState('WAITING_FOR_BREAK_REENTRY', `${reason}; the original ${breakSide} breakout remains eligible for another entry while that option stays below Low ₹${plan.public.low.toFixed(2)}. Waiting for ${entrySide} to reach High ₹${plan.public.high.toFixed(2)}; every re-entry repeats the stop, per-trade risk, shared daily-risk, and broker checks.`);
   return true;
 }
@@ -822,6 +824,36 @@ function skipEntryForTradeRisk(entryPrice) {
   setState(event.type, message, { lastEvent: event });
 }
 
+function resumeAfterInvalidatedSignal(reason, event = {}) {
+  if (!plan) return;
+  plan.noMoreEntries = false;
+  plan.entryOrderIds = [];
+  plan.pendingEntryTrigger = null;
+  plan.pendingEntryLimit = null;
+  plan.entrySide = null;
+  plan.entrySymbol = null;
+  plan.entryInstrumentId = null;
+  plan.reversalInstrumentId = null;
+  plan.reversalExitTriggered = false;
+  plan.reversalTouchObservedAt = 0;
+  plan.reversalCancelAttemptPending = false;
+  plan.signal = null;
+  plan.lastBreakSide = null;
+  plan.pendingBreakReentry = false;
+  plan.awaitingContinuation = false;
+  plan.freshSignalResetSeen = false;
+  plan.postStopResetPending = true;
+  // Ignore the candle currently forming. A fresh completed reset candle and
+  // then the usual one-sided break are required before another entry.
+  plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, Date.now());
+  setState('WAITING_FOR_FRESH_SIGNAL', `${reason} Monitoring continues. The current setup is closed; waiting for a completed reset candle and a new valid break before another entry.`, {
+    lastEvent: { type: 'SIGNAL_INVALIDATED_WAITING_RESET', at: Date.now(), ...event }
+  });
+  // Reconcile and refresh the strategy state promptly after releasing the
+  // current tick; normal polling remains in place for subsequent updates.
+  setTimeout(() => tick().catch(error => console.error(`NIFTY fresh-signal refresh failed: ${error.message}`)), 1000);
+}
+
 async function placeEntry(quote, reversalQuote, orders = []) {
   if (niftyMinuteOfDay() >= niftyStrategy.cutoffMinute) {
     plan.noMoreEntries = true;
@@ -837,13 +869,16 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     return;
   }
   const reversalClose = Number(plan.latestReversalBar?.close);
-  if (plan.reversalInstrumentId && !Number.isFinite(reversalClose)) {
+  const reversalLtp = paiseToRupees(Number(reversalQuote?.last_trade_price || 0));
+  if (plan.reversalInstrumentId && !Number.isFinite(reversalClose) && !(reversalLtp > 0)) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the latest completed opposite-leg candle before entry. No trigger order was submitted.');
     return;
   }
-  if (plan.reversalInstrumentId && reversalClose >= plan.public.low) {
-    plan.noMoreEntries = true;
-    setState('SIGNAL_INVALIDATED', `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. The signal is invalidated; an intrabar quote or wick alone does not invalidate it. No order was placed.`);
+  if (plan.reversalInstrumentId && (reversalClose >= plan.public.low || (reversalLtp > 0 && reversalLtp >= plan.public.low))) {
+    resumeAfterInvalidatedSignal(reversalLtp >= plan.public.low
+      ? `The live opposite-leg quote touched Low ₹${plan.public.low.toFixed(2)} (current ₹${reversalLtp.toFixed(2)}) before submission; no order was placed.`
+      : `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}; no order was placed.`,
+    { low: plan.public.low, quote: reversalLtp || null, close: Number.isFinite(reversalClose) ? reversalClose : null });
     return;
   }
   const ltp = paiseToRupees(ltpPaise);
@@ -933,7 +968,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
 }
 
 async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
-  const entry = await findEntryOrder(orders);
+  let entry = await findEntryOrder(orders);
   if (!entry) { setState('ENTRY_RECONCILIATION', 'Entry order is not visible in the latest SAHI order book. No duplicate order will be sent; check SAHI directly.'); return false; }
   updateTrackedEntryOrder(entry);
   let filled = Math.max(0, Number(entry.filled_qty || 0));
@@ -953,23 +988,36 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   }
   if (filled === 0 && activeOrder(entry)) {
     const ltp = paiseToRupees(Number(quote?.last_trade_price || 0));
+    const reversalLtp = paiseToRupees(Number(reversalQuote?.last_trade_price || 0));
     const reversalClose = Number(plan.latestReversalBar?.close);
     const reversalDataMissing = !Number.isFinite(reversalClose);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= niftyStrategy.cutoffMinute;
     const reversalInvalidated = reversalClose >= plan.public.low;
-    const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
+    const reversalTouched = (reversalLtp > 0 && reversalLtp >= plan.public.low) || Boolean(plan.reversalTouchObservedAt);
+    const cancelForReversalSafety = reversalDataMissing || reversalInvalidated || reversalTouched;
+    if (plan.reversalCancelAttemptPending && !filled) {
+      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Opposite leg touched Low ₹${plan.public.low.toFixed(2)}; SAHI cancellation was requested. Waiting for the broker order book to confirm the pending entry is cancelled.`);
+      return true;
+    }
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
       try {
         await sahi.cancelOrder(entry.order_id);
         const afterCancel = await sahi.orders();
         const cancelledEntry = afterCancel.find(order => String(order.order_id) === String(entry.order_id));
         if (!cancelledEntry || activeOrder(cancelledEntry)) throw new Error('SAHI did not confirm cancellation of the pending trigger order.');
-        if (Number(cancelledEntry.filled_qty || 0) > 0) {
+        if (Number(cancelledEntry.filled_qty || 0) > 0 && !reversalTouched) {
           setState('ENTRY_RECONCILIATION', 'The trigger order filled during cancellation. Reconcile the fill in SAHI before proceeding.');
           guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY trigger filled during cancellation', message: 'The broker reports a fill while the app was cancelling a pending trigger.', action: 'Check the NIFTY position and protective stop in SAHI immediately.' });
           plan.paused = true;
           return false;
+        }
+        if (Number(cancelledEntry.filled_qty || 0) > 0) {
+          entry = cancelledEntry;
+          filled = Number(cancelledEntry.filled_qty || 0);
+          plan.reversalTouchObservedAt ||= Date.now();
+          plan.reversalCancelAttemptPending = false;
+          updateTrackedEntryOrder(cancelledEntry);
         }
       } catch (error) {
         plan.paused = true;
@@ -977,28 +1025,39 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
         guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY trigger order needs review', message: error.message, action: 'Check the NIFTY trigger order in SAHI immediately.' });
         return false;
       }
-      plan.entryOrderIds = [];
-      if (cancelForReversalSafety) {
-        plan.noMoreEntries = true;
-        setState('SIGNAL_INVALIDATED', reversalInvalidated ? `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. Pending entry cancelled; no retry will be sent.` : 'Could not verify the latest completed opposite-leg candle. Pending entry cancelled for risk control; no retry will be sent.');
+      if (filled > 0) {
+        // The trigger filled while its remainder was being cancelled. Install
+        // protection first, then the reversal watcher exits this position.
+      } else if (cancelForReversalSafety) {
+        resumeAfterInvalidatedSignal(reversalTouched
+          ? `The opposite-leg quote touched Low ₹${plan.public.low.toFixed(2)}; SAHI confirmed the pending entry was cancelled.`
+          : reversalInvalidated
+            ? `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}. SAHI confirmed the pending entry was cancelled.`
+            : 'The latest completed opposite-leg candle could not be verified, so SAHI confirmed the pending entry was cancelled for risk control.',
+        { low: plan.public.low, close: Number.isFinite(reversalClose) ? reversalClose : null });
       } else if (atCloseCutoff) {
+        plan.entryOrderIds = [];
         plan.noMoreEntries = true;
         plan.awaitingContinuation = false;
         plan.pendingBreakReentry = false;
         setState('ENTRY_CUTOFF', 'NIFTY pending entry was cancelled at the 3:25 pm IST order cutoff. No new entry will be sent; existing position protection and exits remain active.');
       } else {
+        plan.entryOrderIds = [];
         plan.awaitingContinuation = true;
         plan.continuationMinTargetIndex = Math.max(plan.continuationMinTargetIndex, plan.nextTargetIndex);
         plan.processedCandle = Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000);
         setState('WAITING_FOR_CONTINUATION', `NIFTY premium reached the next target before the entry trigger filled. Pending order cancelled; waiting for a fresh completed candle.`);
       }
-      return false;
+      if (filled === 0) return false;
     }
-    const brokerOrder = plan.entryOrderSnapshot;
-    setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} ${brokerOrder?.orderType || 'SL-LMT'} is ${brokerOrder?.status || 'pending'}${brokerOrder?.triggerPrice != null ? ` at trigger ₹${brokerOrder.triggerPrice.toFixed(2)}` : ''}${brokerOrder?.limitPrice != null ? ` with limit ₹${brokerOrder.limitPrice.toFixed(2)}` : ''}; ${brokerOrder?.filledQty || 0}/${brokerOrder?.qty || plan.qty} filled; current premium ₹${ltp.toFixed(2)}. The app is tracking SAHI's current order values.`);
-    return true;
+    if (filled === 0) {
+      const brokerOrder = plan.entryOrderSnapshot;
+      setState('ENTRY_TRIGGER_PENDING', `SAHI broker-held NIFTY ${plan.entrySide} ${brokerOrder?.orderType || 'SL-LMT'} is ${brokerOrder?.status || 'pending'}${brokerOrder?.triggerPrice != null ? ` at trigger ₹${brokerOrder.triggerPrice.toFixed(2)}` : ''}${brokerOrder?.limitPrice != null ? ` with limit ₹${brokerOrder.limitPrice.toFixed(2)}` : ''}; ${brokerOrder?.filledQty || 0}/${brokerOrder?.qty || plan.qty} filled; current premium ₹${ltp.toFixed(2)}. The app is tracking SAHI's current order values.`);
+      return true;
+    }
   }
   if (filled > 0 && !plan.stopSubmitStarted) {
+    plan.reversalCancelAttemptPending = false;
     plan.fillQty = filled;
     plan.entryPrice = paiseToRupees(Number(entry.avg_price || entry.price || 0));
     plan.entryFilledAt = Date.now();
@@ -1049,6 +1108,10 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     }
   }
   if (['REJECTED', 'CANCELLED'].includes(normalizeStatus(entry)) && filled === 0) {
+    if (plan.reversalCancelAttemptPending || plan.reversalTouchObservedAt) {
+      resumeAfterInvalidatedSignal(`The opposite leg touched Low ₹${plan.public.low.toFixed(2)}. SAHI confirmed the pending entry was cancelled.`, { low: plan.public.low });
+      return false;
+    }
     setState('ENTRY_NOT_FILLED', `SAHI trigger order ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. No automatic retry.`);
     plan.noMoreEntries = true;
     return false;
@@ -1254,11 +1317,65 @@ async function manageCompletedBars(candles, orders) {
 async function checkOppositeLegReversal(quote, orders) {
   if (plan.reversalExitTriggered || !plan.reversalInstrumentId) return false;
   const ltpPaise = Number(quote?.last_trade_price || 0);
-  if (!(ltpPaise > 0) || paiseToRupees(ltpPaise) < plan.public.low) return false;
+  const livePrice = paiseToRupees(ltpPaise);
+  if (!plan.reversalTouchObservedAt && (!(ltpPaise > 0) || livePrice < plan.public.low)) return false;
   plan.reversalExitTriggered = true;
-  setState('REVERSAL_EXIT_TRIGGERED', `The opposite signal leg recovered to the Low level ₹${plan.public.low.toFixed(2)}. Exiting the open ${plan.entrySide} position with a limit order now.`);
-  await closePosition('Opposite-leg reversal reached the Low level', orders);
+  setState('REVERSAL_EXIT_TRIGGERED', `The opposite leg touched Low ₹${plan.public.low.toFixed(2)}${livePrice > 0 ? ` (quote ₹${livePrice.toFixed(2)})` : ''}. Requesting an exit for the open ${plan.entrySide} position now; the protective stop stays in place until SAHI confirms it is cancelled.`);
+  try {
+    await closePosition('Opposite-leg reversal reached the Low level', orders);
+  } catch (error) {
+    plan.paused = true;
+    setState('REVERSAL_EXIT_RECONCILIATION', `The opposite leg touched Low ₹${plan.public.low.toFixed(2)}, but the safe exit could not be completed: ${error.message}. The app paused; check the open position and protective stop in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY reversal exit needs attention', message: `Opposite leg touched Low ₹${plan.public.low.toFixed(2)}, but the app could not complete its protected exit: ${error.message}`, action: 'Check the live NIFTY position and active protective stop in SAHI immediately.' });
+  }
   return true;
+}
+
+// Poll only the opposite option quote at SAHI's quote pacing interval while an
+// entry order or managed position is active. The normal strategy/account poll
+// remains slower; a touch can therefore cancel a pending entry promptly without
+// multiplying orders/positions/candle reads.
+async function watchOppositeLegTouch() {
+  const current = plan;
+  if (reversalWatchBusy || !current || current.paused || current.exitPending
+      || !current.reversalInstrumentId || current.reversalExitTriggered) return;
+  const hasPendingEntry = Array.isArray(current.entryOrderIds) && current.entryOrderIds.length > 0 && !(Number(current.fillQty) > 0);
+  // Do not race stop submission on the first fill. Once a confirmed stop ID
+  // exists, an opposite-leg touch may use the protected exit path immediately.
+  const hasOpenPosition = Number(current.fillQty) > 0 && Boolean(current.stopOrderId) && current.stopSubmitStarted === true;
+  if (!hasPendingEntry && !hasOpenPosition) return;
+  if (current.reversalCancelAttemptPending) return;
+  reversalWatchBusy = true;
+  try {
+    const quotes = await sahi.quotes([current.reversalInstrumentId]);
+    if (plan !== current) return;
+    const quote = quotes[String(current.reversalInstrumentId)];
+    const livePrice = paiseToRupees(Number(quote?.last_trade_price || 0));
+    if (!(livePrice > 0) || livePrice < current.public.low) return;
+    current.reversalTouchObservedAt ||= Date.now();
+    if (hasOpenPosition) {
+      await checkOppositeLegReversal(quote, current.lastOrderSnapshot || []);
+      return;
+    }
+
+    current.reversalCancelAttemptPending = true;
+    setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Live opposite-leg quote ₹${livePrice.toFixed(2)} touched Low ₹${current.public.low.toFixed(2)}. Sending SAHI cancellation for the pending ${current.entrySide} entry immediately.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_REQUESTED', at: Date.now(), price: livePrice, low: current.public.low, orderIds: current.entryOrderIds } });
+    try {
+      await Promise.all(current.entryOrderIds.map(orderId => sahi.cancelOrder(orderId)));
+      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `SAHI cancellation request was sent after the opposite leg touched Low ₹${current.public.low.toFixed(2)}. Waiting for the order-book confirmation; any fill during cancellation will be protected and exited.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_SENT', at: Date.now(), price: livePrice, low: current.public.low, orderIds: current.entryOrderIds } });
+      if (!busy && !actionBusy) await tick();
+    } catch (error) {
+      current.paused = true;
+      setState('ENTRY_RECONCILIATION', `The opposite leg touched Low ₹${current.public.low.toFixed(2)}, but SAHI did not confirm the pending-entry cancellation request: ${error.message}. Check the order in SAHI immediately.`);
+      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY entry cancellation needs attention', message: `Opposite leg touched Low ₹${current.public.low.toFixed(2)}, but cancellation failed or was ambiguous: ${error.message}`, action: 'Check the pending NIFTY entry and any fill directly in SAHI immediately.' });
+    }
+  } catch (error) {
+    // The regular monitor reports SAHI read errors. Avoid repeatedly replacing
+    // that status with a quote-watcher error while honoring SAHI backoff.
+    if (Number(error.status) !== 429) console.error(`NIFTY opposite-leg quote watcher failed: ${error.message}`);
+  } finally {
+    reversalWatchBusy = false;
+  }
 }
 
 async function checkEarlyLossGuard(heldCandles, orders) {
@@ -1388,6 +1505,7 @@ async function tick() {
       sahi.orders()
     ]);
     markReadRecovery();
+    plan.lastOrderSnapshot = orders;
     if (plan.reversalInstrumentId) {
       const reversalCandles = plan.reversalInstrumentId === plan.pair.ce.id ? ce : pe;
       const latestReversalBar = closedBars(reversalCandles).at(-1);
@@ -1422,6 +1540,8 @@ async function tick() {
       plan.entrySymbol = plan.entrySide === 'CE' ? plan.pair.ce.symbol : plan.pair.pe.symbol;
       plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
       plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
+      plan.reversalTouchObservedAt = 0;
+      plan.reversalCancelAttemptPending = false;
       const breakInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
       const breakClosedBar = closedBars(breakSide === 'CE' ? ce : pe).at(-1);
       const breakLtp = paiseToRupees(Number(quoteData[String(breakInstrumentId)]?.last_trade_price || 0));
@@ -1546,6 +1666,8 @@ async function tick() {
       if ((ceSignal || peSignal) && hadReset) {
         plan.freshSignalResetSeen = false;
         const breakSide = ceSignal ? 'CE' : 'PE';
+        plan.reversalTouchObservedAt = 0;
+        plan.reversalCancelAttemptPending = false;
         const earlyDeepBreak = ceDeepBreak || peDeepBreak;
         plan.lastBreakSide = breakSide;
         plan.signal = { time, breakSide, type: earlyDeepBreak ? 'EARLY_DEEP_BREAK' : 'SIGNAL' };
@@ -1582,6 +1704,11 @@ async function tick() {
 if (process.env.SAHI_POLLING_ENABLED === 'true') {
   setTimeout(tick, 7000);
   setInterval(tick, Math.max(30000, Number(process.env.LIVE_MONITOR_INTERVAL_MS || 30000)));
+  // SAHI quote pacing enforces a minimum 4-second gap; keep this independent
+  // watcher limited to the opposite leg while an entry/position is exposed.
+  setInterval(() => {
+    watchOppositeLegTouch().catch(error => console.error(`NIFTY opposite-leg watcher failed: ${error.message}`));
+  }, Math.max(4000, Number(process.env.SAHI_REVERSAL_WATCH_INTERVAL_MS || 4000)));
 }
 
 // A plan may be read across several broker awaits. Serialize API actions with
