@@ -140,7 +140,10 @@ async function pollManualOrderTracker() {
 }
 
 function setState(state, message, details = {}) {
-  const updatedAt = latest.state === state && latest.message === message ? latest.updatedAt : Date.now();
+  const sameStatus = latest.state === state && latest.message === message;
+  const eventAt = Number(details.lastEvent?.at);
+  const isNewCandleEvent = Number.isFinite(eventAt) && eventAt > Number(latest.lastEvent?.at || 0);
+  const updatedAt = sameStatus && !isNewCandleEvent ? latest.updatedAt : Date.now();
   latest = { state, message, updatedAt, ...details };
   livePlanHistory.append('NIFTY', state, message, details);
 }

@@ -32,9 +32,12 @@ function append(market, state, message, details = {}) {
   const key = String(market).toUpperCase();
   if (!Array.isArray(history[key])) history[key] = [];
   const previous = history[key].at(-1);
-  if (previous?.state === state && previous?.message === message) return;
+  const eventAt = Number(details.lastEvent?.at);
+  const previousEventAt = Number(previous?.event?.at || previous?.at || 0);
+  if (previous?.state === state && previous?.message === message
+      && (!Number.isFinite(eventAt) || eventAt <= previousEventAt)) return;
   history[key].push({
-    at: Date.now(), state, message,
+    at: Number.isFinite(eventAt) && eventAt > 0 ? eventAt : Date.now(), state, message,
     ...(details.lastEvent ? { event: details.lastEvent } : {})
   });
   history[key] = history[key].slice(-500);
