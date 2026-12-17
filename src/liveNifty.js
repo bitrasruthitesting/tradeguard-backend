@@ -1739,12 +1739,17 @@ async function tick() {
       plan.processedCandle = time;
       const hadReset = plan.freshSignalResetSeen;
       if (!ceSignal && !peSignal) {
+        const earlyLevel = plan.public.low - niftyStrategy.deepBreak;
+        const candleCheck = (label, bar) => `${label} close ₹${Number(bar.close).toFixed(2)} / high ₹${Number(bar.high).toFixed(2)}`;
+        const ceLtp = paiseToRupees(Number(quoteData[String(plan.pair.ce.id)]?.last_trade_price || 0));
+        const peLtp = paiseToRupees(Number(quoteData[String(plan.pair.pe.id)]?.last_trade_price || 0));
+        const checkDetails = `Checked completed 5-minute candles: ${candleCheck('CE', ceBar)}; ${candleCheck('PE', peBar)}. Full-range break requires candle high below Low ₹${plan.public.low.toFixed(2)}; early break requires candle close at or below ₹${earlyLevel.toFixed(2)} (Low − ₹${niftyStrategy.deepBreak}). Current quotes CE ₹${ceLtp.toFixed(2)}, PE ₹${peLtp.toFixed(2)} do not qualify by themselves; the completed candle must pass.`;
         plan.freshSignalResetSeen = true;
         if (plan.postStopResetPending) {
           plan.postStopResetPending = false;
-          setState('WAITING_FOR_FRESH_SIGNAL', `A full completed reset candle after the stop exit was confirmed at ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}. Watching subsequent completed 5-minute candles for a fresh single-leg full-range break; normal entry, stop, and risk checks still apply.`, { lastEvent: { type: 'FRESH_SIGNAL_RESET_CONFIRMED', at: time + 5 * 60_000 } });
+          setState('WAITING_FOR_FRESH_SIGNAL', `A completed reset candle after the stop exit was confirmed at ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}. ${checkDetails} Watching subsequent candles for a fresh one-sided setup; normal entry and risk checks still apply.`, { lastEvent: { type: 'FRESH_SIGNAL_RESET_CONFIRMED', at: time + 5 * 60_000 } });
         } else if (hadReset) {
-          setState('WAITING_FOR_FRESH_SIGNAL', `No fresh full-range break on the completed candle closed ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}. The reset condition remains valid; continuing to monitor subsequent completed candles.`, { lastEvent: { type: 'FRESH_SIGNAL_SCAN', at: time + 5 * 60_000 } });
+          setState('WAITING_FOR_FRESH_SIGNAL', `No qualifying break on the candle closed ${new Date(time + 5 * 60_000).toLocaleTimeString('en-IN', { timeZone: IST })}. ${checkDetails} Reset condition remains valid; watching the next completed candle.`, { lastEvent: { type: 'FRESH_SIGNAL_SCAN', at: time + 5 * 60_000 } });
         }
       }
       if (ceSignal && peSignal) { plan.freshSignalResetSeen = false; setState('AMBIGUOUS_SIGNAL', ceDeepBreak && peDeepBreak ? `Both CE and PE completed candles closed at least ₹${niftyStrategy.deepBreak} below Low. No order sent; waiting for a reset and a one-sided break.` : 'Both CE and PE produced a qualifying break on the same completed candle. No order was sent; waiting for a reset and an unambiguous break.'); continue; }

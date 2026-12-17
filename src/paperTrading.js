@@ -544,8 +544,11 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, marketCan
       if (entryCutoff != null && times[index] + 5 * 60_000 >= entryCutoff) break;
       const ce = ceByTime.get(times[index]);
       const pe = peByTime.get(times[index]);
-      const ceBreak = ce.volume > 0 && (ce.high < levels.low || ce.close <= levels.low - deepThreshold);
-      const peBreak = pe.volume > 0 && (pe.high < levels.low || pe.close <= levels.low - deepThreshold);
+      // Keep every replay path on the same closed-candle definition used live.
+      const ceBreakType = breakCandleType(ce, levels.low, levels.underlying);
+      const peBreakType = breakCandleType(pe, levels.low, levels.underlying);
+      const ceBreak = Boolean(ceBreakType);
+      const peBreak = Boolean(peBreakType);
       if (!ceBreak && !peBreak) {
         resetSeen = true;
         continue;
@@ -626,10 +629,12 @@ function simulateStrategy({ ceCandles, peCandles, levels, instruments, marketCan
     for (const timestamp of eligibleTimes) {
       const ce = ceByTime.get(timestamp);
       const pe = peByTime.get(timestamp);
-      const ceDeep = ce.volume > 0 && ce.close <= levels.low - deepThreshold;
-      const peDeep = pe.volume > 0 && pe.close <= levels.low - deepThreshold;
-      const ceBreak = ce.volume > 0 && (ce.high < levels.low || ceDeep);
-      const peBreak = pe.volume > 0 && (pe.high < levels.low || peDeep);
+      const ceBreakType = breakCandleType(ce, levels.low, levels.underlying);
+      const peBreakType = breakCandleType(pe, levels.low, levels.underlying);
+      const ceDeep = ceBreakType === 'EARLY_DEEP_BREAK';
+      const peDeep = peBreakType === 'EARLY_DEEP_BREAK';
+      const ceBreak = Boolean(ceBreakType);
+      const peBreak = Boolean(peBreakType);
       if (ceBreak) ceBreaks += 1;
       if (peBreak) peBreaks += 1;
       if (ceDeep) ceDeepCloses += 1;
