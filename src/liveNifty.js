@@ -2,8 +2,9 @@ const sahi = require('./sahi');
 const scripMaster = require('./scripMaster');
 const paperTrading = require('./paperTrading');
 const continuationRules = require('./continuationRules');
-const { strategyProfile, breakCandleType } = require('./strategyProfile');
+const { strategyProfile, breakCandleType, oppositeLegRecoveryThreshold } = require('./strategyProfile');
 const niftyStrategy = strategyProfile('NIFTY');
+const niftyOppositeRecovery = low => oppositeLegRecoveryThreshold(low, 'NIFTY');
 const tradeRisk = require('./tradeRisk');
 const guardian = require('./guardian');
 const livePlanHistory = require('./livePlanHistory');
@@ -713,8 +714,8 @@ function finishOrContinueAfterExit(reason, exitAverage) {
     plan.freshSignalResetSeen = false; plan.postStopResetPending = !reentryBreakSide;
     plan.processedCandle = Date.now(); plan.managedCandle = plan.processedCandle;
     setState(reentryBreakSide ? 'WAITING_FOR_LIVE_REENTRY' : 'WAITING_FOR_FRESH_SIGNAL', reentryBreakSide
-      ? `${reason}; watching the original ${reentryBreakSide} leg live. If its quote is below Low ₹${plan.public.low.toFixed(2)}, a fresh CE/PE trigger can be submitted without waiting for another candle close; touch/recovery to Low cancels it. Risk and broker checks still apply.`
-      : `${reason}; the opposite leg recovered to Low and invalidated the previous breakout. Waiting for a completed reset candle and a new signal; fresh entries remain subject to all existing risk and broker checks.`);
+      ? `${reason}; watching the original ${reentryBreakSide} leg live. If its quote is below Low ₹${plan.public.low.toFixed(2)}, a fresh CE/PE trigger can be submitted without waiting for another candle close; recovery to ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} cancels it. Risk and broker checks still apply.`
+      : `${reason}; the opposite leg invalidated the previous breakout. Waiting for a completed reset candle and a new signal; fresh entries remain subject to all existing risk and broker checks.`);
     return;
   }
   if (plan.recoveredPosition) {
@@ -941,9 +942,9 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     }
     const latestBreakSideBar = plan.latestReversalBar;
     if (plan.signal?.postBreakTouch || !latestBreakSideBar || Number(latestBreakSideBar.time) < Number(breakBar.time)
-        || Number(latestBreakSideBar.close) >= plan.public.low
-        || (Number(latestBreakSideBar.time) > Number(breakBar.time) && Number(latestBreakSideBar.high) >= plan.public.low)) {
-      resumeAfterInvalidatedSignal(`Entry blocked: the opposite ${plan.signal.breakSide} leg no longer confirms the break below Low ₹${plan.public.low.toFixed(2)} in the latest completed candle. No broker order was submitted.`, {
+        || Number(latestBreakSideBar.close) >= niftyOppositeRecovery(plan.public.low)
+        || (Number(latestBreakSideBar.time) > Number(breakBar.time) && Number(latestBreakSideBar.high) >= niftyOppositeRecovery(plan.public.low))) {
+      resumeAfterInvalidatedSignal(`Entry blocked: the opposite ${plan.signal.breakSide} leg recovered to the ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} cancellation threshold in the latest completed candle. No broker order was submitted.`, {
         signalType: setupType, signalCandle: breakBar, latestOppositeCandle: breakBarSnapshot(latestBreakSideBar), low: plan.public.low
       });
       return;
@@ -958,10 +959,10 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const liveBreakReentry = setupType === 'LIVE_BREAK_REENTRY';
   if (plan.reversalInstrumentId && (liveBreakReentry
     ? !(reversalLtp > 0 && reversalLtp < plan.public.low)
-    : (reversalClose >= plan.public.low || (reversalLtp > 0 && reversalLtp >= plan.public.low)))) {
-    resumeAfterInvalidatedSignal(reversalLtp >= plan.public.low
-      ? `The live opposite-leg quote touched Low ₹${plan.public.low.toFixed(2)} (current ₹${reversalLtp.toFixed(2)}) before submission; no order was placed.`
-      : `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above Low ₹${plan.public.low.toFixed(2)}; no order was placed.`,
+    : (reversalClose >= niftyOppositeRecovery(plan.public.low) || (reversalLtp > 0 && reversalLtp >= niftyOppositeRecovery(plan.public.low))))) {
+    resumeAfterInvalidatedSignal(reversalLtp >= niftyOppositeRecovery(plan.public.low)
+      ? `The live opposite-leg quote reached the ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} recovery threshold (current ₹${reversalLtp.toFixed(2)}) before submission; no order was placed.`
+      : `The latest completed opposite-leg candle closed at ₹${reversalClose.toFixed(2)}, at or above the ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} recovery threshold; no order was placed.`,
     { low: plan.public.low, quote: reversalLtp || null, close: Number.isFinite(reversalClose) ? reversalClose : null });
     return;
   }
@@ -1040,6 +1041,7 @@ async function placeEntry(quote, reversalQuote, orders = []) {
   const ids = Array.isArray(response.order_ids) ? response.order_ids.map(String) : [];
   if (!ids.length) throw new Error('SAHI did not return an order ID; check the SAHI order book before retrying.');
   plan.entryOrderIds = ids;
+  plan.entryOrderSubmittedAt = Date.now();
   if (breakReentry) plan.pendingBreakReentry = false;
   if (liveBreakReentry) {
     plan.pendingLiveBreakReentry = false;
@@ -1090,8 +1092,10 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const reversalDataMissing = !Number.isFinite(reversalClose);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= niftyStrategy.cutoffMinute;
-    const reversalInvalidated = reversalClose >= plan.public.low;
+    const reversalLevel = niftyOppositeRecovery(plan.public.low);
     const signalType = plan.signal?.type;
+    const liveQuoteOnlyReversal = signalType === 'LIVE_BREAK_REENTRY';
+    const reversalInvalidated = !liveQuoteOnlyReversal && reversalClose >= reversalLevel;
     const signalNeedsBreakProof = ['SIGNAL', 'EARLY_DEEP_BREAK', 'BREAK_REENTRY'].includes(signalType);
     const signalBreakBar = plan.signal?.breakBar;
     const observedSignalBreak = breakCandleType(signalBreakBar, plan.public.low, 'NIFTY');
@@ -1099,13 +1103,14 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       : signalType === 'EARLY_DEEP_BREAK' ? 'EARLY_DEEP_BREAK' : observedSignalBreak;
     const signalBarInvalid = signalNeedsBreakProof && (!signalBreakBar || !observedSignalBreak || observedSignalBreak !== expectedSignalBreak
       || Number(signalBreakBar.time) < paperTrading.istTimestamp(plan.public.date, '09:15:00'));
-    const laterOppositeTouch = signalNeedsBreakProof && (Boolean(plan.signal?.postBreakTouch) || (plan.latestReversalBar
-      && Number(plan.latestReversalBar.time) > Number(signalBreakBar?.time)
-      && Number(plan.latestReversalBar.high) >= plan.public.low));
-    const reversalTouched = (reversalLtp > 0 && reversalLtp >= plan.public.low) || Boolean(plan.reversalTouchObservedAt) || Boolean(laterOppositeTouch);
+    const reversalReferenceTime = Number(signalBreakBar?.time || plan.signal?.time || plan.entryOrderSubmittedAt || plan.armedAt || 0);
+    const laterOppositeTouch = !liveQuoteOnlyReversal && (Boolean(plan.signal?.postBreakTouch) || (plan.latestReversalBar
+      && Number(plan.latestReversalBar.time) + 5 * 60_000 > reversalReferenceTime
+      && Number(plan.latestReversalBar.high) >= reversalLevel));
+    const reversalTouched = (reversalLtp > 0 && reversalLtp >= reversalLevel) || Boolean(plan.reversalTouchObservedAt) || Boolean(laterOppositeTouch);
     const cancelForReversalSafety = reversalDataMissing || reversalInvalidated || reversalTouched || signalBarInvalid;
     if (plan.reversalCancelAttemptPending && !filled) {
-      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Opposite leg touched Low ₹${plan.public.low.toFixed(2)}; SAHI cancellation was requested. Waiting for the broker order book to confirm the pending entry is cancelled.`);
+      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Opposite leg reached the cancellation threshold ₹${reversalLevel.toFixed(2)} (Low ₹${plan.public.low.toFixed(2)} + ₹${niftyStrategy.oppositeLegRecoveryPoints}). SAHI cancellation was requested; waiting for broker confirmation.`);
       return true;
     }
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
@@ -1138,7 +1143,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
         // protection first, then the reversal watcher exits this position.
       } else if (cancelForReversalSafety) {
         resumeAfterInvalidatedSignal(reversalTouched
-          ? `The opposite leg touched or crossed Low ₹${plan.public.low.toFixed(2)}; SAHI confirmed the pending entry was cancelled.`
+          ? `The opposite leg reached the cancellation threshold ₹${reversalLevel.toFixed(2)}; SAHI confirmed the pending entry was cancelled.`
           : signalBarInvalid
             ? 'The pending entry did not have a verifiable completed breakout candle matching the strategy rules. SAHI confirmed cancellation.'
           : reversalInvalidated
@@ -1219,7 +1224,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
   }
   if (['REJECTED', 'CANCELLED'].includes(normalizeStatus(entry)) && filled === 0) {
     if (plan.reversalCancelAttemptPending || plan.reversalTouchObservedAt) {
-      resumeAfterInvalidatedSignal(`The opposite leg touched Low ₹${plan.public.low.toFixed(2)}. SAHI confirmed the pending entry was cancelled.`, { low: plan.public.low });
+      resumeAfterInvalidatedSignal(`The opposite leg reached the Low + ₹${niftyStrategy.oppositeLegRecoveryPoints} cancellation threshold ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)}. SAHI confirmed the pending entry was cancelled.`, { low: plan.public.low, threshold: niftyOppositeRecovery(plan.public.low) });
       return false;
     }
     setState('ENTRY_NOT_FILLED', `SAHI trigger order ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. No automatic retry.`);
@@ -1428,15 +1433,20 @@ async function checkOppositeLegReversal(quote, orders) {
   if (plan.reversalExitTriggered || !plan.reversalInstrumentId) return false;
   const ltpPaise = Number(quote?.last_trade_price || 0);
   const livePrice = paiseToRupees(ltpPaise);
-  if (!plan.reversalTouchObservedAt && (!(ltpPaise > 0) || livePrice < plan.public.low)) return false;
+  const recoveryLevel = niftyOppositeRecovery(plan.public.low);
+  const liveQuoteOnlyReversal = plan.signal?.type === 'LIVE_BREAK_REENTRY';
+  const latestBarRecovered = !liveQuoteOnlyReversal && plan.latestReversalBar
+    && Number(plan.latestReversalBar.time) + 5 * 60_000 > Number(plan.entryFilledAt || 0)
+    && Number(plan.latestReversalBar.high) >= recoveryLevel;
+  if (!plan.reversalTouchObservedAt && !(ltpPaise > 0 && livePrice >= recoveryLevel) && !latestBarRecovered) return false;
   plan.reversalExitTriggered = true;
-  setState('REVERSAL_EXIT_TRIGGERED', `The opposite leg touched Low ₹${plan.public.low.toFixed(2)}${livePrice > 0 ? ` (quote ₹${livePrice.toFixed(2)})` : ''}. Requesting an exit for the open ${plan.entrySide} position now; the protective stop stays in place until SAHI confirms it is cancelled.`);
+  setState('REVERSAL_EXIT_TRIGGERED', `The opposite leg reached ₹${recoveryLevel.toFixed(2)} (Low ₹${plan.public.low.toFixed(2)} + ₹${niftyStrategy.oppositeLegRecoveryPoints})${livePrice > 0 ? `; quote ₹${livePrice.toFixed(2)}` : ''}. Requesting an exit for the open ${plan.entrySide} position; the protective stop stays in place until SAHI confirms cancellation.`);
   try {
-    await closePosition('Opposite-leg reversal reached the Low level', orders);
+    await closePosition(`Opposite-leg reversal reached Low + ₹${niftyStrategy.oppositeLegRecoveryPoints}`, orders);
   } catch (error) {
     plan.paused = true;
-    setState('REVERSAL_EXIT_RECONCILIATION', `The opposite leg touched Low ₹${plan.public.low.toFixed(2)}, but the safe exit could not be completed: ${error.message}. The app paused; check the open position and protective stop in SAHI immediately.`);
-    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY reversal exit needs attention', message: `Opposite leg touched Low ₹${plan.public.low.toFixed(2)}, but the app could not complete its protected exit: ${error.message}`, action: 'Check the live NIFTY position and active protective stop in SAHI immediately.' });
+    setState('REVERSAL_EXIT_RECONCILIATION', `The opposite leg reached ₹${recoveryLevel.toFixed(2)}, but the safe exit could not be completed: ${error.message}. The app paused; check the open position and protective stop in SAHI immediately.`);
+    guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY reversal exit needs attention', message: `Opposite leg reached the ₹${recoveryLevel.toFixed(2)} reversal threshold, but the app could not complete its protected exit: ${error.message}`, action: 'Check the live NIFTY position and active protective stop in SAHI immediately.' });
   }
   return true;
 }
@@ -1471,7 +1481,8 @@ async function watchOppositeLegTouch() {
       }
       return;
     }
-    if (!(livePrice > 0) || livePrice < current.public.low) return;
+    const recoveryLevel = niftyOppositeRecovery(current.public.low);
+    if (!(livePrice > 0) || livePrice < recoveryLevel) return;
     current.reversalTouchObservedAt ||= Date.now();
     if (hasOpenPosition) {
       await checkOppositeLegReversal(quote, current.lastOrderSnapshot || []);
@@ -1479,15 +1490,15 @@ async function watchOppositeLegTouch() {
     }
 
     current.reversalCancelAttemptPending = true;
-    setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Live opposite-leg quote ₹${livePrice.toFixed(2)} touched Low ₹${current.public.low.toFixed(2)}. Sending SAHI cancellation for the pending ${current.entrySide} entry immediately.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_REQUESTED', at: Date.now(), price: livePrice, low: current.public.low, orderIds: current.entryOrderIds } });
+    setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `Live opposite-leg quote ₹${livePrice.toFixed(2)} reached the cancellation threshold ₹${recoveryLevel.toFixed(2)} (Low + ₹${niftyStrategy.oppositeLegRecoveryPoints}). Sending SAHI cancellation for the pending ${current.entrySide} entry.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_REQUESTED', at: Date.now(), price: livePrice, low: current.public.low, threshold: recoveryLevel, orderIds: current.entryOrderIds } });
     try {
       await Promise.all(current.entryOrderIds.map(orderId => sahi.cancelOrder(orderId)));
-      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `SAHI cancellation request was sent after the opposite leg touched Low ₹${current.public.low.toFixed(2)}. Waiting for the order-book confirmation; any fill during cancellation will be protected and exited.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_SENT', at: Date.now(), price: livePrice, low: current.public.low, orderIds: current.entryOrderIds } });
+      setState('ENTRY_REVERSAL_CANCEL_REQUESTED', `SAHI cancellation request was sent after the opposite leg reached ₹${recoveryLevel.toFixed(2)}. Waiting for order-book confirmation; any fill during cancellation will be protected and exited.`, { lastEvent: { type: 'OPPOSITE_LEG_TOUCH_CANCEL_SENT', at: Date.now(), price: livePrice, low: current.public.low, threshold: recoveryLevel, orderIds: current.entryOrderIds } });
       if (!busy && !actionBusy) await tick();
     } catch (error) {
       current.paused = true;
-      setState('ENTRY_RECONCILIATION', `The opposite leg touched Low ₹${current.public.low.toFixed(2)}, but SAHI did not confirm the pending-entry cancellation request: ${error.message}. Check the order in SAHI immediately.`);
-      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY entry cancellation needs attention', message: `Opposite leg touched Low ₹${current.public.low.toFixed(2)}, but cancellation failed or was ambiguous: ${error.message}`, action: 'Check the pending NIFTY entry and any fill directly in SAHI immediately.' });
+      setState('ENTRY_RECONCILIATION', `The opposite leg reached ₹${recoveryLevel.toFixed(2)}, but SAHI did not confirm pending-entry cancellation: ${error.message}. Check the order in SAHI immediately.`);
+      guardian.pushAlert({ type: 'SYSTEM', priority: 'P0', title: 'NIFTY entry cancellation needs attention', message: `Opposite leg reached the ₹${recoveryLevel.toFixed(2)} cancellation threshold, but cancellation failed or was ambiguous: ${error.message}`, action: 'Check the pending NIFTY entry and any fill directly in SAHI immediately.' });
     }
   } catch (error) {
     // The regular monitor reports SAHI read errors. Avoid repeatedly replacing
@@ -1633,7 +1644,7 @@ async function tick() {
       const latestReversalBar = sessionReversalClosedBars.at(-1);
       if (latestReversalBar) plan.latestReversalBar = latestReversalBar;
       if (plan.signal?.breakBar && !plan.signal.postBreakTouch) {
-        const postBreakTouch = sessionReversalClosedBars.find(bar => Number(bar.time) > Number(plan.signal.breakBar.time) && Number(bar.high) >= plan.public.low);
+        const postBreakTouch = sessionReversalClosedBars.find(bar => Number(bar.time) > Number(plan.signal.breakBar.time) && Number(bar.high) >= niftyOppositeRecovery(plan.public.low));
         if (postBreakTouch) plan.signal.postBreakTouch = breakBarSnapshot(postBreakTouch);
       }
     }
@@ -1711,12 +1722,16 @@ async function tick() {
         setState('BREAK_REENTRY_WAIT', 'The previous breakout is awaiting a usable live quote. No order sent; retrying on the next market-data poll.');
         return;
       }
-      if (breakLtp >= plan.public.low) {
+      if (breakLtp >= niftyOppositeRecovery(plan.public.low)) {
         plan.pendingBreakReentry = false;
         plan.lastBreakSide = null;
         plan.freshSignalResetSeen = false;
         plan.processedCandle = latestClosedCandleCursor();
-        setState('WAITING_FOR_FRESH_SIGNAL', `The live ${breakSide} quote ₹${breakLtp.toFixed(2)} recovered to Low ₹${plan.public.low.toFixed(2)}. The prior break re-entry is invalid; waiting for a completed reset and fresh break.`);
+        setState('WAITING_FOR_FRESH_SIGNAL', `The live ${breakSide} quote ₹${breakLtp.toFixed(2)} reached the recovery threshold ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)}. The prior break re-entry is invalid; waiting for a completed reset and fresh break.`);
+        return;
+      }
+      if (breakLtp >= plan.public.low) {
+        setState('WAITING_FOR_BREAK_REENTRY', `The ${breakSide} quote ₹${breakLtp.toFixed(2)} is above Low ₹${plan.public.low.toFixed(2)} but has not reached the ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} invalidation threshold. No re-entry while it is above Low; waiting for it to move below Low again.`);
         return;
       }
       const entryQuote = quoteData[String(plan.entryInstrumentId)];
@@ -1846,7 +1861,7 @@ async function tick() {
         plan.entryInstrumentId = plan.entrySide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         plan.reversalInstrumentId = breakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
         const reversalSessionBars = sessionBars(breakSide === 'CE' ? ce : pe);
-        const postBreakTouch = reversalSessionBars.find(bar => bar.time > time && bar.time + 5 * 60_000 <= Date.now() && bar.high >= plan.public.low);
+        const postBreakTouch = reversalSessionBars.find(bar => bar.time > time && bar.time + 5 * 60_000 <= Date.now() && bar.high >= niftyOppositeRecovery(plan.public.low));
         if (postBreakTouch) plan.signal.postBreakTouch = breakBarSnapshot(postBreakTouch);
         plan.latestReversalBar = closedBars(breakSide === 'CE' ? ce : pe).filter(bar => bar.time >= from).at(-1) || signalBar;
         setState(earlyDeepBreak ? 'EARLY_DEEP_BREAK_SIGNAL' : 'SIGNAL_CONFIRMED', earlyDeepBreak

@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const tradeRisk = require('./tradeRisk');
 const mongoStore = require('./mongoStore');
 const continuationRules = require('./continuationRules');
-const { strategyProfile, breakCandleType } = require('./strategyProfile');
+const { strategyProfile, breakCandleType, oppositeLegRecoveryThreshold } = require('./strategyProfile');
 const niftyEarlyExit = require('./niftyEarlyExit');
 
 const storePath = path.join(__dirname, '..', 'data', 'paper-backtests.json');
@@ -138,6 +138,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   const entrySide = breakSide === 'CE' ? 'PE' : 'CE';
   const entrySeries = entrySide === 'CE' ? ce : pe;
   const reversalSeries = breakSide === 'CE' ? ce : pe;
+  const oppositeRecoveryLevel = oppositeLegRecoveryThreshold(levels.low, levels.underlying || 'NIFTY');
   const instrument = entrySide === 'CE' ? instruments.ce : instruments.pe;
   const signalTime = times[signalIndex];
   const signalClose = entrySeries.get(signalTime);
@@ -151,7 +152,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
   let invalidationIndex = -1;
   if (alreadyAboveHigh) {
     const signalBreakBar = reversalSeries.get(signalTime);
-    if (!signalBreakBar || signalBreakBar.volume <= 0 || signalBreakBar.close >= levels.low) {
+    if (!signalBreakBar || signalBreakBar.volume <= 0 || signalBreakBar.close >= oppositeRecoveryLevel) {
       result.status = 'SIGNAL_INVALIDATED';
       events.push({ timestamp: signalTime, type: 'SIGNAL_INVALIDATED', message: `The completed ${breakSide} candle closed at or above Low ₹${levels.low.toFixed(2)} through the confirmation candle. The already-above-High ${entrySide} entry was rejected.` });
       return result;
@@ -165,7 +166,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
       : `${breakSide} full candle range closed below Low. ${entrySide} was not above High at confirmation; waiting to enter exactly at High.` });
     for (let i = signalIndex + 1; i < times.length && mayTriggerEntry(times[i]); i += 1) {
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) { invalidationIndex = i; break; }
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= oppositeRecoveryLevel) { invalidationIndex = i; break; }
       const bar = entrySeries.get(times[i]);
       if (bar.volume <= 0 || bar.high < levels.high) continue;
       entryIndex = i;
@@ -176,7 +177,7 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     }
     if (invalidationIndex >= 0) {
       result.status = 'SIGNAL_INVALIDATED';
-      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg touched or crossed Low ₹${levels.low.toFixed(2)} before the entry trigger; the pending-entry setup was invalidated.` });
+      events.push({ timestamp: times[invalidationIndex], type: 'SIGNAL_INVALIDATED', message: `The opposite signal leg reached ₹${oppositeRecoveryLevel.toFixed(2)} (Low + ₹${strategyProfile(levels.underlying || 'NIFTY').oppositeLegRecoveryPoints}) before the entry trigger; the pending-entry setup was invalidated.` });
       return result;
     }
     if (entryPrice == null) {
@@ -204,8 +205,8 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
     for (let i = fromIndex; i < times.length; i += 1) {
       if (!mayConfirmEntry(times[i])) break;
       const oppositeBar = reversalSeries.get(times[i]);
-      if (oppositeBar?.volume > 0 && oppositeBar.high >= levels.low) {
-        continuationSearchReason = `The opposite leg touched or crossed Low ₹${levels.low.toFixed(2)} before a valid reclaim.`;
+      if (oppositeBar?.volume > 0 && oppositeBar.high >= oppositeRecoveryLevel) {
+        continuationSearchReason = `The opposite leg reached ₹${oppositeRecoveryLevel.toFixed(2)} (Low + ₹${strategyProfile(levels.underlying || 'NIFTY').oppositeLegRecoveryPoints}) before a valid reclaim.`;
         return null;
       }
       const bar = entrySeries.get(times[i]);
@@ -366,11 +367,11 @@ function simulateSingleCycle({ ceCandles, peCandles, levels, instruments, finali
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason }; exitIndex = i; closed = true; break;
       }
       const reversalBar = reversalSeries.get(timestamp);
-      if (reversalBar?.volume > 0 && reversalBar.high >= levels.low) {
+      if (reversalBar?.volume > 0 && reversalBar.high >= oppositeRecoveryLevel) {
         const fill = money(bar.close);
         const pnl = money((fill - current.entryPrice) * remainingLots * pnlScale);
         realized += pnl;
-        events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg recovered to Low ₹${levels.low.toFixed(2)}; exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
+        events.push({ timestamp, type: 'OPPOSITE_LEG_REVERSAL_EXIT', price: fill, lots: remainingLots, quantity: remainingLots * qty, pnl, message: `The opposite signal leg reached ₹${oppositeRecoveryLevel.toFixed(2)} (Low ₹${levels.low.toFixed(2)} + ₹${strategyProfile(levels.underlying || 'NIFTY').oppositeLegRecoveryPoints}); exited the remaining position at the held option's 5-minute close ₹${fill.toFixed(2)} (bar-close estimate; intrabar execution order is unavailable in historical OHLC data).` });
         remainingLots = 0; trade.exit = { timestamp, price: fill, reason: 'OPPOSITE_LEG_REVERSAL' }; exitIndex = i; closed = true; break;
       }
       if (crossMarketEnabled && remainingLots > 0) {

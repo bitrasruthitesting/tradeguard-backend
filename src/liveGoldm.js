@@ -7,12 +7,14 @@ const livePlanHistory = require('./livePlanHistory');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 const { modifyProtectiveStop } = require('./liveStopModification');
 const continuationRules = require('./continuationRules');
-const { strategyProfile } = require('./strategyProfile');
+const { strategyProfile, oppositeLegRecoveryThreshold } = require('./strategyProfile');
 
 const IST = 'Asia/Kolkata';
 const GOLDM_CLOSE_MINUTES = 23 * 60;
 const GOLDM_ENTRY_CUTOFF_MINUTES = 23 * 60 + 15;
 const GOLDM_MANUAL_ONLY = true;
+const goldmStrategy = strategyProfile('GOLDM');
+const goldmOppositeRecovery = low => oppositeLegRecoveryThreshold(low, 'GOLDM');
 const latestClosedCandleCursor = () => Math.floor(Date.now() / (5 * 60_000)) * (5 * 60_000) - 5 * 60_000 - 1;
 let plan = null;
 let busy = false;
@@ -221,9 +223,9 @@ async function placeEntry(quote, reversalQuote, orders = []) {
     setState('SIGNAL_DATA_UNAVAILABLE', 'Cannot verify the opposite signal leg before entry. No trigger order was submitted.');
     return;
   }
-  if (plan.reversalInstrumentId && paiseToRupees(reversalLtpPaise) >= plan.public.low) {
+  if (plan.reversalInstrumentId && paiseToRupees(reversalLtpPaise) >= goldmOppositeRecovery(plan.public.low)) {
     plan.noMoreEntries = true;
-    setState('SIGNAL_INVALIDATED', `The opposite signal leg recovered to Low ₹${plan.public.low.toFixed(2)} before entry. No order was placed.`);
+    setState('SIGNAL_INVALIDATED', `The opposite signal leg recovered to ₹${goldmOppositeRecovery(plan.public.low).toFixed(2)} (Low + ₹${goldmStrategy.oppositeLegRecoveryPoints}) before entry. No order was placed.`);
     return;
   }
   const ltp = paiseToRupees(ltpPaise);
@@ -323,7 +325,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
     const reversalLtp = reversalDataMissing ? null : paiseToRupees(reversalLtpPaise);
     const nextTarget = plan.public.targets[plan.nextTargetIndex];
     const atCloseCutoff = minuteOfDay >= GOLDM_ENTRY_CUTOFF_MINUTES;
-    const reversalInvalidated = reversalLtp != null && reversalLtp >= plan.public.low;
+    const reversalInvalidated = reversalLtp != null && reversalLtp >= goldmOppositeRecovery(plan.public.low);
     const cancelForReversalSafety = reversalDataMissing || reversalInvalidated;
     if (atCloseCutoff || cancelForReversalSafety || (ltp > 0 && nextTarget != null && ltp >= nextTarget)) {
       try {
@@ -346,7 +348,7 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       plan.entryOrderIds = [];
       if (cancelForReversalSafety) {
         plan.noMoreEntries = true;
-        setState('SIGNAL_INVALIDATED', reversalInvalidated ? 'Opposite signal leg recovered to Low before the trigger filled. Pending entry cancelled; no retry will be sent.' : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
+        setState('SIGNAL_INVALIDATED', reversalInvalidated ? `Opposite signal leg recovered to ₹${goldmOppositeRecovery(plan.public.low).toFixed(2)} (Low + ₹${goldmStrategy.oppositeLegRecoveryPoints}) before the trigger filled. Pending entry cancelled; no retry will be sent.` : 'Could not verify the opposite signal leg. Pending entry cancelled for risk control; no retry will be sent.');
       } else if (atCloseCutoff) {
         plan.noMoreEntries = true;
         setState('ENTRY_CUTOFF', 'Pending GOLDM trigger order cancelled at the 11:15 pm IST entry cutoff; no new entry will be sent.');
@@ -609,10 +611,11 @@ async function manageCompletedBars(candles, orders) {
 async function checkOppositeLegReversal(quote, orders) {
   if (plan.reversalExitTriggered || !plan.reversalInstrumentId) return false;
   const ltpPaise = Number(quote?.last_trade_price || 0);
-  if (!(ltpPaise > 0) || paiseToRupees(ltpPaise) < plan.public.low) return false;
+  const recoveryLevel = goldmOppositeRecovery(plan.public.low);
+  if (!(ltpPaise > 0) || paiseToRupees(ltpPaise) < recoveryLevel) return false;
   plan.reversalExitTriggered = true;
-  setState('REVERSAL_EXIT_TRIGGERED', `The opposite signal leg recovered to the Low level ₹${plan.public.low.toFixed(2)}. Exiting the open GOLDM ${plan.entrySide} position with a limit order now.`);
-  await closePosition('Opposite-leg reversal reached the Low level', orders);
+  setState('REVERSAL_EXIT_TRIGGERED', `The opposite signal leg reached ₹${recoveryLevel.toFixed(2)} (Low ₹${plan.public.low.toFixed(2)} + ₹${goldmStrategy.oppositeLegRecoveryPoints}). Exiting the open GOLDM ${plan.entrySide} position with a limit order now.`);
+  await closePosition(`Opposite-leg reversal reached Low + ₹${goldmStrategy.oppositeLegRecoveryPoints}`, orders);
   return true;
 }
 
