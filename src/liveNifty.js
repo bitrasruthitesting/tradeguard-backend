@@ -894,15 +894,16 @@ function resumeAfterInvalidatedSignal(reason, event = {}) {
     plan.reversalInstrumentId = priorBreakSide === 'CE' ? plan.pair.ce.id : plan.pair.pe.id;
   }
   plan.awaitingContinuation = false;
-  plan.freshSignalResetSeen = !canWatchLiveReentry;
-  plan.postStopResetPending = !canWatchLiveReentry;
-  // Skip bars already underway while reconciling. A preserved, established
-  // breakout can re-qualify from its live quote; unrelated signals still need
-  // the normal completed reset candle.
-  plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, Date.now());
+  // The invalidation itself closes the old setup. A later completed breakout
+  // candle is a fresh signal; requiring an extra neutral candle can discard
+  // consecutive valid 5-minute confirmations. Keep the currently forming bar
+  // eligible so it is evaluated after it actually closes.
+  plan.freshSignalResetSeen = true;
+  plan.postStopResetPending = false;
+  plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, latestClosedCandleCursor());
   setState(canWatchLiveReentry ? 'WAITING_FOR_LIVE_REENTRY' : 'WAITING_FOR_FRESH_SIGNAL', canWatchLiveReentry
-    ? `${reason} Watching the established ${priorBreakSide} breakout live. If that leg is below Low ₹${plan.public.low.toFixed(2)}, re-entry may proceed without waiting for a reset candle; it must still pass the High trigger, target-room, risk and broker checks. Recovery to Low cancels the setup.`
-    : `${reason} Monitoring continues. The current setup is closed; waiting for a completed reset candle and a new valid break before another entry.`, {
+    ? `${reason} Watching the established ${priorBreakSide} breakout live. If that leg is below Low ₹${plan.public.low.toFixed(2)}, re-entry may proceed without waiting for a reset candle; it must still pass the High trigger, target-room, risk and broker checks. Recovery to ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} (Low + ₹${niftyStrategy.oppositeLegRecoveryPoints}) invalidates the old setup.`
+    : `${reason} The old setup is closed. Monitoring continues for a new completed-candle breakout; that valid new candle is sufficient, with no extra neutral reset candle required.`, {
     lastEvent: { type: canWatchLiveReentry ? 'SIGNAL_INVALIDATED_WATCHING_LIVE_REENTRY' : 'SIGNAL_INVALIDATED_WAITING_RESET', at: Date.now(), ...event }
   });
   // Reconcile and refresh the strategy state promptly after releasing the
@@ -1222,9 +1223,27 @@ async function syncEntry(orders, quote, reversalQuote, minuteOfDay) {
       return false;
     }
   }
-  if (['REJECTED', 'CANCELLED'].includes(normalizeStatus(entry)) && filled === 0) {
+  if (['REJECTED', 'CANCELLED', 'CANCELED'].includes(normalizeStatus(entry)) && filled === 0) {
     if (plan.reversalCancelAttemptPending || plan.reversalTouchObservedAt) {
       resumeAfterInvalidatedSignal(`The opposite leg reached the Low + ₹${niftyStrategy.oppositeLegRecoveryPoints} cancellation threshold ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)}. SAHI confirmed the pending entry was cancelled.`, { low: plan.public.low, threshold: niftyOppositeRecovery(plan.public.low) });
+      return false;
+    }
+    if (['CANCELLED', 'CANCELED'].includes(normalizeStatus(entry))) {
+      plan.entryOrderIds = [];
+      plan.entryOrderSnapshot = null;
+      plan.pendingEntryTrigger = null;
+      plan.pendingEntryLimit = null;
+      plan.signal = null;
+      plan.lastBreakSide = null;
+      plan.pendingLiveBreakReentry = false;
+      plan.pendingLiveBreakSide = null;
+      plan.entryOrderSubmittedAt = null;
+      plan.noMoreEntries = false;
+      plan.awaitingContinuation = false;
+      plan.freshSignalResetSeen = true;
+      plan.postStopResetPending = false;
+      plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, latestClosedCandleCursor());
+      setState('ENTRY_CANCELLED_MONITORING', 'SAHI confirmed the pending NIFTY entry was cancelled with no fill. The app will keep monitoring completed 5-minute candles for a fresh qualifying break; it will not resubmit the cancelled order.');
       return false;
     }
     setState('ENTRY_NOT_FILLED', `SAHI trigger order ${normalizeStatus(entry).toLowerCase()}: ${entry.rejection_reason || 'no units were filled'}. No automatic retry.`);
@@ -1682,6 +1701,16 @@ async function tick() {
       const breakLtp = paiseToRupees(Number(breakQuote?.last_trade_price || 0));
       if (!(breakLtp > 0)) {
         setState('LIVE_REENTRY_DATA_UNAVAILABLE', `SAHI did not return a usable live quote for the established ${breakSide} breakout. No entry sent; waiting for the next quote.`);
+        return;
+      }
+      if (breakLtp >= niftyOppositeRecovery(plan.public.low)) {
+        plan.pendingLiveBreakReentry = false;
+        plan.pendingLiveBreakSide = null;
+        plan.lastBreakSide = null;
+        plan.freshSignalResetSeen = true;
+        plan.postStopResetPending = false;
+        plan.processedCandle = Math.max(Number(plan.processedCandle) || 0, latestClosedCandleCursor());
+        setState('WAITING_FOR_FRESH_SIGNAL', `The previous ${breakSide} setup invalidated when its quote reached ₹${niftyOppositeRecovery(plan.public.low).toFixed(2)} (Low + ₹${niftyStrategy.oppositeLegRecoveryPoints}). The old signal is cleared; monitoring continues for a new completed-candle breakout.`);
         return;
       }
       if (breakLtp >= plan.public.low) {
