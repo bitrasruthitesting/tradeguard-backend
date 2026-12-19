@@ -5,6 +5,7 @@ const express = require('express');
 const cors = require('cors');
 const mongoStore = require('./mongoStore');
 const appAuth = require('./appAuth');
+const marketData = require('./sahiMarketData');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -30,8 +31,9 @@ app.get('/api/health', (_req, res) => res.json({
   ok: true,
   mode: 'Trade Guardian rebuild',
   storage: mongoStore.status(),
+  marketData: marketData.status(),
   liveTrading: { enabled: false },
-  backtesting: { enabled: false, reason: 'The previous market-data integration was removed. Backtesting will be reconnected to a new data source.' }
+  backtesting: { enabled: true, mode: 'PAPER_ONLY', source: 'uploaded_or_SAHI_historical_candles' }
 }));
 
 app.get('/api/auth/session', (req, res) => {
@@ -102,17 +104,46 @@ app.delete('/api/storage/inputs', async (req, res) => {
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
-app.get('/api/paper/runs', async (_req, res) => {
+app.get('/api/paper/runs', appAuth.requireOwnerSession, async (_req, res) => {
   try { res.json({ runs: await mongoStore.recentPaperRuns() }); }
   catch (error) { res.status(503).json({ error: error.message }); }
 });
-app.post('/api/paper/runs', async (req, res) => {
+app.post('/api/paper/runs', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const run = req.body;
     if (!run || typeof run !== 'object' || Array.isArray(run)) return res.status(400).json({ error: 'Supply a run record.' });
     await mongoStore.savePaperRun({ ...run, id: String(run.id || crypto.randomUUID()) });
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const { runBacktest } = require('./backtestEngine');
+    const result = runBacktest(req.body || {});
+    const saved = { id: crypto.randomUUID(), ...result, configuration: req.body?.config || {} };
+    await mongoStore.savePaperRun(saved);
+    res.json({ result: saved, persisted: mongoStore.status().connected });
+  } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+app.get('/api/market/contracts', appAuth.requireOwnerSession, async (req, res) => {
+  try { res.json(await marketData.contracts(req.query.market)); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'CONTRACTS_UNAVAILABLE' }); }
+});
+
+app.get('/api/market/candles', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const candles = await marketData.candles({ instrumentId: req.query.instrumentId, size: req.query.size, from: Number(req.query.from), to: Number(req.query.to), oi: req.query.oi === 'true' });
+    res.json(candles);
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'CANDLES_UNAVAILABLE', ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) }); }
+});
+
+app.post('/api/market/quotes', appAuth.requireOwnerSession, async (req, res) => {
+  try { res.json(await marketData.quotes(req.body?.instrumentIds)); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'QUOTES_UNAVAILABLE', ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) }); }
 });
 
 app.use((_req, res) => res.status(404).json({ error: 'This endpoint is not part of the current rebuild.' }));
@@ -122,7 +153,7 @@ const host = process.env.HOST || '127.0.0.1';
 async function start() {
   const connected = await mongoStore.initialize();
   if (process.env.MONGODB_URI && !connected) throw new Error('MongoDB was configured but could not be initialized.');
-  app.listen(port, host, () => console.log(`Trade Guardian rebuild API listening on http://${host}:${port}; MongoDB ${connected ? 'connected' : 'not configured'}. Live trading and backtest adapters are disabled.`));
+  app.listen(port, host, () => console.log(`Trade Guardian API listening on http://${host}:${port}; MongoDB ${connected ? 'connected' : 'not configured'}. Market data is read-only; live order execution is disabled.`));
 }
 
 if (require.main === module) start().catch(error => { console.error(error); process.exitCode = 1; });

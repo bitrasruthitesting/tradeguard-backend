@@ -1,0 +1,87 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { runBacktest } = require('../src/backtestEngine');
+const risk = require('../src/riskManager');
+const strategy = require('../src/strategyEngine');
+
+const T0 = Date.UTC(2025, 10, 20, 3, 45);
+const bar = (timestamp, open, high, low, close, volume = 100) => [timestamp, open, high, low, close, volume];
+const config = overrides => ({
+  market: 'NIFTY', candleSize: '5m', lots: 1, lotSize: 65, tickSizePaise: 5, priceMultiplier: 1,
+  highPaise: 12000, lowPaise: 10000, targetsPaise: [12500, 13000, 13500, 14000, 14500, 15000],
+  estimatedRoundTripCostsInr: 20, slippagePaisePerUnit: 0, ...overrides
+});
+
+test('risk limits block entries above fixed per-market caps', () => {
+  const marketRisk = risk.validateRiskConfig(config({ market: 'GOLDM', lotSize: 100, lots: 1 }));
+  const decision = risk.checkEntryRisk({ entryPaise: 20000, stopPaise: 18000, risk: marketRisk });
+  assert.equal(decision.allowed, false);
+  assert.match(decision.reasons[0], /GOLDM cap ₹1000/);
+});
+
+test('strictly validates target ordering and instrument tick size', () => {
+  assert.throws(() => runBacktest({ config: config({ targetsPaise: [12500, 12400, 13500, 14000, 14500, 15000] }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }), /Targets must increase strictly/);
+  assert.throws(() => runBacktest({ config: config({ highPaise: 12001 }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }), /align to the contract tick size/);
+});
+
+test('breakout is signaled on a full-range-below-Low candle, then opposite recovery exits first', () => {
+  const ce = [
+    bar(T0, 11000, 11500, 10800, 11300),
+    bar(T0 + 300000, 11900, 12100, 11800, 12000),
+    bar(T0 + 600000, 12000, 12500, 11900, 12400)
+  ];
+  const pe = [
+    bar(T0, 9800, 9900, 9500, 9600),
+    bar(T0 + 300000, 9600, 10000, 9400, 9800),
+    bar(T0 + 600000, 9800, 10200, 9600, 10100)
+  ];
+  const result = runBacktest({ config: config(), ceCandles: ce, peCandles: pe });
+  assert.equal(result.trades.length, 1);
+  assert.equal(result.trades[0].side, 'CE');
+  assert.equal(result.trades[0].exitReason, 'OPPOSITE_LEG_RECOVERY');
+  assert.ok(result.events.some(event => event.type === 'SIGNAL'));
+  assert.ok(result.events.some(event => event.type === 'ENTRY'));
+});
+
+test('does not enter on an incomplete candle or when both legs qualify together', () => {
+  const sameTime = T0;
+  const result = runBacktest({
+    config: config(),
+    ceCandles: [bar(sameTime, 9800, 9900, 9500, 9600), { timestamp: sameTime + 300000, openPaise: 9800, highPaise: 9900, lowPaise: 9500, closePaise: 9600, volume: 10, complete: false }],
+    peCandles: [bar(sameTime, 9800, 9900, 9500, 9600), bar(sameTime + 300000, 9800, 9900, 9500, 9600)]
+  });
+  assert.equal(result.trades.length, 0);
+  assert.ok(result.events.some(event => event.type === 'AMBIGUOUS_SIGNAL'));
+});
+
+test('rejects non-overlapping CE and PE data instead of fabricating alignment', () => {
+  assert.throws(() => runBacktest({ config: config(), ceCandles: [bar(T0, 11000, 11500, 10800, 11300)], peCandles: [bar(T0 + 300000, 9800, 9900, 9500, 9600)] }), /do not share any aligned completed candles/);
+});
+
+test('rejects candles that do not belong to the selected replay date', () => {
+  assert.throws(() => runBacktest({ date: '2025-11-21', config: config(), ceCandles: [bar(T0, 11000, 11500, 10800, 11300)], peCandles: [bar(T0, 9800, 9900, 9500, 9600)] }), /does not match the candle data date/);
+});
+
+test('uses completed opposite-leg close + ₹5 when High was already crossed', () => {
+  const result = runBacktest({
+    config: config(),
+    ceCandles: [
+      bar(T0, 12200, 12600, 12100, 12500),
+      bar(T0 + 300000, 12500, 13100, 12400, 13000)
+    ],
+    peCandles: [
+      bar(T0, 9800, 9900, 9500, 9600),
+      bar(T0 + 300000, 9600, 9900, 9400, 9800)
+    ]
+  });
+  const signal = result.events.find(event => event.type === 'SIGNAL');
+  assert.equal(signal.triggerPaise, 13000);
+  assert.equal(result.trades[0].entryPaise, 13000);
+});
+
+test('opposite-leg recovery threshold is exactly Low + ₹2', () => {
+  assert.equal(strategy.evaluateOppositeLegTick({ positionSide: 'CE', oppositeLastPaise: 10199, lowPaise: 10000 }).exit, false);
+  assert.equal(strategy.evaluateOppositeLegTick({ positionSide: 'CE', oppositeLastPaise: 10200, lowPaise: 10000 }).exit, true);
+});

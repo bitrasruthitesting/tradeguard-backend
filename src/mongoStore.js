@@ -105,8 +105,6 @@ async function savePaperRun(run) {
   const c = collection('paper_runs');
   if (!c) return;
   await c.insertOne({ ...run, createdAt: new Date() });
-  const old = await c.find({}, { projection: { _id: 1 } }).sort({ createdAt: -1 }).skip(100).toArray();
-  if (old.length) await c.deleteMany({ _id: { $in: old.map(item => item._id) } });
 }
 
 async function recentPaperRuns(limit = 25) {
