@@ -125,12 +125,56 @@ async function getInstrumentMaster(force = false) {
   if (!force && masterState?.date === date) return masterState;
   const csv = await fetchText(MASTER_URL, { rawText: true, headers: { 'user-agent': 'TradeGuardian/1.0', accept: 'text/csv' } });
   const instruments = parseCsv(csv).map(row => ({
-    id: Number(row.id), symbol: row.symbol, underlying: row.underlying_symbol.toUpperCase(), exchange: row.exchange.toUpperCase(), segment: row.segment.toUpperCase(),
+    id: Number(row.id), symbol: row.symbol, companyName: row.company_name, underlying: row.underlying_symbol.toUpperCase(), exchange: row.exchange.toUpperCase(), segment: row.segment.toUpperCase(),
     type: row.instrument_type.toUpperCase(), optionType: row.option_type.toUpperCase(), expiry: expiryIso(row.expiry_date), strike: numberOrNull(row.strike_price),
     lotSize: Number(row.lot_size), tickSizePaise: toPaise(row.tick_size), priceMultiplier: numberOrNull(row.price_multiplier), freezeQuantity: Number(row.freeze_quantity)
   })).filter(item => Number.isSafeInteger(item.id));
   masterState = { date, loadedAt: Date.now(), instruments };
   return masterState;
+}
+
+function findUnderlyingInstrument(master, market) {
+  if (market === 'NIFTY') {
+    return master.instruments.find(item => item.type === 'IDX' && item.exchange === 'NSE' && (/^NIFTY$/.test(item.symbol) || /nifty\s*50/i.test(item.companyName || ''))) || null;
+  }
+  const futures = master.instruments
+    .filter(item => item.underlying === 'GOLDM' && item.expiry && !item.optionType && item.type !== 'OPTFUT')
+    .sort((a, b) => a.expiry.localeCompare(b.expiry));
+  if (futures.length) return futures[0];
+  return master.instruments.find(item => item.type === 'UNDCOM' && item.symbol === 'GOLDM') || null;
+}
+
+function istSessionStart(date, market) {
+  const minute = market === 'NIFTY' ? '15' : '00';
+  return Date.parse(`${date}T09:${minute}:00+05:30`);
+}
+
+async function atmReference(master, market, date) {
+  const instrument = findUnderlyingInstrument(master, market);
+  if (!instrument) return { pricePaise: null, timestamp: null, source: null, error: `Could not find a SAHI underlying instrument for ${market}.` };
+  try {
+    if (date) {
+      const timestamp = istSessionStart(date, market);
+      const candleData = await api('/marketdata/candles', {
+        instrument_id: instrument.id,
+        size: '5m',
+        from: timestamp,
+        to: timestamp + 299999,
+        oi: 'false'
+      });
+      const candle = candleData?.candles?.find(row => Array.isArray(row) && row[0] === timestamp);
+      if (candle && Number.isSafeInteger(candle[4]) && candle[4] > 0) {
+        return { pricePaise: candle[4], timestamp: candle[0] + 300000, source: 'SAHI_5M_OPENING_CANDLE', error: null };
+      }
+      return { pricePaise: null, timestamp: null, source: null, error: `No completed opening 5-minute ${market} underlying candle was returned for ${date}.` };
+    }
+    const quote = await api(`/marketdata/ltp?i=${instrument.id}`);
+    const ltp = quote?.data?.[String(instrument.id)]?.last_trade_price;
+    if (!Number.isSafeInteger(ltp) || ltp <= 0) return { pricePaise: null, timestamp: null, source: null, error: `SAHI has no current ${market} underlying price.` };
+    return { pricePaise: ltp, timestamp: quote.data[String(instrument.id)].last_trade_time || null, source: 'SAHI_LTP', error: null };
+  } catch (error) {
+    return { pricePaise: null, timestamp: null, source: null, error: error.message };
+  }
 }
 
 function marketOptions(master, market) {
@@ -149,10 +193,22 @@ function marketOptions(master, market) {
   return { market: key, contracts, expiries: Array.from(new Set(contracts.map(row => row.expiry))).sort() };
 }
 
-async function contracts(market) {
+async function contracts(market, date = null) {
   const master = await getInstrumentMaster();
   const result = marketOptions(master, market);
-  return { market: result.market, expiries: result.expiries, contracts: result.contracts.map(row => ({ expiry: row.expiry, strike: row.strike, CE: row.CE, PE: row.PE })), masterDate: master.date, masterLoadedAt: master.loadedAt };
+  if (date != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) throw new Error('date must use YYYY-MM-DD.');
+  const reference = await atmReference(master, result.market, date ? String(date) : null);
+  return {
+    market: result.market,
+    expiries: result.expiries,
+    contracts: result.contracts.map(row => ({ expiry: row.expiry, strike: row.strike, CE: row.CE, PE: row.PE })),
+    masterDate: master.date,
+    masterLoadedAt: master.loadedAt,
+    atmReference: reference.pricePaise == null ? null : reference.pricePaise / 100,
+    atmReferenceAt: reference.timestamp,
+    atmReferenceSource: reference.source,
+    atmReferenceError: reference.error
+  };
 }
 
 async function candles({ instrumentId, size, from, to, oi = false }) {
@@ -178,4 +234,4 @@ function status() {
   return { configured, tokenReady: Boolean(tokenState && tokenState.expiresAt > Date.now()), instrumentMasterDate: masterState?.date || null, instrumentMasterLoadedAt: masterState?.loadedAt || null, mode: 'READ_ONLY' };
 }
 
-module.exports = { contracts, candles, quotes, status, parseCsv, marketOptions, currentTotp };
+module.exports = { contracts, candles, quotes, status, parseCsv, marketOptions, currentTotp, findUnderlyingInstrument, istSessionStart, atmReference };

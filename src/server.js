@@ -130,7 +130,7 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
 });
 
 app.get('/api/market/contracts', appAuth.requireOwnerSession, async (req, res) => {
-  try { res.json(await marketData.contracts(req.query.market)); }
+  try { res.json(await marketData.contracts(req.query.market, req.query.date || null)); }
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'CONTRACTS_UNAVAILABLE' }); }
 });
 
