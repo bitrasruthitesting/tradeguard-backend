@@ -3,7 +3,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { runBacktest } = require('../src/backtestEngine');
-const risk = require('../src/riskManager');
 const strategy = require('../src/strategyEngine');
 
 const T0 = Date.UTC(2025, 10, 20, 3, 45);
@@ -14,11 +13,36 @@ const config = overrides => ({
   estimatedRoundTripCostsInr: 20, slippagePaisePerUnit: 0, ...overrides
 });
 
-test('risk limits block entries above fixed per-market caps', () => {
-  const marketRisk = risk.validateRiskConfig(config({ market: 'GOLDM', lotSize: 100, lots: 1 }));
-  const decision = risk.checkEntryRisk({ entryPaise: 20000, stopPaise: 18000, risk: marketRisk });
-  assert.equal(decision.allowed, false);
-  assert.match(decision.reasons[0], /GOLDM cap ₹1000/);
+test('does not block a qualified entry based on estimated per-trade or daily loss caps', () => {
+  const result = runBacktest({
+    config: config({ lots: 10, maxTradesPerDay: 2 }),
+    ceCandles: [bar(T0, 11000, 11500, 10800, 11300), bar(T0 + 300000, 11900, 12100, 11800, 12000)],
+    peCandles: [bar(T0, 9800, 9900, 9500, 9600), bar(T0 + 300000, 9600, 10000, 9400, 9800)]
+  });
+  assert.ok(result.events.some(event => event.type === 'ENTRY'));
+  assert.ok(!result.events.some(event => event.type === 'ENTRY_BLOCKED_RISK'));
+});
+
+test('daily realized loss does not lock later entries; the configured trade count still applies', () => {
+  const result = runBacktest({
+    config: config({ lots: 10, maxTradesPerDay: 2 }),
+    ceCandles: [
+      bar(T0, 11000, 11500, 10800, 11300),
+      bar(T0 + 300000, 11900, 12100, 11800, 12000),
+      bar(T0 + 600000, 10000, 10500, 9000, 9500),
+      bar(T0 + 900000, 11000, 11500, 10800, 11300),
+      bar(T0 + 1200000, 11900, 12100, 11800, 12000)
+    ],
+    peCandles: [
+      bar(T0, 9800, 9900, 9500, 9600),
+      bar(T0 + 300000, 9600, 10000, 9400, 9800),
+      bar(T0 + 600000, 9800, 9900, 9000, 9500),
+      bar(T0 + 900000, 9800, 9900, 9500, 9600),
+      bar(T0 + 1200000, 9600, 10000, 9400, 9800)
+    ]
+  });
+  assert.equal(result.events.filter(event => event.type === 'ENTRY').length, 2);
+  assert.ok(!result.events.some(event => event.type === 'ENTRY_BLOCKED_RISK'));
 });
 
 test('strictly validates target ordering and accepts levels that do not align to exchange ticks', () => {

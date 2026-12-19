@@ -81,7 +81,7 @@ function closeTrade(session, timestamp, exitPaise, reason) {
   session.dayRealizedPnlInr += netPnlInr;
   addEvent(session, timestamp, 'EXIT', `${reason}; estimated net P&L ₹${netPnlInr.toFixed(2)}.`, { tradeIndex: session.trades.length - 1, exitPaise });
   session.position = null;
-  session.state = session.tradesStarted >= session.maxTradesPerDay || session.dayRealizedPnlInr <= -risk.maxDailyLossInr ? 'LOCKED' : 'WAITING_FOR_BREAK';
+  session.state = session.tradesStarted >= session.maxTradesPerDay ? 'LOCKED' : 'WAITING_FOR_BREAK';
 }
 
 function advance(session, rawBars) {
@@ -153,14 +153,7 @@ function advance(session, rawBars) {
       session.state = 'WAITING_FOR_BREAK';
       return session;
     }
-    const riskCheck = riskManager.checkEntryRisk({ entryPaise: fillPaise, stopPaise: lowPaise, risk: session.risk, dayRealizedPnlInr: session.dayRealizedPnlInr });
-    if (!riskCheck.allowed) {
-      addEvent(session, ts, 'ENTRY_BLOCKED_RISK', riskCheck.reasons.join(' '), { estimatedMaxLossInr: riskCheck.maxLossInr });
-      session.pending = null;
-      session.state = 'WAITING_FOR_BREAK';
-      return session;
-    }
-    session.position = { side: setup.entrySide, entryTimestamp: ts, entryPaise: fillPaise, quantity: session.risk.quantity, stopPaise: lowPaise, targetHits: 0, maxLossAtEntryInr: riskCheck.maxLossInr, maxFavorableExcursionPaise: 0, maxAdverseExcursionPaise: 0 };
+    session.position = { side: setup.entrySide, entryTimestamp: ts, entryPaise: fillPaise, quantity: session.risk.quantity, stopPaise: lowPaise, targetHits: 0, maxFavorableExcursionPaise: 0, maxAdverseExcursionPaise: 0 };
     session.pending = null;
     session.tradesStarted += 1;
     session.state = 'IN_POSITION';
