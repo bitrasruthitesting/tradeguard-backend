@@ -21,9 +21,9 @@ test('risk limits block entries above fixed per-market caps', () => {
   assert.match(decision.reasons[0], /GOLDM cap ₹1000/);
 });
 
-test('strictly validates target ordering and instrument tick size', () => {
+test('strictly validates target ordering and accepts levels that do not align to exchange ticks', () => {
   assert.throws(() => runBacktest({ config: config({ targetsPaise: [12500, 12400, 13500, 14000, 14500, 15000] }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }), /Targets must increase strictly/);
-  assert.throws(() => runBacktest({ config: config({ highPaise: 12001 }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }), /align to the contract tick size/);
+  assert.doesNotThrow(() => runBacktest({ config: config({ highPaise: 12001, lowPaise: 10001, targetsPaise: [12501, 13001, 13501, 14001, 14501, 15001] }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }));
 });
 
 test('breakout is signaled on a full-range-below-Low candle, then opposite recovery exits first', () => {

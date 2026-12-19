@@ -7,8 +7,8 @@ const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, alr
 function validateLevels(config, risk) {
   const highPaise = Number(config.highPaise);
   const lowPaise = Number(config.lowPaise);
-  riskManager.assertTick(highPaise, risk.tickSizePaise, 'High');
-  riskManager.assertTick(lowPaise, risk.tickSizePaise, 'Low');
+  // Strategy levels are user-defined to paise precision; the exchange tick
+  // must not reject backtest inputs or silently alter the selected levels.
   if (highPaise <= lowPaise) throw new Error('High must be above Low.');
   const targetsPaise = config.targetsPaise;
   if (!Array.isArray(targetsPaise) || targetsPaise.length < 6 || targetsPaise.length > 7) throw new Error('Provide six targets and optionally a seventh target.');
@@ -16,7 +16,6 @@ function validateLevels(config, risk) {
   const targets = targetsPaise.map((value, index) => {
     if (value == null && index === 6) return null;
     const target = Number(value);
-    riskManager.assertTick(target, risk.tickSizePaise, `T${index + 1}`);
     if (target <= previous) throw new Error('Targets must increase strictly above High.');
     previous = target;
     return target;
