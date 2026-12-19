@@ -63,7 +63,7 @@ function requireOwnerSession(req, res, next) {
   const supplied = req.get('X-App-Data-Key');
   // Legacy API key support is retained for older scripts during rollout.
   if (supplied && legacyKeys.some(key => safeEqual(key, supplied))) return next();
-  return res.status(401).json({ error: 'Sign in to the private owner account to access saved inputs, monitor status, and account controls.' });
+  return res.status(401).json({ error: 'Sign in to the private owner account to access saved workspace data.' });
 }
 
 module.exports = { COOKIE, SESSION_TTL_SECONDS, safeEqual, sessionFromRequest, issueSession, setCookie, clearCookie, isOwnerSession, requireOwnerSession };

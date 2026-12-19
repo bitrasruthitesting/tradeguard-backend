@@ -1,8 +1,8 @@
 {
-  "name": "sahi-trade-guardian-api",
+  "name": "trade-guardian-api",
   "version": "1.0.0",
   "private": true,
-  "description": "Read-only SAHI monitoring and risk alert service",
+  "description": "Trade Guardian private workspace API",
   "main": "src/server.js",
   "scripts": { "start": "node src/server.js", "dev": "node --watch src/server.js" },
   "engines": { "node": ">=20" },
