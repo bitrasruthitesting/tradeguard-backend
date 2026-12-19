@@ -58,7 +58,9 @@ function isOwnerSession(req, requireCsrf = true) {
 function requireOwnerSession(req, res, next) {
   const configured = Boolean(process.env.APP_OWNER_PASSWORD && secret());
   if (!configured) return res.status(503).json({ error: 'Private owner sign-in is not configured. Set APP_OWNER_PASSWORD and APP_SESSION_SECRET on the backend.' });
-  if (isOwnerSession(req, true)) { req.ownerAuthenticated = true; return next(); }
+  const method = String(req.method || 'GET').toUpperCase();
+  const requiresCsrf = !['GET', 'HEAD', 'OPTIONS'].includes(method);
+  if (isOwnerSession(req, requiresCsrf)) { req.ownerAuthenticated = true; return next(); }
   const legacyKeys = [process.env.DATABASE_ACCESS_KEY, process.env.APP_DATA_KEY].filter(Boolean);
   const supplied = req.get('X-App-Data-Key');
   // Legacy API key support is retained for older scripts during rollout.
