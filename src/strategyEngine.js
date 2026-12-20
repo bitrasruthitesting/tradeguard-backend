@@ -84,6 +84,14 @@ function structureStop(session, history, side, entryPaise) {
   const recent = history[side].slice(-3);
   const swingLow = recent.length ? Math.min(...recent.map(bar => bar.low)) : level.lowPaise;
   const volatilityStop = entryPaise - 2 * atrPaise(history, side);
+  const priorLevels = [level.highPaise, ...level.targetsPaise].filter(value => value < entryPaise);
+  if (priorLevels.length) {
+    const nearestRung = priorLevels[priorLevels.length - 1];
+    const supports = [nearestRung, swingLow].filter(value => value > 0 && value < entryPaise);
+    const support = Math.max(...supports);
+    const atrBuffer = Math.max(session.risk.tickSizePaise * 2, Math.round(atrPaise(history, side) * 0.5));
+    return Math.min(entryPaise - session.risk.tickSizePaise, riskManager.floorTick(support - atrBuffer, session.risk.tickSizePaise));
+  }
   // Give the position room below the lowest relevant support/volatility level.
   // Taking the maximum of these levels was often too tight for option premiums.
   const stop = Math.min(level.lowPaise, swingLow, volatilityStop);
@@ -172,9 +180,12 @@ function advance(session, rawBars, context = {}) {
     if (held.low <= pos.stopPaise) { closeTrade(session, ts, roundedSellFill(pos.stopPaise, held, session.risk), pos.stopPaise > pos.entryPaise ? 'TRAILING_STOP' : 'PROTECTIVE_STOP'); return session; }
     const targets = pos.effectiveTargetsPaise;
     const volumeReversal = held.close < held.open && hasVolumeExpansion(held, context.history || {}, pos.side);
+    const reversalLevel = Math.max(pos.stopPaise, pos.entryReferencePaise - session.preTargetReversalBufferPaise);
+    const reversalTouched = held.low <= reversalLevel;
     if (pos.targetHits === 0 && targets.length && held.high < targets[0]
-      && (held.close <= pos.entryReferencePaise - session.preTargetReversalBufferPaise || (volumeReversal && held.close < pos.entryPaise))) {
-      closeTrade(session, ts, roundedSellFill(Math.max(pos.stopPaise, pos.entryReferencePaise - session.preTargetReversalBufferPaise), held, session.risk), 'PRE_T1_REVERSAL'); return session;
+      && (reversalTouched || (volumeReversal && held.close < pos.entryPaise))) {
+      const exitReference = reversalTouched ? reversalLevel : held.close;
+      closeTrade(session, ts, roundedSellFill(exitReference, held, session.risk), reversalTouched ? 'PRE_T1_REVERSAL_LEVEL_TOUCHED' : 'PRE_T1_HIGH_VOLUME_REVERSAL'); return session;
     }
     for (let index = pos.targetHits; index < targets.length; index += 1) {
       const target = targets[index];
