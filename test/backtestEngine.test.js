@@ -45,6 +45,30 @@ test('daily realized loss does not lock later entries; the configured trade coun
   assert.ok(!result.events.some(event => event.type === 'ENTRY_BLOCKED_RISK'));
 });
 
+test('exits a pre-T1 reversal at High minus ₹10 and can re-enter on a fresh below-Low signal', () => {
+  const result = runBacktest({
+    config: config({ maxTradesPerDay: 2 }),
+    ceCandles: [
+      bar(T0, 11000, 11500, 10800, 11300),
+      bar(T0 + 300000, 11900, 12100, 11800, 12000),
+      bar(T0 + 600000, 11000, 11500, 10500, 11000),
+      bar(T0 + 900000, 11500, 11800, 11200, 11600),
+      bar(T0 + 1200000, 11800, 12200, 11700, 12100)
+    ],
+    peCandles: [
+      bar(T0, 9800, 9900, 9500, 9600),
+      bar(T0 + 300000, 9600, 10000, 9400, 9800),
+      bar(T0 + 600000, 9800, 9900, 9000, 9500),
+      bar(T0 + 900000, 9800, 9900, 9500, 9600),
+      bar(T0 + 1200000, 9600, 9900, 9400, 9800)
+    ]
+  });
+  const exits = result.events.filter(event => event.type === 'EXIT');
+  assert.match(exits[0].message, /PRE_T1_REVERSAL/);
+  assert.equal(exits[0].exitPaise, 11000);
+  assert.equal(result.events.filter(event => event.type === 'ENTRY').length, 2);
+});
+
 test('strictly validates target ordering and accepts levels that do not align to exchange ticks', () => {
   assert.throws(() => runBacktest({ config: config({ targetsPaise: [12500, 12400, 13500, 14000, 14500, 15000] }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }), /Targets must increase strictly/);
   assert.doesNotThrow(() => runBacktest({ config: config({ highPaise: 12001, lowPaise: 10001, targetsPaise: [12501, 13001, 13501, 14001, 14501, 15001] }), ceCandles: [bar(T0, 10000, 10000, 10000, 10000)], peCandles: [bar(T0, 10000, 10000, 10000, 10000)] }));

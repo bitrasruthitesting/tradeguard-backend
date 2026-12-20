@@ -2,7 +2,7 @@
 
 const riskManager = require('./riskManager');
 const STRATEGY_VERSION = 'rebuild-v1';
-const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, alreadyAboveHighOffsetPaise: 500, oppositeRecoveryPaise: 200, firstTargetProtectPct: 25 });
+const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, alreadyAboveHighOffsetPaise: 500, oppositeRecoveryPaise: 200, preTargetReversalBufferPaise: 1000, firstTargetProtectPct: 25 });
 
 function validateLevels(config, risk) {
   const highPaise = Number(config.highPaise);
@@ -57,11 +57,12 @@ function createSession(config) {
     events: [],
     dayRealizedPnlInr: 0,
     tradesStarted: 0,
-    maxTradesPerDay: Math.max(1, Math.min(20, Number(config.maxTradesPerDay) || 1)),
+    maxTradesPerDay: Math.max(1, Math.min(20, Number(config.maxTradesPerDay) || 20)),
     firstTargetProtectPct: Math.max(0, Math.min(100, Number(config.firstTargetProtectPct ?? DEFAULTS.firstTargetProtectPct))),
     stopLimitOffsetPaise: Number(config.stopLimitOffsetPaise ?? DEFAULTS.stopLimitOffsetPaise),
     alreadyAboveHighOffsetPaise: Number(config.alreadyAboveHighOffsetPaise ?? DEFAULTS.alreadyAboveHighOffsetPaise),
-    oppositeRecoveryPaise: Number(config.oppositeRecoveryPaise ?? DEFAULTS.oppositeRecoveryPaise)
+    oppositeRecoveryPaise: Number(config.oppositeRecoveryPaise ?? DEFAULTS.oppositeRecoveryPaise),
+    preTargetReversalBufferPaise: Number(config.preTargetReversalBufferPaise ?? DEFAULTS.preTargetReversalBufferPaise)
   };
 }
 
@@ -105,6 +106,11 @@ function advance(session, rawBars) {
     pos.maxAdverseExcursionPaise = Math.max(pos.maxAdverseExcursionPaise, pos.entryPaise - held.low);
     if (held.low <= pos.stopPaise) {
       closeTrade(session, ts, roundedSellFill(pos.stopPaise, held, session.risk), pos.stopPaise <= pos.entryPaise ? 'PROTECTIVE_STOP' : 'TRAILING_STOP');
+      return session;
+    }
+    const firstTargetTouched = held.high >= targetsPaise[0];
+    if (pos.targetHits === 0 && !firstTargetTouched && held.close <= highPaise - session.preTargetReversalBufferPaise) {
+      closeTrade(session, ts, roundedSellFill(highPaise - session.preTargetReversalBufferPaise, held, session.risk), 'PRE_T1_REVERSAL');
       return session;
     }
     for (let i = pos.targetHits; i < targetsPaise.length; i += 1) {
@@ -162,6 +168,7 @@ function advance(session, rawBars) {
     const oppositeBar = bars[setup.breakSide];
     if (oppositeBar.high >= lowPaise + session.oppositeRecoveryPaise) closeTrade(session, ts, roundedSellFill(lowPaise + session.oppositeRecoveryPaise, entryBar, session.risk), 'OPPOSITE_LEG_RECOVERY');
     else if (entryBar.low <= lowPaise) closeTrade(session, ts, roundedSellFill(lowPaise, entryBar, session.risk), 'PROTECTIVE_STOP_SAME_BAR');
+    else if (entryBar.high < targetsPaise[0] && entryBar.close <= highPaise - session.preTargetReversalBufferPaise) closeTrade(session, ts, roundedSellFill(highPaise - session.preTargetReversalBufferPaise, entryBar, session.risk), 'PRE_T1_REVERSAL');
     return session;
   }
 
