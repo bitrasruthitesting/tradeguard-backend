@@ -200,11 +200,23 @@ function advance(session, rawBars, context = {}) {
       session.pending = null; session.state = 'WAITING_FOR_BREAK'; return session;
     }
     if (setup.waitingForHighRetest && !setup.highRetestObserved) {
-      if (entryBar.close < session.levels[setup.entrySide].highPaise) {
+      const entryHigh = session.levels[setup.entrySide].highPaise;
+      if (entryBar.close < entryHigh) {
         setup.highRetestObserved = true;
+        setup.waitingForHighRetest = false;
+        setup.triggerPaise = entryHigh;
+        setup.limitPaise = riskManager.ceilTick(entryHigh + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
         addEvent(session, ts, 'REENTRY_RETEST_CONFIRMED', `${setup.entrySide} completed a close below its configured High while ${setup.breakSide} remains below Low. Waiting for a fresh move back to High before re-entry.`);
+        return session;
       }
-      return session;
+      const lateReentry = entryBar.close >= session.levels[setup.entrySide].targetsPaise[0];
+      const strongContinuation = isStrongGreen(entryBar) && (!lateReentry || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide));
+      if (!strongContinuation) return session;
+      setup.waitingForHighRetest = false;
+      setup.triggerPaise = riskManager.ceilTick(entryBar.close, session.risk.tickSizePaise);
+      setup.limitPaise = riskManager.ceilTick(setup.triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
+      setup.entryReason = `Re-entry momentum confirmed above ${setup.entrySide} High by a strong green completed candle${lateReentry ? ' with volume expansion' : ''}; enter at its close`;
+      addEvent(session, ts, 'REENTRY_MOMENTUM_CONFIRMED', `${setup.breakSide} remains below Low. ${setup.entrySide} stayed above High and printed a strong green completed candle${lateReentry ? ' with volume at least 20% above its recent average' : ''}; re-entry is triggered at this candle close (${priceText(setup.triggerPaise)}).`);
     }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
