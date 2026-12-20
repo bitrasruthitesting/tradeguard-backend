@@ -58,6 +58,10 @@ function createSession(config = {}) {
 function addEvent(session, timestamp, type, message, extra = {}) { session.events.push({ timestamp, type, message, ...extra }); }
 function opposite(side) { return side === 'CE' ? 'PE' : 'CE'; }
 function priceText(paise) { return `₹${(paise / 100).toFixed(2)}`; }
+// The breakout is valid when the complete candle, including its wick, is below
+// that leg's Low. The size of the break and whether it is the opening candle
+// do not alter qualification; startup replay evaluates all available bars.
+function isFullyBelowLow(candle, lowPaise) { return candle.high < lowPaise; }
 function atrPaise(history, side) {
   const rows = history[side].slice(-15);
   if (rows.length < 2) return 0;
@@ -194,7 +198,7 @@ function advance(session, rawBars, context = {}) {
     return session;
   }
 
-  const newBreaks = ['CE', 'PE'].filter(side => bars[side].high < session.levels[side].lowPaise && !session.consumedBreaks[side]);
+  const newBreaks = ['CE', 'PE'].filter(side => isFullyBelowLow(bars[side], session.levels[side].lowPaise) && !session.consumedBreaks[side]);
   if (newBreaks.length > 1) { addEvent(session, ts, 'AMBIGUOUS_SIGNAL', 'Both option legs are fully below their configured Low; no direction selected.'); return session; }
   if (!newBreaks.length) {
     for (const side of ['CE', 'PE']) if (bars[side].close >= session.levels[side].lowPaise + session.oppositeRecoveryPaise) session.consumedBreaks[side] = false;
@@ -222,7 +226,8 @@ function advance(session, rawBars, context = {}) {
   if (rr.ratio < session.minNetRewardRisk || rr.netRewardInr <= 0) { addEvent(session, ts, 'ENTRY_SKIPPED', `Net reward/risk ${rr.ratio.toFixed(2)} is below ${session.minNetRewardRisk.toFixed(2)} after estimated costs; exhausted/weak setup skipped.`); return session; }
   session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason: alreadyAboveHigh ? `Already at/above ${entrySide} High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'} continuation` : `${entrySide} configured High retest/continuation`, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
   session.state = 'WAITING_FOR_TRIGGER';
-  addEvent(session, ts, 'SIGNAL', `${breakSide} candle range closed fully below its configured Low. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.`, { breakSide, entrySide, triggerPaise, limitPaise, entryReason: session.pending.entryReason, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, netRewardRisk: rr.ratio });
+  const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
+  addEvent(session, ts, 'SIGNAL', `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, netRewardRisk: rr.ratio });
   return session;
 }
 
@@ -232,4 +237,4 @@ function evaluateOppositeLegTick({ positionSide, oppositeLastPaise, lowPaise, th
   return oppositeLastPaise >= exitThresholdPaise ? { exit: true, reason: 'OPPOSITE_LEG_RECOVERY', thresholdPaise: exitThresholdPaise } : { exit: false, reason: 'OPPOSITE_LEG_WITHIN_RULE', thresholdPaise: exitThresholdPaise };
 }
 
-module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, rewardRisk };
+module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, rewardRisk, isFullyBelowLow };

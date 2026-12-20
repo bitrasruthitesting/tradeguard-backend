@@ -114,6 +114,7 @@ function runBacktest(request) {
     metrics: stats(session.trades, equityCurve),
     assumptions: [
       'Only completed candles with matching timestamps were replayed.',
+      'A candle qualifies as a break when its entire range, including the wick, is below Low; an opening candle or a break any distance below Low qualifies without requiring a new breakdown.',
       'Stop levels are evaluated before target levels when one candle touches both.',
     `An entry gapping beyond its stop-limit range is skipped; an already-cleared High waits for current premium + ₹${session.market === 'GOLDM' ? '20.00' : '5.00'} and a ₹0.50 stop-limit gap.`,
     'Targets at or below the actual fill are skipped. Remaining targets are renumbered as Effective T1, T2, and so on.',
