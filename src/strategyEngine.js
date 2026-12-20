@@ -88,8 +88,8 @@ function structureStop(session, history, side, entryPaise) {
   if (priorLevels.length) {
     const nearestRung = priorLevels[priorLevels.length - 1];
     const supports = [nearestRung, swingLow].filter(value => value > 0 && value < entryPaise);
-    const support = Math.max(...supports);
-    const atrBuffer = Math.max(session.risk.tickSizePaise * 2, Math.round(atrPaise(history, side) * 0.5));
+    const support = Math.min(...supports);
+    const atrBuffer = Math.max(session.risk.tickSizePaise * 3, Math.round(atrPaise(history, side)));
     return Math.min(entryPaise - session.risk.tickSizePaise, riskManager.floorTick(support - atrBuffer, session.risk.tickSizePaise));
   }
   // Give the position room below the lowest relevant support/volatility level.
