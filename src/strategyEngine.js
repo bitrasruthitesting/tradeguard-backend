@@ -215,6 +215,17 @@ function advance(session, rawBars, context = {}) {
       addEvent(session, ts, 'SIGNAL_INVALIDATED', `${setup.breakSide} recovered to its Low + ₹2.00 before entry; setup cancelled.`);
       session.pending = null; session.state = 'WAITING_FOR_BREAK'; return session;
     }
+    if (setup.isReentry && setup.triggerPaise > session.levels[setup.entrySide].highPaise) {
+      const entryHigh = session.levels[setup.entrySide].highPaise;
+      if (entryBar.close < entryHigh) {
+        setup.triggerPaise = entryHigh;
+        setup.limitPaise = riskManager.ceilTick(entryHigh + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
+        setup.waitingForHighRetest = true;
+        setup.highRetestObserved = true;
+        addEvent(session, ts, 'REENTRY_LEVEL_RESET', `${setup.entrySide} closed below High before the next target-level entry. Re-entry now waits for a fresh reclaim of High.`);
+        return session;
+      }
+    }
     if (setup.waitingForHighRetest && !setup.highRetestObserved) {
       const entryHigh = session.levels[setup.entrySide].highPaise;
       if (entryBar.close < entryHigh) {
@@ -225,16 +236,24 @@ function advance(session, rawBars, context = {}) {
         addEvent(session, ts, 'REENTRY_RETEST_CONFIRMED', `${setup.entrySide} completed a close below its configured High while ${setup.breakSide} remains below Low. Waiting for a fresh move back to High before re-entry.`);
         return session;
       }
-      const lateReentry = entryBar.close >= session.levels[setup.entrySide].targetsPaise[0];
-      const strongContinuation = isStrongGreen(entryBar) && (!lateReentry || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide));
+      const strongContinuation = isStrongGreen(entryBar);
       if (!strongContinuation) return session;
       const nextLevel = nextConfiguredEntryLevel(session.levels[setup.entrySide], entryBar.close);
       if (!nextLevel) return session;
       setup.waitingForHighRetest = false;
       setup.triggerPaise = nextLevel;
       setup.limitPaise = riskManager.ceilTick(setup.triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
-      setup.entryReason = `Strong green re-entry continuation${lateReentry ? ' with volume expansion' : ''}; wait for configured level ${priceText(nextLevel)}`;
+      setup.entryReason = `Strong green re-entry continuation; wait for configured level ${priceText(nextLevel)}`;
       addEvent(session, ts, 'REENTRY_MOMENTUM_CONFIRMED', `${setup.breakSide} remains below Low. Strong green continuation confirmed; waiting for configured level ${priceText(nextLevel)}. Re-entry is not triggered between levels.`);
+    }
+    if (setup.isReentry && entryBar.high >= setup.triggerPaise) {
+      const isTargetLevel = setup.triggerPaise > session.levels[setup.entrySide].highPaise;
+      const needsVolume = setup.triggerPaise >= session.levels[setup.entrySide].targetsPaise[0];
+      const confirmsTouch = isStrongGreen(entryBar) && (!needsVolume || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide));
+      if (isTargetLevel && !confirmsTouch) {
+        addEvent(session, ts, 'REENTRY_LEVEL_WAIT', `Price touched configured level ${priceText(setup.triggerPaise)}, but the completed candle did not confirm with strong green momentum${needsVolume ? ' and volume expansion' : ''}. Continue watching; no entry between levels.`);
+        return session;
+      }
     }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
@@ -292,10 +311,10 @@ function advance(session, rawBars, context = {}) {
   const strongGreen = isStrongGreen(bars[entrySide]);
   const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
   const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
-  const continuationConfirmed = !isReentry || (strongGreen && (!isLateReentry || volumeExpansion));
+  const continuationConfirmed = !isReentry || strongGreen;
   const nextReentryLevel = alreadyAboveHigh ? nextConfiguredEntryLevel(entryLevels, reference) : entryLevels.highPaise;
   const waitForHighRetest = isReentry && alreadyAboveHigh && (!continuationConfirmed || !nextReentryLevel);
-  const rawTrigger = isReentry ? (alreadyAboveHigh && continuationConfirmed && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
+  const rawTrigger = isReentry ? (alreadyAboveHigh && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
   const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
   const limitPaise = riskManager.ceilTick(triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
   const history = context.history || { CE: [], PE: [] };
@@ -306,7 +325,7 @@ function advance(session, rawBars, context = {}) {
   const entryReason = waitForHighRetest
     ? `Re-entry is above ${entrySide} High without ${isLateReentry ? 'strong-candle and volume' : 'strong-green-candle'} confirmation; wait for a completed close below High, then a fresh High reclaim`
     : alreadyAboveHigh && continuationConfirmed
-      ? `${isReentry ? `Re-entry continuation confirmed${isLateReentry ? ' by a strong green candle and volume expansion' : ' by a strong green candle'}` : 'Already above High'}; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`
+      ? (isReentry ? `Strong green re-entry continuation; wait for configured level ${priceText(nextReentryLevel)}` : `Already above High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`)
       : `${entrySide} configured High retest/continuation`;
   session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason, isReentry, waitingForHighRetest: waitForHighRetest, highRetestObserved: false, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
   session.state = 'WAITING_FOR_TRIGGER';
