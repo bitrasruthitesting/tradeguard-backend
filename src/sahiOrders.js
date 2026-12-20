@@ -52,8 +52,9 @@ async function accessToken(force = false) {
   if (cfg.keyType === 'totp') {
     if (!process.env.SAHI_TOTP_SECRET) throw Object.assign(new Error('SAHI_TOTP_SECRET is required for a TOTP key.'), { status: 503, code: 'SAHI_TOTP_MISSING' });
     payload.totp = currentTotp(process.env.SAHI_TOTP_SECRET);
+  } else if (cfg.keyType !== 'regular') {
+    throw Object.assign(new Error('SAHI_KEY_TYPE must be regular or totp.'), { status: 503, code: 'SAHI_KEY_TYPE_INVALID' });
   }
-  if (cfg.keyType !== 'regular') throw Object.assign(new Error('SAHI_KEY_TYPE must be regular or totp.'), { status: 503, code: 'SAHI_KEY_TYPE_INVALID' });
   const result = await responseJson(`${cfg.authBase}/api/v1/apikeys/token`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   if (!result.access_token) throw new Error('SAHI token response did not include an access token.');
   tokenState = { value: result.access_token, expiresAt: result.expires_at ? Date.parse(result.expires_at) : Date.now() + Number(result.expires_in || 3600) * 1000 };
