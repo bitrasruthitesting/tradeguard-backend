@@ -118,8 +118,18 @@ function closeTrade(session, timestamp, exitPaise, reason) {
   addEvent(session, timestamp, 'EXIT', `${reason}; estimated net P&L ₹${netPnlInr.toFixed(2)}.`, { tradeIndex: session.trades.length - 1, exitPaise });
   if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, timestamp, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
   if (netPnlInr < 0) session.cooldownUntilTimestamp = timestamp + session.cooldownBarsAfterLoss * 5 * 60 * 1000;
+  // A trade exit does not consume future valid breaks in the same direction.
+  // Re-entry still needs a completed candle fully below Low and the opposing
+  // leg's configured High trigger; loss cooldown remains in force if enabled.
+  session.consumedBreaks[pos.breakSide] = false;
   session.position = null;
   session.state = session.tradesStarted >= session.maxTradesPerDay ? 'LOCKED' : 'WAITING_FOR_BREAK';
+  if (session.state === 'WAITING_FOR_BREAK') {
+    const cooldownBars = netPnlInr < 0 ? session.cooldownBarsAfterLoss : 0;
+    addEvent(session, timestamp, 'REENTRY_WATCH', cooldownBars
+      ? `Exit complete. Re-entry scan resumes under the same break/High rules after ${cooldownBars} completed 5-minute cooldown candle(s).`
+      : 'Exit complete. Re-entry scan resumes immediately under the same break/High rules.');
+  }
 }
 
 function canStartNewEntry(session, ts) {
@@ -212,10 +222,18 @@ function advance(session, rawBars, context = {}) {
     return session;
   }
   const breakSide = newBreaks[0];
-  session.consumedBreaks[breakSide] = true;
   const entrySide = opposite(breakSide);
   const gate = canStartNewEntry(session, ts);
-  if (!gate.ok) { addEvent(session, ts, 'ENTRY_BLOCKED', `Valid ${breakSide} break found, but entry is blocked by ${gate.reason}.`); return session; }
+  if (!gate.ok) {
+    // Keep a valid breakout available while a configured loss cooldown passes.
+    // Other hard count limits remain terminal for this breakout.
+    if (gate.reason !== 'LOSS_COOLDOWN') session.consumedBreaks[breakSide] = true;
+    addEvent(session, ts, gate.reason === 'LOSS_COOLDOWN' ? 'REENTRY_COOLDOWN' : 'ENTRY_BLOCKED', gate.reason === 'LOSS_COOLDOWN'
+      ? `Valid ${breakSide} break remains under watch; configured loss cooldown has not elapsed.`
+      : `Valid ${breakSide} break found, but the configured ${gate.reason} limit has been reached.`);
+    return session;
+  }
+  session.consumedBreaks[breakSide] = true;
   const entryLevels = session.levels[entrySide];
   const reference = bars[entrySide].close;
   const alreadyAboveHigh = reference >= entryLevels.highPaise;
@@ -231,7 +249,7 @@ function advance(session, rawBars, context = {}) {
   session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason: alreadyAboveHigh ? `Already at/above ${entrySide} High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'} continuation` : `${entrySide} configured High retest/continuation`, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
   session.state = 'WAITING_FOR_TRIGGER';
   const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
-  addEvent(session, ts, 'SIGNAL', `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement. Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; protection is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr, netRewardRisk: rr.ratio });
+  addEvent(session, ts, 'SIGNAL', `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement. Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
   return session;
 }
 
