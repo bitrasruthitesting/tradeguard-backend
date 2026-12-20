@@ -113,9 +113,15 @@ async function recentPaperRuns(limit = 25) {
   return c.find({}, { projection: { _id: 0 } }).sort({ createdAt: -1 }).limit(limit).toArray();
 }
 
+async function latestPaperRunForDateMarket(date, market) {
+  const c = collection('paper_runs');
+  if (!c) return null;
+  return c.findOne({ date, market: String(market || '').toUpperCase() }, { projection: { _id: 0, metrics: 1, createdAt: 1 } , sort: { createdAt: -1 } });
+}
+
 async function close() { clearTimeout(inputCleanupTimer); if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput,
-  savePaperRun, recentPaperRuns, close
+  savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, close
 };

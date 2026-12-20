@@ -13,10 +13,13 @@ function cleanBars(series, label, candleSizeMs) {
 }
 
 function stats(trades, equityCurve) {
+  const grossPnlInr = trades.reduce((sum, item) => sum + Number(item.grossPnlInr || 0), 0);
+  const netPnlInr = trades.reduce((sum, item) => sum + Number(item.netPnlInr || 0), 0);
+  const totalChargesInr = trades.reduce((sum, item) => sum + Number(item.estimatedCostsInr || 0), 0);
   const wins = trades.filter(item => item.netPnlInr > 0);
   const losses = trades.filter(item => item.netPnlInr < 0);
-  const grossWins = wins.reduce((sum, item) => sum + item.netPnlInr, 0);
-  const grossLosses = Math.abs(losses.reduce((sum, item) => sum + item.netPnlInr, 0));
+  const grossWins = wins.reduce((sum, item) => sum + Math.max(0, item.grossPnlInr), 0);
+  const grossLosses = Math.abs(losses.reduce((sum, item) => sum + Math.min(0, item.grossPnlInr), 0));
   let peak = 0;
   let maxDrawdownInr = 0;
   for (const point of equityCurve) {
@@ -33,12 +36,16 @@ function stats(trades, equityCurve) {
   const avgLoss = losses.length ? grossLosses / losses.length : 0;
   return {
     trades: trades.length,
+    entries: trades.length,
     simulatedOrders: trades.length * 2,
-    estimatedChargesInr: trades.reduce((sum, item) => sum + Number(item.estimatedCostsInr || 0), 0),
+    estimatedChargesInr: totalChargesInr,
+    grossPnlInr,
     wins: wins.length,
     losses: losses.length,
     winRatePct: trades.length ? (wins.length / trades.length) * 100 : 0,
-    netPnlInr: trades.reduce((sum, item) => sum + item.netPnlInr, 0),
+    netPnlInr,
+    averageNetPerTradeInr: trades.length ? netPnlInr / trades.length : 0,
+    riskAdjustedReturn: maxDrawdownInr > 0 ? netPnlInr / maxDrawdownInr : (netPnlInr > 0 ? null : 0),
     grossWinsInr: grossWins,
     grossLossesInr: grossLosses,
     profitFactor: grossLosses ? grossWins / grossLosses : (grossWins ? null : 0),
@@ -68,9 +75,12 @@ function runBacktest(request) {
 
   const session = strategy.createSession(request.config || {});
   const equityCurve = [{ timestamp: pairs[0].timestamp, equityInr: 0 }];
+  const history = { CE: [], PE: [] };
   for (const pair of pairs) {
     const previousTradeCount = session.trades.length;
-    strategy.advance(session, pair);
+    strategy.advance(session, pair, { history });
+    history.CE.push(pair.CE);
+    history.PE.push(pair.PE);
     if (session.trades.length > previousTradeCount) equityCurve.push({ timestamp: pair.timestamp, equityInr: session.dayRealizedPnlInr });
   }
   if (session.pending) {
@@ -84,9 +94,10 @@ function runBacktest(request) {
     const exitPaise = Math.max(1, finalBar.close - session.risk.slippagePaisePerUnit);
     const pos = session.position;
     const grossPnlInr = ((exitPaise - pos.entryPaise) * pos.quantity * session.risk.priceMultiplier) / 100;
-    const netPnlInr = grossPnlInr - session.risk.estimatedRoundTripCostsInr;
-    session.trades.push({ side: pos.side, entryTimestamp: pos.entryTimestamp, entryPaise: pos.entryPaise, exitTimestamp: finalBar.timestamp, exitPaise, quantity: pos.quantity, grossPnlInr, estimatedCostsInr: session.risk.estimatedRoundTripCostsInr, netPnlInr, exitReason: 'REPLAY_END', targetHits: pos.targetHits });
+    const netPnlInr = grossPnlInr - pos.estimatedCostsInr;
+    session.trades.push({ side: pos.side, breakSide: pos.breakSide, entryTimestamp: pos.entryTimestamp, entryPaise: pos.entryPaise, exitTimestamp: finalBar.timestamp, exitPaise, quantity: pos.quantity, lots: pos.lots, grossPnlInr, estimatedCostsInr: pos.estimatedCostsInr, netPnlInr, exitReason: 'REPLAY_END', targetHits: pos.targetHits, originalTargetsPaise: pos.originalTargetsPaise, effectiveTargetsPaise: pos.effectiveTargetsPaise, skippedTargetsPaise: pos.skippedTargetsPaise, estimatedRiskInr: pos.estimatedRiskInr });
     session.dayRealizedPnlInr += netPnlInr;
+    session.executedOrders += 1;
     session.events.push({ timestamp: finalBar.timestamp, type: 'EXIT', message: `Replay ended; position valued at the last completed close. Estimated net P&L ₹${netPnlInr.toFixed(2)}.`, exitPaise });
     session.position = null;
     equityCurve.push({ timestamp: finalBar.timestamp, equityInr: session.dayRealizedPnlInr });
@@ -104,7 +115,10 @@ function runBacktest(request) {
     assumptions: [
       'Only completed candles with matching timestamps were replayed.',
       'Stop levels are evaluated before target levels when one candle touches both.',
-      'An entry gapping beyond its stop-limit range is skipped; an already-cleared High uses the configured current-price offset.',
+    `An entry gapping beyond its stop-limit range is skipped; an already-cleared High waits for current premium + ₹${session.market === 'GOLDM' ? '20.00' : '5.00'} and a ₹0.50 stop-limit gap.`,
+    'Targets at or below the actual fill are skipped. Remaining targets are renumbered as Effective T1, T2, and so on.',
+    'Initial stop uses configured Low, recent three-bar swing and 2×ATR structure, then is sized down by whole lots to respect per-trade and daily caps.',
+    `Loss re-entry waits ${session.cooldownBarsAfterLoss} completed 5-minute candle(s); minimum net reward/risk is ${session.minNetRewardRisk.toFixed(2)}.`,
       'Charges and slippage use the supplied estimates; actual fills may differ.',
       'Positions open at the end of provided data are valued at the final completed close.'
     ]

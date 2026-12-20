@@ -120,8 +120,16 @@ app.post('/api/paper/runs', appAuth.requireOwnerSession, async (req, res) => {
 app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const { runBacktest } = require('./backtestEngine');
-    const result = runBacktest(req.body || {});
-    const saved = { id: crypto.randomUUID(), ...result, configuration: req.body?.config || {} };
+    const requestBody = req.body || {};
+    const market = String(requestBody.config?.market || '').toUpperCase();
+    const otherMarket = market === 'NIFTY' ? 'GOLDM' : market === 'GOLDM' ? 'NIFTY' : null;
+    const otherRun = otherMarket ? await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket) : null;
+    const otherLossInr = Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0));
+    const effectiveRequest = { ...requestBody, config: { ...(requestBody.config || {}), dailyLossSoFarInr: otherLossInr } };
+    const result = runBacktest(effectiveRequest);
+    result.dailyRiskContext = { combinedDailyLossCapInr: 5000, otherMarketLossCountedInr: otherLossInr, otherMarket: otherRun ? otherMarket : null };
+    if (otherLossInr > 0) result.assumptions.push(`Combined NIFTY/GOLDM daily loss budget counts ₹${otherLossInr.toFixed(2)} net loss from the latest ${otherMarket} replay saved for this date.`);
+    const saved = { id: crypto.randomUUID(), ...result, configuration: effectiveRequest.config };
     await mongoStore.savePaperRun(saved);
     res.json({ result: saved, persisted: mongoStore.status().connected });
   } catch (error) {
