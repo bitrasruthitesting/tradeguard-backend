@@ -33,7 +33,7 @@ app.get('/api/health', (_req, res) => res.json({
   mode: 'Trade Guardian rebuild',
   storage: mongoStore.status(),
   marketData: marketData.status(),
-  liveTrading: { enabled: false, orderJournal: sahiOrders.status() },
+  liveTrading: { enabled: false, orderWriteApiEnabled: sahiOrders.status().writeEnabled, automaticStrategyExecutionEnabled: false, orderJournal: sahiOrders.status() },
   backtesting: { enabled: true, mode: 'PAPER_ONLY', source: 'uploaded_or_SAHI_historical_candles' }
 }));
 
@@ -179,10 +179,28 @@ app.post('/api/market/quotes', appAuth.requireOwnerSession, async (req, res) => 
 app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
   try {
     const result = await sahiOrders.orders();
-    res.json({ orders: Array.isArray(result.orders) ? result.orders : [], fetchedAt: Date.now(), liveExecutionEnabled: false });
+    res.json({ orders: Array.isArray(result.orders) ? result.orders : [], fetchedAt: Date.now(), liveExecutionEnabled: false, orderWriteApiEnabled: sahiOrders.status().writeEnabled });
   } catch (error) {
     res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_BOOK_UNAVAILABLE' });
   }
+});
+
+app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const result = await sahiOrders.placeOrder(req.body);
+    res.status(201).json(result);
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'SAHI_ORDER_PLACE_FAILED' }); }
+});
+app.put('/api/live/orders/:orderId', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    res.json(await sahiOrders.modifyOrder(req.params.orderId, req.body));
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'SAHI_ORDER_MODIFY_FAILED' }); }
+});
+app.delete('/api/live/orders/:orderId', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    await sahiOrders.cancelOrder(req.params.orderId);
+    res.status(204).end();
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'SAHI_ORDER_CANCEL_FAILED' }); }
 });
 
 app.use((_req, res) => res.status(404).json({ error: 'This endpoint is not part of the current rebuild.' }));

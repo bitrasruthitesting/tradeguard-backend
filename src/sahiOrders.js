@@ -2,9 +2,6 @@
 
 const crypto = require('node:crypto');
 
-// Read-only order-book access for the live trading journal. Order submission is
-// intentionally kept out of this module until a persistent execution/recovery
-// worker is in place.
 let tokenState = null;
 
 function config() {
@@ -48,7 +45,7 @@ function currentTotp(secret) {
 async function accessToken(force = false) {
   const cfg = config();
   if (!force && tokenState && tokenState.expiresAt - Date.now() > 120000) return tokenState.value;
-  const payload = { key_id: cfg.keyId, secret: cfg.secret, scopes: ['orders.read'] };
+  const payload = { key_id: cfg.keyId, secret: cfg.secret, scopes: ['orders.read', 'orders.write'] };
   if (cfg.keyType === 'totp') {
     if (!process.env.SAHI_TOTP_SECRET) throw Object.assign(new Error('SAHI_TOTP_SECRET is required for a TOTP key.'), { status: 503, code: 'SAHI_TOTP_MISSING' });
     payload.totp = currentTotp(process.env.SAHI_TOTP_SECRET);
@@ -73,8 +70,48 @@ async function orders() {
   }
 }
 
-function status() {
-  return { configured: ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim())), readScope: 'orders.read' };
+function writesEnabled() { return String(process.env.SAHI_LIVE_ORDERS_ENABLED || '').trim().toLowerCase() === 'true'; }
+function requireWritesEnabled() {
+  if (!writesEnabled()) throw Object.assign(new Error('Live SAHI order writes are disabled. Set SAHI_LIVE_ORDERS_ENABLED=true only after reviewing the live-order setup.'), { status: 503, code: 'LIVE_ORDER_WRITES_DISABLED' });
+}
+function validateOrder(input) {
+  const order = input || {};
+  if (!['NSE', 'NFO', 'BSE', 'BFO'].includes(order.exchange_segment)) throw new Error('Invalid SAHI exchange_segment.');
+  if (typeof order.symbol !== 'string' || !order.symbol.trim()) throw new Error('Exact scrip-master symbol is required.');
+  if (!['B', 'S'].includes(order.txn_type)) throw new Error('txn_type must be B or S.');
+  if (!Number.isSafeInteger(order.qty) || order.qty <= 0) throw new Error('qty must be positive whole units.');
+  if (!['LMT', 'MKT', 'SL-LMT', 'SL-MKT'].includes(order.order_type)) throw new Error('Unsupported SAHI order type.');
+  if (!['C', 'I', 'M', 'F'].includes(order.product)) throw new Error('Unsupported SAHI product.');
+  if (!['DAY', 'IOC'].includes(order.validity)) throw new Error('validity must be DAY or IOC.');
+  if (!Number.isSafeInteger(order.price) || order.price < 0 || ((order.order_type === 'LMT' || order.order_type === 'SL-LMT') && order.price <= 0)) throw new Error('price must be integer paise (positive for limit orders).');
+  if (['SL-LMT', 'SL-MKT'].includes(order.order_type) && (!Number.isSafeInteger(order.trigger_price) || order.trigger_price <= 0)) throw new Error('Stop orders require trigger_price in integer paise.');
+  return order;
+}
+async function placeOrder(input) {
+  requireWritesEnabled();
+  const cfg = config();
+  const body = validateOrder(input);
+  const token = await accessToken();
+  return responseJson(`${cfg.apiBase}/v1/orders`, { method: 'POST', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+}
+async function cancelOrder(orderId) {
+  requireWritesEnabled();
+  if (!/^\d{8,32}$/.test(String(orderId || ''))) throw new Error('Invalid SAHI order ID.');
+  const cfg = config(); const token = await accessToken();
+  return responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}`, accept: 'application/json' } });
+}
+async function modifyOrder(orderId, input) {
+  requireWritesEnabled();
+  if (!/^\d{8,32}$/.test(String(orderId || ''))) throw new Error('Invalid SAHI order ID.');
+  const body = input || {};
+  const allowed = ['qty', 'price', 'order_type', 'validity', 'trigger_price', 'disclosed_qty', 'market_protection'];
+  if (!Object.keys(body).length || Object.keys(body).some(key => !allowed.includes(key))) throw new Error('Supply one or more supported SAHI order changes.');
+  const cfg = config(); const token = await accessToken();
+  return responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'PUT', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) });
 }
 
-module.exports = { orders, status };
+function status() {
+  return { configured: ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim())), requestedScopes: ['orders.read', 'orders.write'], writeEnabled: writesEnabled() };
+}
+
+module.exports = { orders, placeOrder, cancelOrder, modifyOrder, status };
