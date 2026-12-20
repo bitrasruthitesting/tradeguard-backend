@@ -106,11 +106,6 @@ function protectiveStop(session, history, side, entryPaise, quantity = session.r
   const costs = riskManager.estimatedCostsInr(risk, quantity);
   return { stopPaise, estimatedRiskInr: ((entryPaise - stopPaise) * quantity * risk.priceMultiplier) / 100 + costs };
 }
-function priorTargetAnchor(session, side, entryPaise) {
-  const level = session.levels[side];
-  const priorLevels = [level.highPaise, ...level.targetsPaise].filter(value => value < entryPaise);
-  return priorLevels.length ? priorLevels[priorLevels.length - 1] : level.highPaise;
-}
 function targetPlan(session, side, entryPaise) {
   const originals = session.levels[side].targetsPaise;
   const remaining = originals.filter(value => value > entryPaise);
@@ -185,11 +180,12 @@ function advance(session, rawBars, context = {}) {
     if (held.low <= pos.stopPaise) { closeTrade(session, ts, roundedSellFill(pos.stopPaise, held, session.risk), pos.stopPaise > pos.entryPaise ? 'TRAILING_STOP' : 'PROTECTIVE_STOP'); return session; }
     const targets = pos.effectiveTargetsPaise;
     const volumeReversal = held.close < held.open && hasVolumeExpansion(held, context.history || {}, pos.side);
-    const reversalLevel = pos.preTargetAnchorPaise || pos.entryReferencePaise;
-    const reversalConfirmed = held.close < reversalLevel && volumeReversal;
+    const reversalLevel = Math.max(pos.stopPaise, pos.entryReferencePaise - session.preTargetReversalBufferPaise);
+    const reversalTouched = held.low <= reversalLevel;
     if (pos.targetHits === 0 && targets.length && held.high < targets[0]
-      && reversalConfirmed) {
-      closeTrade(session, ts, roundedSellFill(held.close, held, session.risk), 'PRE_T1_HIGH_VOLUME_CLOSE_BELOW_ANCHOR'); return session;
+      && (reversalTouched || (volumeReversal && held.close < pos.entryPaise))) {
+      const exitReference = reversalTouched ? reversalLevel : held.close;
+      closeTrade(session, ts, roundedSellFill(exitReference, held, session.risk), reversalTouched ? 'PRE_T1_REVERSAL_LEVEL_TOUCHED' : 'PRE_T1_HIGH_VOLUME_REVERSAL'); return session;
     }
     for (let index = pos.targetHits; index < targets.length; index += 1) {
       const target = targets[index];
@@ -197,7 +193,7 @@ function advance(session, rawBars, context = {}) {
       pos.targetHits = index + 1;
       addEvent(session, ts, 'TARGET', `Effective T${index + 1} reached at ${priceText(target)} (original ${priceText(target)}).`, { target: index + 1, pricePaise: target });
       let nextStop = pos.stopPaise;
-      if (index === 0) nextStop = Math.max(nextStop, pos.preTargetAnchorPaise || pos.entryPaise);
+      if (index === 0) nextStop = Math.max(nextStop, Math.round(pos.entryPaise + (target - pos.entryPaise) * session.firstTargetProtectPct / 100));
       else if (index === 1) nextStop = Math.max(nextStop, targets[0]);
       else nextStop = Math.max(nextStop, targets[index - 1]);
       nextStop = riskManager.floorTick(nextStop, session.risk.tickSizePaise);
@@ -250,15 +246,14 @@ function advance(session, rawBars, context = {}) {
     const allowed = canStartNewEntry(session, ts);
     if (!allowed.ok) { addEvent(session, ts, 'ENTRY_BLOCKED', `Entry blocked: ${allowed.reason}.`); session.pending = null; session.state = 'WAITING_FOR_BREAK'; return session; }
     const rr = rewardRisk(session, setup.entrySide, fillPaise, stopPaise, quantity, plan.effectiveTargetsPaise);
-    const preTargetAnchorPaise = priorTargetAnchor(session, setup.entrySide, fillPaise);
-    session.position = { side: setup.entrySide, breakSide: setup.breakSide, entryTimestamp: ts, entryPaise: fillPaise, entryReferencePaise: setup.entryReferencePaise, preTargetAnchorPaise, quantity, lots, stopPaise, targetHits: 0, estimatedCostsInr: riskManager.estimatedCostsInr(session.risk, quantity),
+    session.position = { side: setup.entrySide, breakSide: setup.breakSide, entryTimestamp: ts, entryPaise: fillPaise, entryReferencePaise: setup.entryReferencePaise, quantity, lots, stopPaise, targetHits: 0, estimatedCostsInr: riskManager.estimatedCostsInr(session.risk, quantity),
       originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, estimatedRiskInr: protection.estimatedRiskInr,
       maxFavorableExcursionPaise: 0, maxAdverseExcursionPaise: 0 };
     session.pending = null; session.tradesStarted += 1; session.executedOrders += 1; session.state = 'IN_POSITION';
     if (setup.isReentry) session.reentryEligible = false;
     const skippedText = plan.skippedTargetsPaise.length ? `; skipped original targets ${plan.skippedTargetsPaise.map(priceText).join(', ')}` : '';
     addEvent(session, ts, 'ENTRY', `Paper ${setup.entrySide} entry at ${priceText(fillPaise)}; post-entry protective stop ${priceText(stopPaise)}; ${lots} lot(s). Original target ladder: ${plan.originalTargetsPaise.map(priceText).join(', ') || 'none'}. Effective ladder from this fill: ${plan.effectiveTargetsPaise.map(priceText).join(', ') || 'none'}${skippedText}.`, { side: setup.entrySide, entryPaise: fillPaise, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, reason: setup.entryReason, lots, quantity, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr, netRewardRisk: rr.ratio });
-    addEvent(session, ts, 'PROTECTIVE_STOP_SET', `Entry was allowed; initial stop ${priceText(stopPaise)} is below the prior support anchor ${priceText(preTargetAnchorPaise)} with a volatility buffer. A bearish expanded-volume close below that anchor exits before Effective T1; after T1 the stop ratchets to the anchor, and after T2 to T1. Estimated risk ₹${protection.estimatedRiskInr.toFixed(2)} can be exceeded by gaps/slippage.`, { stopPaise, preTargetAnchorPaise, estimatedRiskInr: protection.estimatedRiskInr });
+    addEvent(session, ts, 'PROTECTIVE_STOP_SET', `Entry was allowed; initial stop set to ${priceText(stopPaise)} below structural/volatility support. Estimated trade risk is ₹${protection.estimatedRiskInr.toFixed(2)} and may exceed the configured per-trade cap; the stop trails upward after targets. Gaps and slippage can exceed the estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr });
     if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, ts, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
     if (bars[setup.breakSide].high >= breakLevels.lowPaise + session.oppositeRecoveryPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'OPPOSITE_LEG_RECOVERY_SAME_BAR');
     else if (entryBar.low <= stopPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'PROTECTIVE_STOP_SAME_BAR');
