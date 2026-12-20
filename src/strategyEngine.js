@@ -111,6 +111,9 @@ function targetPlan(session, side, entryPaise) {
   const remaining = originals.filter(value => value > entryPaise);
   return { originalTargetsPaise: originals.slice(), effectiveTargetsPaise: remaining, skippedTargetsPaise: originals.filter(value => value <= entryPaise) };
 }
+function nextConfiguredEntryLevel(levels, pricePaise) {
+  return [levels.highPaise, ...levels.targetsPaise].find(value => value >= pricePaise) ?? null;
+}
 function rewardRisk(session, side, entryPaise, stopPaise, quantity, effectiveTargetsPaise) {
   if (!effectiveTargetsPaise.length) return { ratio: 0, netRewardInr: 0, netRiskInr: 0 };
   const risk = session.risk;
@@ -225,11 +228,13 @@ function advance(session, rawBars, context = {}) {
       const lateReentry = entryBar.close >= session.levels[setup.entrySide].targetsPaise[0];
       const strongContinuation = isStrongGreen(entryBar) && (!lateReentry || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide));
       if (!strongContinuation) return session;
+      const nextLevel = nextConfiguredEntryLevel(session.levels[setup.entrySide], entryBar.close);
+      if (!nextLevel) return session;
       setup.waitingForHighRetest = false;
-      setup.triggerPaise = riskManager.ceilTick(entryBar.close, session.risk.tickSizePaise);
+      setup.triggerPaise = nextLevel;
       setup.limitPaise = riskManager.ceilTick(setup.triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
-      setup.entryReason = `Re-entry momentum confirmed above ${setup.entrySide} High by a strong green completed candle${lateReentry ? ' with volume expansion' : ''}; enter at its close`;
-      addEvent(session, ts, 'REENTRY_MOMENTUM_CONFIRMED', `${setup.breakSide} remains below Low. ${setup.entrySide} stayed above High and printed a strong green completed candle${lateReentry ? ' with volume at least 20% above its recent average' : ''}; re-entry is triggered at this candle close (${priceText(setup.triggerPaise)}).`);
+      setup.entryReason = `Strong green re-entry continuation${lateReentry ? ' with volume expansion' : ''}; wait for configured level ${priceText(nextLevel)}`;
+      addEvent(session, ts, 'REENTRY_MOMENTUM_CONFIRMED', `${setup.breakSide} remains below Low. Strong green continuation confirmed; waiting for configured level ${priceText(nextLevel)}. Re-entry is not triggered between levels.`);
     }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
@@ -288,8 +293,9 @@ function advance(session, rawBars, context = {}) {
   const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
   const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
   const continuationConfirmed = !isReentry || (strongGreen && (!isLateReentry || volumeExpansion));
-  const waitForHighRetest = isReentry && alreadyAboveHigh && !continuationConfirmed;
-  const rawTrigger = alreadyAboveHigh && continuationConfirmed ? reference + offset : entryLevels.highPaise;
+  const nextReentryLevel = alreadyAboveHigh ? nextConfiguredEntryLevel(entryLevels, reference) : entryLevels.highPaise;
+  const waitForHighRetest = isReentry && alreadyAboveHigh && (!continuationConfirmed || !nextReentryLevel);
+  const rawTrigger = isReentry ? (alreadyAboveHigh && continuationConfirmed && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
   const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
   const limitPaise = riskManager.ceilTick(triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
   const history = context.history || { CE: [], PE: [] };
