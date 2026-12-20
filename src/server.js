@@ -137,6 +137,27 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
   }
 });
 
+app.post('/api/paper/monitor', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const { runBacktest } = require('./backtestEngine');
+    const requestBody = req.body || {};
+    const market = String(requestBody.config?.market || '').toUpperCase();
+    if (!validMarket(market) || requestBody.date !== mongoStore.todayIST()) return res.status(400).json({ error: 'Live read-only monitoring requires NIFTY or GOLDM candles from today in IST.' });
+    const otherMarket = market === 'NIFTY' ? 'GOLDM' : 'NIFTY';
+    const otherRun = await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket);
+    const config = { ...(requestBody.config || {}), dailyLossSoFarInr: Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0)) };
+    const isCompleted = row => {
+      const timestamp = Number(Array.isArray(row) ? row[0] : row?.timestamp);
+      return Number.isSafeInteger(timestamp) && timestamp + 5 * 60 * 1000 <= Date.now();
+    };
+    const ceCandles = (requestBody.ceCandles || []).filter(isCompleted);
+    const peCandles = (requestBody.peCandles || []).filter(isCompleted);
+    if (!ceCandles.length || !peCandles.length) return res.status(425).json({ error: 'Waiting for completed paired SAHI 5-minute candles for today.' });
+    const result = runBacktest({ ...requestBody, config, ceCandles, peCandles, source: 'SAHI_LIVE_READ_ONLY' });
+    res.json({ monitoring: true, brokerOrdersEnabled: false, result });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
+
 app.get('/api/market/contracts', appAuth.requireOwnerSession, async (req, res) => {
   try { res.json(await marketData.contracts(req.query.market, req.query.date || null)); }
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'CONTRACTS_UNAVAILABLE' }); }
