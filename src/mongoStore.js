@@ -32,7 +32,8 @@ async function initialize() {
   await Promise.all([
     db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
     db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
-    db.collection('paper_runs').createIndex({ createdAt: -1 })
+    db.collection('paper_runs').createIndex({ createdAt: -1 }),
+    db.collection('live_plans').createIndex({ market: 1, date: 1 }, { unique: true })
   ]);
   await strategyInputs.deleteMany({ scope: { $ne: 'paper' }, expiresAt: { $lte: new Date() } });
   await strategyInputs.updateMany({ scope: { $ne: 'paper' }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
@@ -101,6 +102,7 @@ async function deleteInput(scope, market, date) {
   await c.deleteOne({ scope, market, date });
 }
 
+
 async function savePaperRun(run) {
   const c = collection('paper_runs');
   if (!c) return;
@@ -119,9 +121,33 @@ async function latestPaperRunForDateMarket(date, market) {
   return c.findOne({ date, market: String(market || '').toUpperCase() }, { projection: { _id: 0, metrics: 1, createdAt: 1 } , sort: { createdAt: -1 } });
 }
 
+async function saveLivePlan(plan) {
+  const c = collection('live_plans');
+  if (!c) throw new Error('MongoDB persistence is unavailable; live plans cannot be safely resumed.');
+  await c.updateOne({ market: plan.market, date: plan.date }, { $set: { ...plan, updatedAt: new Date() } }, { upsert: true });
+}
+
+async function getLivePlan(market, date) {
+  const c = collection('live_plans');
+  if (!c) return null;
+  return c.findOne({ market: String(market).toUpperCase(), date }, { projection: { _id: 0 } });
+}
+
+async function activeLivePlans(date) {
+  const c = collection('live_plans');
+  if (!c) return [];
+  return c.find({ date, enabled: true }, { projection: { _id: 0 } }).toArray();
+}
+
+async function disableLivePlans(date) {
+  const c = collection('live_plans');
+  if (!c) return;
+  await c.updateMany({ date }, { $set: { enabled: false, updatedAt: new Date() } });
+}
+
 async function close() { clearTimeout(inputCleanupTimer); if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput,
-  savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, close
+  savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, saveLivePlan, getLivePlan, activeLivePlans, disableLivePlans, close
 };

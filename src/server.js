@@ -8,6 +8,7 @@ const appAuth = require('./appAuth');
 const marketData = require('./sahiMarketData');
 const sahiOrders = require('./sahiOrders');
 const liveArm = require('./liveArm');
+const liveExecution = require('./liveExecution');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -34,7 +35,7 @@ app.get('/api/health', (_req, res) => res.json({
   mode: 'Trade Guardian rebuild',
   storage: mongoStore.status(),
   marketData: marketData.status(),
-  liveTrading: { enabled: false, armed: liveArm.status(mongoStore.todayIST()).armed, orderWriteApiEnabled: sahiOrders.status().writeEnabled, automaticStrategyExecutionEnabled: false, orderJournal: sahiOrders.status() },
+  liveTrading: { enabled: liveArm.status(mongoStore.todayIST()).armed && sahiOrders.status().writeEnabled, armed: liveArm.status(mongoStore.todayIST()).armed, orderWriteApiEnabled: sahiOrders.status().writeEnabled, automaticStrategyExecutionEnabled: liveExecution.status().length > 0, plans: liveExecution.status(), orderJournal: sahiOrders.status() },
   backtesting: { enabled: true, mode: 'PAPER_ONLY', source: 'uploaded_or_SAHI_historical_candles' }
 }));
 
@@ -186,14 +187,24 @@ app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
   }
 });
 app.get('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.status(mongoStore.todayIST())));
-app.post('/api/live/arm', appAuth.requireOwnerSession, (req, res) => {
-  try { res.json(liveArm.arm(mongoStore.todayIST(), req.body?.key)); }
-  catch (error) { res.status(error.status || 400).json({ error: error.message }); }
+app.get('/api/live/status', appAuth.requireOwnerSession, (_req, res) => res.json({ arm: liveArm.status(mongoStore.todayIST()), plans: liveExecution.status(), orderWriteApiEnabled: sahiOrders.status().writeEnabled }));
+app.post('/api/live/arm', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    if (!sahiOrders.status().writeEnabled) return res.status(503).json({ error: 'Configure the SAHI order credentials and LIVE_ORDER_ARM_KEY in the backend environment before arming.' });
+    const armed = liveArm.arm(mongoStore.todayIST(), req.body?.key);
+    const plan = await liveExecution.armMarket(req.body?.plan || {});
+    res.json({ ...armed, plan });
+  }
+  catch (error) { liveArm.disarm(); res.status(error.status || 400).json({ error: error.message }); }
 });
-app.delete('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.disarm()));
+app.delete('/api/live/arm', appAuth.requireOwnerSession, async (_req, res) => {
+  try { const execution = await liveExecution.disarm(); res.json({ ...liveArm.disarm(), execution }); }
+  catch (error) { res.status(error.status || 503).json({ error: error.message }); }
+});
 
 app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {
   try {
+    if (!liveArm.status(mongoStore.todayIST()).armed) return res.status(403).json({ error: 'Enter today’s LIVE_ORDER_ARM_KEY before sending a live SAHI order.' });
     const result = await sahiOrders.placeOrder(req.body);
     res.status(201).json(result);
   } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'SAHI_ORDER_PLACE_FAILED' }); }
@@ -217,7 +228,8 @@ const host = process.env.HOST || '127.0.0.1';
 async function start() {
   const connected = await mongoStore.initialize();
   if (process.env.MONGODB_URI && !connected) throw new Error('MongoDB was configured but could not be initialized.');
-  app.listen(port, host, () => console.log(`Trade Guardian API listening on http://${host}:${port}; MongoDB ${connected ? 'connected' : 'not configured'}. Market data is read-only; live order execution is disabled.`));
+  liveExecution.resumeArmedPlans();
+  app.listen(port, host, () => console.log(`Trade Guardian API listening on http://${host}:${port}; MongoDB ${connected ? 'connected' : 'not configured'}. Current shared strategy is used for live plans; automatic orders require configured SAHI order credentials and the daily arm key.`));
 }
 
 if (require.main === module) start().catch(error => { console.error(error); process.exitCode = 1; });

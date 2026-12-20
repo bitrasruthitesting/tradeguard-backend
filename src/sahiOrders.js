@@ -45,7 +45,7 @@ function currentTotp(secret) {
 async function accessToken(force = false) {
   const cfg = config();
   if (!force && tokenState && tokenState.expiresAt - Date.now() > 120000) return tokenState.value;
-  const payload = { key_id: cfg.keyId, secret: cfg.secret, scopes: ['orders.read', 'orders.write'] };
+  const payload = { key_id: cfg.keyId, secret: cfg.secret, scopes: ['orders.read', 'orders.write', 'positions.read', 'marketdata.read'] };
   if (cfg.keyType === 'totp') {
     if (!process.env.SAHI_TOTP_SECRET) throw Object.assign(new Error('SAHI_TOTP_SECRET is required for a TOTP key.'), { status: 503, code: 'SAHI_TOTP_MISSING' });
     payload.totp = currentTotp(process.env.SAHI_TOTP_SECRET);
@@ -70,9 +70,20 @@ async function orders() {
   }
 }
 
-function writesEnabled() { return String(process.env.SAHI_LIVE_ORDERS_ENABLED || '').trim().toLowerCase() === 'true'; }
+async function positions() {
+  const cfg = config();
+  let token = await accessToken();
+  const fetchPositions = value => responseJson(`${cfg.apiBase}/v1/positions`, { headers: { authorization: `Bearer ${value}`, accept: 'application/json' } });
+  try { return await fetchPositions(token); }
+  catch (error) { if (error.status !== 401) throw error; token = await accessToken(true); return fetchPositions(token); }
+}
+
+function writesEnabled() {
+  return Boolean(String(process.env.LIVE_ORDER_ARM_KEY || '').trim())
+    && ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim()));
+}
 function requireWritesEnabled() {
-  if (!writesEnabled()) throw Object.assign(new Error('Live SAHI order writes are disabled. Set SAHI_LIVE_ORDERS_ENABLED=true only after reviewing the live-order setup.'), { status: 503, code: 'LIVE_ORDER_WRITES_DISABLED' });
+  if (!writesEnabled()) throw Object.assign(new Error('SAHI live order writes need configured order credentials and LIVE_ORDER_ARM_KEY.'), { status: 503, code: 'LIVE_ORDER_WRITES_DISABLED' });
 }
 function validateOrder(input) {
   const order = input || {};
@@ -111,7 +122,7 @@ async function modifyOrder(orderId, input) {
 }
 
 function status() {
-  return { configured: ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim())), requestedScopes: ['orders.read', 'orders.write'], writeEnabled: writesEnabled() };
+  return { configured: ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim())), requestedScopes: ['orders.read', 'orders.write', 'positions.read', 'marketdata.read'], writeEnabled: writesEnabled() };
 }
 
-module.exports = { orders, placeOrder, cancelOrder, modifyOrder, status };
+module.exports = { orders, positions, placeOrder, cancelOrder, modifyOrder, status };

@@ -237,6 +237,7 @@ function advance(session, rawBars, context = {}) {
         setup.triggerPaise = entryHigh;
         setup.limitPaise = riskManager.ceilTick(entryHigh + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
         addEvent(session, ts, 'REENTRY_RETEST_CONFIRMED', `${setup.entrySide} completed a close below its configured High while ${setup.breakSide} remains below Low. Waiting for a fresh move back to High before re-entry.`);
+        addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} completed the High retest while ${setup.breakSide} remains below Low. A new ₹0.50 stop-limit trigger is ready at High.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: 'Fresh High reclaim after completed close below High' });
         return session;
       }
       const strongContinuation = isStrongGreen(entryBar);
@@ -248,6 +249,7 @@ function advance(session, rawBars, context = {}) {
       setup.limitPaise = riskManager.ceilTick(setup.triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
       setup.entryReason = `Strong green re-entry continuation; wait for configured level ${priceText(nextLevel)}`;
       addEvent(session, ts, 'REENTRY_MOMENTUM_CONFIRMED', `${setup.breakSide} remains below Low. Strong green continuation confirmed; waiting for configured level ${priceText(nextLevel)}. Re-entry is not triggered between levels.`);
+      addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} passed the shared re-entry candle confirmation; the broker trigger is ready at configured level ${priceText(nextLevel)}.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: setup.entryReason });
     }
     if (setup.isReentry && entryBar.high >= setup.triggerPaise) {
       const isTargetLevel = setup.triggerPaise > session.levels[setup.entrySide].highPaise;
@@ -257,6 +259,7 @@ function advance(session, rawBars, context = {}) {
         addEvent(session, ts, 'REENTRY_LEVEL_WAIT', `Price touched configured level ${priceText(setup.triggerPaise)}, but the completed candle did not confirm with strong green momentum${needsVolume ? ' and volume expansion' : ''}. Continue watching; no entry between levels.`);
         return session;
       }
+      if (isTargetLevel) addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} completed the required strong-green target-level re-entry confirmation.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: setup.entryReason });
     }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
@@ -337,7 +340,7 @@ function advance(session, rawBars, context = {}) {
   const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
   const eventType = isReentry ? 'REENTRY_SIGNAL' : 'SIGNAL';
   const reentryRule = isReentry ? ` Re-entry check: ${breakSide} is still fully below its configured Low. ${entryReason}.` : '';
-  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
+  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, orderReady: !waitForHighRetest, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
   return session;
 }
 
