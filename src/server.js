@@ -6,6 +6,7 @@ const cors = require('cors');
 const mongoStore = require('./mongoStore');
 const appAuth = require('./appAuth');
 const marketData = require('./sahiMarketData');
+const sahiOrders = require('./sahiOrders');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -32,7 +33,7 @@ app.get('/api/health', (_req, res) => res.json({
   mode: 'Trade Guardian rebuild',
   storage: mongoStore.status(),
   marketData: marketData.status(),
-  liveTrading: { enabled: false },
+  liveTrading: { enabled: false, orderJournal: sahiOrders.status() },
   backtesting: { enabled: true, mode: 'PAPER_ONLY', source: 'uploaded_or_SAHI_historical_candles' }
 }));
 
@@ -173,6 +174,15 @@ app.get('/api/market/candles', appAuth.requireOwnerSession, async (req, res) => 
 app.post('/api/market/quotes', appAuth.requireOwnerSession, async (req, res) => {
   try { res.json(await marketData.quotes(req.body?.instrumentIds)); }
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message, code: error.code || 'QUOTES_UNAVAILABLE', ...(error.retryAfter ? { retryAfter: error.retryAfter } : {}) }); }
+});
+
+app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
+  try {
+    const result = await sahiOrders.orders();
+    res.json({ orders: Array.isArray(result.orders) ? result.orders : [], fetchedAt: Date.now(), liveExecutionEnabled: false });
+  } catch (error) {
+    res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_BOOK_UNAVAILABLE' });
+  }
 });
 
 app.use((_req, res) => res.status(404).json({ error: 'This endpoint is not part of the current rebuild.' }));
