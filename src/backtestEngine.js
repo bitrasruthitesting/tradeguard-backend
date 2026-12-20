@@ -33,6 +33,8 @@ function stats(trades, equityCurve) {
   const avgLoss = losses.length ? grossLosses / losses.length : 0;
   return {
     trades: trades.length,
+    simulatedOrders: trades.length * 2,
+    estimatedChargesInr: trades.reduce((sum, item) => sum + Number(item.estimatedCostsInr || 0), 0),
     wins: wins.length,
     losses: losses.length,
     winRatePct: trades.length ? (wins.length / trades.length) * 100 : 0,

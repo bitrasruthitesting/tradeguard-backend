@@ -89,6 +89,9 @@ test('breakout is signaled on a full-range-below-Low candle, then opposite recov
   assert.equal(result.trades.length, 1);
   assert.equal(result.trades[0].side, 'CE');
   assert.equal(result.trades[0].exitReason, 'OPPOSITE_LEG_RECOVERY');
+  assert.equal(result.metrics.trades, 1);
+  assert.equal(result.metrics.simulatedOrders, 2);
+  assert.equal(result.metrics.estimatedChargesInr, 20);
   assert.ok(result.events.some(event => event.type === 'SIGNAL'));
   assert.ok(result.events.some(event => event.type === 'ENTRY'));
 });
