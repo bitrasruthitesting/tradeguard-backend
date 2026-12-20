@@ -46,7 +46,7 @@ function createSession(config = {}) {
     maxTradesPerDay: Math.max(1, Math.min(100, Math.floor(Number(config.maxTradesPerDay || 20)))),
     minNetRewardRisk: Math.max(0.5, Number(config.minNetRewardRisk ?? DEFAULTS.minNetRewardRisk)),
     cooldownBarsAfterLoss: Math.max(0, Math.min(100, Math.floor(Number(config.cooldownBarsAfterLoss ?? DEFAULTS.cooldownBarsAfterLoss)))),
-    cooldownUntilTimestamp: 0, lastProcessedTimestamp: 0, orderWarningThreshold: Math.max(1, Math.floor(Number(config.orderWarningThreshold || DEFAULTS.orderWarningThreshold))),
+    cooldownUntilTimestamp: 0, lastProcessedTimestamp: 0, reentryEligible: false, orderWarningThreshold: Math.max(1, Math.floor(Number(config.orderWarningThreshold || DEFAULTS.orderWarningThreshold))),
     firstTargetProtectPct: Math.max(0, Math.min(100, Number(config.firstTargetProtectPct ?? DEFAULTS.firstTargetProtectPct))),
     stopLimitOffsetPaise: Number(config.stopLimitOffsetPaise ?? DEFAULTS.stopLimitOffsetPaise),
     alreadyAboveHighOffsetPaise: Number(config.alreadyAboveHighOffsetPaise ?? (risk.market === 'GOLDM' ? DEFAULTS.goldmAlreadyAboveHighOffsetPaise : DEFAULTS.niftyAlreadyAboveHighOffsetPaise)),
@@ -62,6 +62,17 @@ function priceText(paise) { return `₹${(paise / 100).toFixed(2)}`; }
 // that leg's Low. The size of the break and whether it is the opening candle
 // do not alter qualification; startup replay evaluates all available bars.
 function isFullyBelowLow(candle, lowPaise) { return candle.high < lowPaise; }
+function isStrongGreen(candle) {
+  const range = candle.high - candle.low;
+  const body = candle.close - candle.open;
+  return range > 0 && body > 0 && body >= range * 0.5 && candle.close >= candle.low + range * 0.75;
+}
+function hasVolumeExpansion(candle, history, side) {
+  const recent = (history?.[side] || []).slice(-5).map(row => row.volume).filter(value => Number.isFinite(value) && value > 0);
+  if (recent.length < 3) return false;
+  const average = recent.reduce((sum, value) => sum + value, 0) / recent.length;
+  return candle.volume >= average * 1.2;
+}
 function atrPaise(history, side) {
   const rows = history[side].slice(-15);
   if (rows.length < 2) return 0;
@@ -124,6 +135,7 @@ function closeTrade(session, timestamp, exitPaise, reason) {
   session.consumedBreaks[pos.breakSide] = false;
   session.position = null;
   session.state = session.tradesStarted >= session.maxTradesPerDay ? 'LOCKED' : 'WAITING_FOR_BREAK';
+  session.reentryEligible = session.state === 'WAITING_FOR_BREAK';
   if (session.state === 'WAITING_FOR_BREAK') {
     const cooldownBars = netPnlInr < 0 ? session.cooldownBarsAfterLoss : 0;
     addEvent(session, timestamp, 'REENTRY_WATCH', cooldownBars
@@ -187,6 +199,13 @@ function advance(session, rawBars, context = {}) {
       addEvent(session, ts, 'SIGNAL_INVALIDATED', `${setup.breakSide} recovered to its Low + ₹2.00 before entry; setup cancelled.`);
       session.pending = null; session.state = 'WAITING_FOR_BREAK'; return session;
     }
+    if (setup.waitingForHighRetest && !setup.highRetestObserved) {
+      if (entryBar.close < session.levels[setup.entrySide].highPaise) {
+        setup.highRetestObserved = true;
+        addEvent(session, ts, 'REENTRY_RETEST_CONFIRMED', `${setup.entrySide} completed a close below its configured High while ${setup.breakSide} remains below Low. Waiting for a fresh move back to High before re-entry.`);
+      }
+      return session;
+    }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
     if (entryBar.open > setup.limitPaise || fillPaise > setup.limitPaise) {
@@ -206,6 +225,7 @@ function advance(session, rawBars, context = {}) {
       originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, estimatedRiskInr: protection.estimatedRiskInr,
       maxFavorableExcursionPaise: 0, maxAdverseExcursionPaise: 0 };
     session.pending = null; session.tradesStarted += 1; session.executedOrders += 1; session.state = 'IN_POSITION';
+    if (setup.isReentry) session.reentryEligible = false;
     const skippedText = plan.skippedTargetsPaise.length ? `; skipped original targets ${plan.skippedTargetsPaise.map(priceText).join(', ')}` : '';
     addEvent(session, ts, 'ENTRY', `Paper ${setup.entrySide} entry at ${priceText(fillPaise)}; post-entry protective stop ${priceText(stopPaise)}; ${lots} lot(s). Original target ladder: ${plan.originalTargetsPaise.map(priceText).join(', ') || 'none'}. Effective ladder from this fill: ${plan.effectiveTargetsPaise.map(priceText).join(', ') || 'none'}${skippedText}.`, { side: setup.entrySide, entryPaise: fillPaise, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, reason: setup.entryReason, lots, quantity, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr, netRewardRisk: rr.ratio });
     addEvent(session, ts, 'PROTECTIVE_STOP_SET', `Entry was allowed; initial stop set to ${priceText(stopPaise)} below structural/volatility support. Estimated trade risk is ₹${protection.estimatedRiskInr.toFixed(2)} and may exceed the configured per-trade cap; the stop trails upward after targets. Gaps and slippage can exceed the estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr });
@@ -236,9 +256,15 @@ function advance(session, rawBars, context = {}) {
   session.consumedBreaks[breakSide] = true;
   const entryLevels = session.levels[entrySide];
   const reference = bars[entrySide].close;
+  const isReentry = session.reentryEligible;
   const alreadyAboveHigh = reference >= entryLevels.highPaise;
   const offset = session.market === 'GOLDM' ? DEFAULTS.goldmAlreadyAboveHighOffsetPaise : DEFAULTS.niftyAlreadyAboveHighOffsetPaise;
-  const rawTrigger = alreadyAboveHigh ? reference + offset : entryLevels.highPaise;
+  const strongGreen = isStrongGreen(bars[entrySide]);
+  const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
+  const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
+  const continuationConfirmed = !isReentry || (strongGreen && (!isLateReentry || volumeExpansion));
+  const waitForHighRetest = isReentry && alreadyAboveHigh && !continuationConfirmed;
+  const rawTrigger = alreadyAboveHigh && continuationConfirmed ? reference + offset : entryLevels.highPaise;
   const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
   const limitPaise = riskManager.ceilTick(triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
   const history = context.history || { CE: [], PE: [] };
@@ -246,10 +272,17 @@ function advance(session, rawBars, context = {}) {
   const stopPaise = protection.stopPaise;
   const plan = targetPlan(session, entrySide, triggerPaise);
   const rr = rewardRisk(session, entrySide, triggerPaise, stopPaise, session.risk.quantity, plan.effectiveTargetsPaise);
-  session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason: alreadyAboveHigh ? `Already at/above ${entrySide} High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'} continuation` : `${entrySide} configured High retest/continuation`, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
+  const entryReason = waitForHighRetest
+    ? `Re-entry is above ${entrySide} High without ${isLateReentry ? 'strong-candle and volume' : 'strong-green-candle'} confirmation; wait for a completed close below High, then a fresh High reclaim`
+    : alreadyAboveHigh && continuationConfirmed
+      ? `${isReentry ? `Re-entry continuation confirmed${isLateReentry ? ' by a strong green candle and volume expansion' : ' by a strong green candle'}` : 'Already above High'}; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`
+      : `${entrySide} configured High retest/continuation`;
+  session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason, isReentry, waitingForHighRetest: waitForHighRetest, highRetestObserved: false, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
   session.state = 'WAITING_FOR_TRIGGER';
   const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
-  addEvent(session, ts, 'SIGNAL', `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement. Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
+  const eventType = isReentry ? 'REENTRY_SIGNAL' : 'SIGNAL';
+  const reentryRule = isReentry ? ` Re-entry check: ${breakSide} is still fully below its configured Low. ${entryReason}.` : '';
+  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
   return session;
 }
 
@@ -259,4 +292,4 @@ function evaluateOppositeLegTick({ positionSide, oppositeLastPaise, lowPaise, th
   return oppositeLastPaise >= exitThresholdPaise ? { exit: true, reason: 'OPPOSITE_LEG_RECOVERY', thresholdPaise: exitThresholdPaise } : { exit: false, reason: 'OPPOSITE_LEG_WITHIN_RULE', thresholdPaise: exitThresholdPaise };
 }
 
-module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow };
+module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow, isStrongGreen, hasVolumeExpansion };
