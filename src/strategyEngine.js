@@ -111,8 +111,11 @@ function targetPlan(session, side, entryPaise) {
   const remaining = originals.filter(value => value > entryPaise);
   return { originalTargetsPaise: originals.slice(), effectiveTargetsPaise: remaining, skippedTargetsPaise: originals.filter(value => value <= entryPaise) };
 }
-function nextConfiguredEntryLevel(levels, pricePaise) {
-  return [levels.highPaise, ...levels.targetsPaise].find(value => value >= pricePaise) ?? null;
+function reentryLevelForCandle(levels, candle) {
+  const targetsAboveHigh = levels.targetsPaise.filter(value => value > levels.highPaise);
+  // Use the earliest configured target touched by this candle. A candle that
+  // spans T1 and T2 must not skip T1 and move the re-entry trigger to T2.
+  return targetsAboveHigh.find(value => candle.high >= value) ?? targetsAboveHigh[0] ?? null;
 }
 function rewardRisk(session, side, entryPaise, stopPaise, quantity, effectiveTargetsPaise) {
   if (!effectiveTargetsPaise.length) return { ratio: 0, netRewardInr: 0, netRiskInr: 0 };
@@ -238,7 +241,7 @@ function advance(session, rawBars, context = {}) {
       }
       const strongContinuation = isStrongGreen(entryBar);
       if (!strongContinuation) return session;
-      const nextLevel = nextConfiguredEntryLevel(session.levels[setup.entrySide], entryBar.close);
+      const nextLevel = reentryLevelForCandle(session.levels[setup.entrySide], entryBar);
       if (!nextLevel) return session;
       setup.waitingForHighRetest = false;
       setup.triggerPaise = nextLevel;
@@ -314,7 +317,7 @@ function advance(session, rawBars, context = {}) {
   const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
   const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
   const continuationConfirmed = !isReentry || strongGreen;
-  const nextReentryLevel = alreadyAboveHigh ? nextConfiguredEntryLevel(entryLevels, reference) : entryLevels.highPaise;
+  const nextReentryLevel = alreadyAboveHigh ? reentryLevelForCandle(entryLevels, bars[entrySide]) : entryLevels.highPaise;
   const waitForHighRetest = isReentry && alreadyAboveHigh && (!continuationConfirmed || !nextReentryLevel);
   const rawTrigger = isReentry ? (alreadyAboveHigh && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
   const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
