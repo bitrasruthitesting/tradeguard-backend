@@ -7,6 +7,7 @@ const mongoStore = require('./mongoStore');
 const appAuth = require('./appAuth');
 const marketData = require('./sahiMarketData');
 const sahiOrders = require('./sahiOrders');
+const liveArm = require('./liveArm');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -33,7 +34,7 @@ app.get('/api/health', (_req, res) => res.json({
   mode: 'Trade Guardian rebuild',
   storage: mongoStore.status(),
   marketData: marketData.status(),
-  liveTrading: { enabled: false, orderWriteApiEnabled: sahiOrders.status().writeEnabled, automaticStrategyExecutionEnabled: false, orderJournal: sahiOrders.status() },
+  liveTrading: { enabled: false, armed: liveArm.status(mongoStore.todayIST()).armed, orderWriteApiEnabled: sahiOrders.status().writeEnabled, automaticStrategyExecutionEnabled: false, orderJournal: sahiOrders.status() },
   backtesting: { enabled: true, mode: 'PAPER_ONLY', source: 'uploaded_or_SAHI_historical_candles' }
 }));
 
@@ -184,6 +185,12 @@ app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
     res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_BOOK_UNAVAILABLE' });
   }
 });
+app.get('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.status(mongoStore.todayIST())));
+app.post('/api/live/arm', appAuth.requireOwnerSession, (req, res) => {
+  try { res.json(liveArm.arm(mongoStore.todayIST(), req.body?.key)); }
+  catch (error) { res.status(error.status || 400).json({ error: error.message }); }
+});
+app.delete('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.disarm()));
 
 app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {
   try {
