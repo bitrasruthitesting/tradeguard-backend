@@ -185,7 +185,7 @@ function advance(session, rawBars, context = {}) {
     const volumeReversal = held.close < held.open && hasVolumeExpansion(held, context.history || {}, pos.side);
     const reversalLevel = Math.max(pos.stopPaise, pos.entryReferencePaise - session.preTargetReversalBufferPaise);
     const reversalTouched = held.low <= reversalLevel;
-    if (pos.targetHits === 0 && targets.length && held.high < targets[0]
+    if (!pos.reentryAtHigh && pos.targetHits === 0 && targets.length && held.high < targets[0]
       && (reversalTouched || (volumeReversal && held.close < pos.entryPaise))) {
       const exitReference = reversalTouched ? reversalLevel : held.close;
       closeTrade(session, ts, roundedSellFill(exitReference, held, session.risk), reversalTouched ? 'PRE_T1_REVERSAL_LEVEL_TOUCHED' : 'PRE_T1_HIGH_VOLUME_REVERSAL'); return session;
@@ -270,7 +270,9 @@ function advance(session, rawBars, context = {}) {
     const allowed = canStartNewEntry(session, ts);
     if (!allowed.ok) { addEvent(session, ts, 'ENTRY_BLOCKED', `Entry blocked: ${allowed.reason}.`); session.pending = null; session.state = 'WAITING_FOR_BREAK'; return session; }
     const rr = rewardRisk(session, setup.entrySide, fillPaise, stopPaise, quantity, plan.effectiveTargetsPaise);
+    const reentryAtHigh = Boolean(setup.isReentry && setup.triggerPaise <= session.levels[setup.entrySide].highPaise);
     session.position = { side: setup.entrySide, breakSide: setup.breakSide, entryTimestamp: ts, entryPaise: fillPaise, entryReferencePaise: setup.entryReferencePaise, quantity, lots, stopPaise, targetHits: 0, estimatedCostsInr: riskManager.estimatedCostsInr(session.risk, quantity),
+      reentryAtHigh,
       originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, estimatedRiskInr: protection.estimatedRiskInr,
       maxFavorableExcursionPaise: 0, maxAdverseExcursionPaise: 0 };
     session.pending = null; session.tradesStarted += 1; session.executedOrders += 1; session.state = 'IN_POSITION';
