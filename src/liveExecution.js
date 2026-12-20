@@ -296,6 +296,7 @@ function launch(plan) {
 async function armMarket(input) {
   const market = String(input?.market || '').toUpperCase();
   if (!['NIFTY', 'GOLDM'].includes(market)) throw new Error('Market must be NIFTY or GOLDM.');
+  if (market === 'GOLDM') throw new Error('GOLDM is signal-only. Review live signals and place orders manually in SAHI.');
   const date = mongoStore.todayIST();
   const config = input?.config;
   const contract = input?.contract;
@@ -311,7 +312,7 @@ async function armMarket(input) {
 function resumeArmedPlans() {
   // Arms are deliberately process-local and must be entered again after restart.
   if (!liveArm.status(mongoStore.todayIST()).armed) return;
-  mongoStore.activeLivePlans(mongoStore.todayIST()).then(plans => plans.forEach(launch)).catch(error => console.error(`Could not restore armed live plans: ${error.message}`));
+  mongoStore.activeLivePlans(mongoStore.todayIST()).then(plans => plans.filter(plan => plan.market === 'NIFTY').forEach(launch)).catch(error => console.error(`Could not restore armed live plans: ${error.message}`));
 }
 function status() { return [...activeLoops.values()].map(({ plan }) => ({ market: plan.market, date: plan.date, enabled: plan.enabled, state: plan.state, message: plan.message, updatedAt: plan.updatedAt || null, entryOrderId: plan.entryOrderId || null, stopOrderId: plan.stopOrderId || null })); }
 async function disarm() {
