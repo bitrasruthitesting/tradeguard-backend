@@ -171,7 +171,9 @@ function advance(session, rawBars, context = {}) {
     pos.maxAdverseExcursionPaise = Math.max(pos.maxAdverseExcursionPaise, pos.entryPaise - held.low);
     if (held.low <= pos.stopPaise) { closeTrade(session, ts, roundedSellFill(pos.stopPaise, held, session.risk), pos.stopPaise > pos.entryPaise ? 'TRAILING_STOP' : 'PROTECTIVE_STOP'); return session; }
     const targets = pos.effectiveTargetsPaise;
-    if (pos.targetHits === 0 && targets.length && held.high < targets[0] && held.close <= pos.entryReferencePaise - session.preTargetReversalBufferPaise) {
+    const volumeReversal = held.close < held.open && hasVolumeExpansion(held, context.history || {}, pos.side);
+    if (pos.targetHits === 0 && targets.length && held.high < targets[0]
+      && (held.close <= pos.entryReferencePaise - session.preTargetReversalBufferPaise || (volumeReversal && held.close < pos.entryPaise))) {
       closeTrade(session, ts, roundedSellFill(Math.max(pos.stopPaise, pos.entryReferencePaise - session.preTargetReversalBufferPaise), held, session.risk), 'PRE_T1_REVERSAL'); return session;
     }
     for (let index = pos.targetHits; index < targets.length; index += 1) {
@@ -181,7 +183,7 @@ function advance(session, rawBars, context = {}) {
       addEvent(session, ts, 'TARGET', `Effective T${index + 1} reached at ${priceText(target)} (original ${priceText(target)}).`, { target: index + 1, pricePaise: target });
       let nextStop = pos.stopPaise;
       if (index === 0) nextStop = Math.max(nextStop, Math.round(pos.entryPaise + (target - pos.entryPaise) * session.firstTargetProtectPct / 100));
-      else if (index === 1) nextStop = Math.max(nextStop, pos.entryPaise + Math.ceil(pos.estimatedCostsInr * 100 / (pos.quantity * session.risk.priceMultiplier)));
+      else if (index === 1) nextStop = Math.max(nextStop, targets[0]);
       else nextStop = Math.max(nextStop, targets[index - 1]);
       nextStop = riskManager.floorTick(nextStop, session.risk.tickSizePaise);
       if (nextStop > pos.stopPaise) { pos.stopPaise = nextStop; addEvent(session, ts, 'TRAIL', `Protective stop advanced to ${priceText(nextStop)} after Effective T${index + 1}.`, { stopPaise: nextStop }); }
