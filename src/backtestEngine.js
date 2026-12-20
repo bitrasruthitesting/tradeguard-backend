@@ -118,7 +118,7 @@ function runBacktest(request) {
       'Stop levels are evaluated before target levels when one candle touches both.',
     `An entry gapping beyond its stop-limit range is skipped; an already-cleared High waits for current premium + ₹${session.market === 'GOLDM' ? '20.00' : '5.00'} and a ₹0.50 stop-limit gap.`,
     'Targets at or below the actual fill are skipped. Remaining targets are renumbered as Effective T1, T2, and so on.',
-      'A valid setup is not rejected for daily/per-trade risk, low reward/risk or exhausted targets. The requested lots enter, then the protective stop is tightened using structural levels and remaining trade/day budget; gaps, slippage and charges can exceed the estimate.',
+      'A valid setup is not rejected for daily/per-trade risk, low reward/risk or exhausted targets. Requested lots enter. The initial stop is below the lowest of configured Low, recent three-bar swing Low and entry minus 2×ATR; it is not forced inside the monetary trade/day cap. Target trailing may tighten it later. Gaps, slippage and charges can exceed the estimated risk.',
       `Loss re-entry waits ${session.cooldownBarsAfterLoss} completed 5-minute candle(s). Reward/risk is reported for information and does not block entry.`,
       'Charges and slippage use the supplied estimates; actual fills may differ.',
       'Positions open at the end of provided data are valued at the final completed close.'

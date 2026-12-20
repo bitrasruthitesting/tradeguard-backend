@@ -73,22 +73,19 @@ function structureStop(session, history, side, entryPaise) {
   const recent = history[side].slice(-3);
   const swingLow = recent.length ? Math.min(...recent.map(bar => bar.low)) : level.lowPaise;
   const volatilityStop = entryPaise - 2 * atrPaise(history, side);
-  const stop = Math.max(level.lowPaise, swingLow, volatilityStop);
+  // Give the position room below the lowest relevant support/volatility level.
+  // Taking the maximum of these levels was often too tight for option premiums.
+  const stop = Math.min(level.lowPaise, swingLow, volatilityStop);
   return Math.min(entryPaise - session.risk.tickSizePaise, riskManager.floorTick(stop, session.risk.tickSizePaise));
 }
-// Risk limits now tighten post-entry protection instead of vetoing a valid
-// signal. A one-tick minimum remains when the remaining budget is already used;
-// gaps and slippage can still exceed every calculated stop budget.
-function riskProtectedStop(session, history, side, entryPaise, quantity = session.risk.quantity) {
+// Entry and stop distance are independent of the monetary risk caps. The stop
+// uses price structure and volatility, and can therefore imply more than the
+// configured ₹3,000/₹1,000 trade cap. Targets can tighten it later.
+function protectiveStop(session, history, side, entryPaise, quantity = session.risk.quantity) {
   const risk = session.risk;
-  const structural = structureStop(session, history, side, entryPaise);
-  const dailyRemaining = Math.max(0, risk.dailyLossCapInr - session.dailyLossSoFarInr + session.dayRealizedPnlInr);
-  const budget = Math.max(0, Math.min(risk.tradeLossCapInr, dailyRemaining));
+  const stopPaise = structureStop(session, history, side, entryPaise);
   const costs = riskManager.estimatedCostsInr(risk, quantity);
-  const allowedPaise = Math.floor(Math.max(0, budget - costs) * 100 / (quantity * risk.priceMultiplier));
-  const distance = Math.max(risk.tickSizePaise, allowedPaise);
-  const budgetStop = riskManager.floorTick(entryPaise - distance, risk.tickSizePaise);
-  return { stopPaise: Math.max(structural, budgetStop), budgetInr: budget, estimatedRiskInr: ((entryPaise - Math.max(structural, budgetStop)) * quantity * risk.priceMultiplier) / 100 + costs, structuralStopPaise: structural };
+  return { stopPaise, estimatedRiskInr: ((entryPaise - stopPaise) * quantity * risk.priceMultiplier) / 100 + costs };
 }
 function targetPlan(session, side, entryPaise) {
   const originals = session.levels[side].targetsPaise;
@@ -189,7 +186,7 @@ function advance(session, rawBars, context = {}) {
     const entryHistory = context.history || setup.history;
     const quantity = session.risk.quantity;
     const lots = session.risk.requestedLots;
-    const protection = riskProtectedStop(session, entryHistory, setup.entrySide, fillPaise, quantity);
+    const protection = protectiveStop(session, entryHistory, setup.entrySide, fillPaise, quantity);
     const stopPaise = protection.stopPaise;
     const plan = targetPlan(session, setup.entrySide, fillPaise);
     const allowed = canStartNewEntry(session, ts);
@@ -201,7 +198,7 @@ function advance(session, rawBars, context = {}) {
     session.pending = null; session.tradesStarted += 1; session.executedOrders += 1; session.state = 'IN_POSITION';
     const skippedText = plan.skippedTargetsPaise.length ? `; skipped original targets ${plan.skippedTargetsPaise.map(priceText).join(', ')}` : '';
     addEvent(session, ts, 'ENTRY', `Paper ${setup.entrySide} entry at ${priceText(fillPaise)}; post-entry protective stop ${priceText(stopPaise)}; ${lots} lot(s). Original target ladder: ${plan.originalTargetsPaise.map(priceText).join(', ') || 'none'}. Effective ladder from this fill: ${plan.effectiveTargetsPaise.map(priceText).join(', ') || 'none'}${skippedText}.`, { side: setup.entrySide, entryPaise: fillPaise, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, reason: setup.entryReason, lots, quantity, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr, netRewardRisk: rr.ratio });
-    addEvent(session, ts, 'RISK_STOP_SET', `Entry was allowed; protective stop set to ${priceText(stopPaise)} against a remaining risk budget of ₹${protection.budgetInr.toFixed(2)}. Gaps, slippage and charges can exceed this estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr });
+    addEvent(session, ts, 'PROTECTIVE_STOP_SET', `Entry was allowed; initial stop set to ${priceText(stopPaise)} below structural/volatility support. Estimated trade risk is ₹${protection.estimatedRiskInr.toFixed(2)} and may exceed the configured per-trade cap; the stop trails upward after targets. Gaps and slippage can exceed the estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr });
     if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, ts, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
     if (bars[setup.breakSide].high >= breakLevels.lowPaise + session.oppositeRecoveryPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'OPPOSITE_LEG_RECOVERY_SAME_BAR');
     else if (entryBar.low <= stopPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'PROTECTIVE_STOP_SAME_BAR');
@@ -227,7 +224,7 @@ function advance(session, rawBars, context = {}) {
   const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
   const limitPaise = riskManager.ceilTick(triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
   const history = context.history || { CE: [], PE: [] };
-  const protection = riskProtectedStop(session, history, entrySide, triggerPaise, session.risk.quantity);
+  const protection = protectiveStop(session, history, entrySide, triggerPaise, session.risk.quantity);
   const stopPaise = protection.stopPaise;
   const plan = targetPlan(session, entrySide, triggerPaise);
   const rr = rewardRisk(session, entrySide, triggerPaise, stopPaise, session.risk.quantity, plan.effectiveTargetsPaise);
@@ -244,4 +241,4 @@ function evaluateOppositeLegTick({ positionSide, oppositeLastPaise, lowPaise, th
   return oppositeLastPaise >= exitThresholdPaise ? { exit: true, reason: 'OPPOSITE_LEG_RECOVERY', thresholdPaise: exitThresholdPaise } : { exit: false, reason: 'OPPOSITE_LEG_WITHIN_RULE', thresholdPaise: exitThresholdPaise };
 }
 
-module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, riskProtectedStop, rewardRisk, isFullyBelowLow };
+module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow };
