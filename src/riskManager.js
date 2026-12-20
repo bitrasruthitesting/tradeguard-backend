@@ -2,6 +2,7 @@
 
 const TRADE_CAP_INR = Object.freeze({ NIFTY: 3000, GOLDM: 1000 });
 const DAILY_CAP_INR = 5000;
+const UNITS_PER_LOT = Object.freeze({ NIFTY: 65, GOLDM: 100 });
 
 function positive(value, name) {
   const number = Number(value);
@@ -12,7 +13,7 @@ function positive(value, name) {
 function validateRiskConfig(input = {}) {
   const market = String(input.market || '').toUpperCase();
   if (!['NIFTY', 'GOLDM'].includes(market)) throw new Error('Market must be NIFTY or GOLDM.');
-  const lotSize = positive(input.lotSize, 'Lot size');
+  const lotSize = UNITS_PER_LOT[market];
   const requestedLots = positive(input.lots, 'Lots');
   if (!Number.isInteger(lotSize) || !Number.isInteger(requestedLots)) throw new Error('Lot size and lot count must be whole numbers.');
   const tickSizePaise = positive(input.tickSizePaise ?? 5, 'Instrument tick size (paise)');
@@ -51,4 +52,4 @@ function sizeForStop(risk, entryPaise, stopPaise, remainingDailyLossInr = Infini
   return { ok: true, lots, quantity: lots * risk.lotSize, estimatedRiskInr: risk.estimatedRoundTripCostsInr + (risk.spreadPaisePerUnit + 2 * risk.slippagePaisePerUnit) * lots * risk.lotSize * risk.priceMultiplier / 100 + riskPerUnit * lots * risk.lotSize, maxAllowedInr };
 }
 
-module.exports = { TRADE_CAP_INR, DAILY_CAP_INR, validateRiskConfig, assertTick, executionPriceInr, ceilTick, floorTick, estimatedCostsInr, sizeForStop };
+module.exports = { TRADE_CAP_INR, DAILY_CAP_INR, UNITS_PER_LOT, validateRiskConfig, assertTick, executionPriceInr, ceilTick, floorTick, estimatedCostsInr, sizeForStop };
