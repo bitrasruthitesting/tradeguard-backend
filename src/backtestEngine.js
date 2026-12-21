@@ -56,6 +56,7 @@ function stats(trades, equityCurve) {
 }
 
 function runBacktest(request) {
+  const liveMonitoring = String(request?.source || '').startsWith('SAHI_LIVE');
   const candleSize = String(request?.config?.candleSize || strategy.DEFAULTS.candleSize);
   const minutes = Number.parseInt(candleSize, 10);
   const candleSizeMs = (candleSize.endsWith('h') ? Number.parseInt(candleSize, 10) * 60 : minutes) * 60 * 1000;
@@ -83,13 +84,13 @@ function runBacktest(request) {
     history.PE.push(pair.PE);
     if (session.trades.length > previousTradeCount) equityCurve.push({ timestamp: pair.timestamp, equityInr: session.dayRealizedPnlInr });
   }
-  if (session.pending) {
+  if (session.pending && !liveMonitoring) {
     session.events.push({ timestamp: pairs[pairs.length - 1].timestamp, type: 'PENDING_EXPIRED', message: 'Replay ended before the entry trigger; no position was assumed.' });
     session.pending = null;
   }
   // Close an open paper position at the last completed close so the report does
   // not leave an unpriced open trade at the end of its input data.
-  if (session.position) {
+  if (session.position && !liveMonitoring) {
     const finalBar = pairs[pairs.length - 1][session.position.side];
     const exitPaise = Math.max(1, finalBar.close - session.risk.slippagePaisePerUnit);
     const pos = session.position;
