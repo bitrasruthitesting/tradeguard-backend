@@ -5,6 +5,11 @@ const crypto = require('node:crypto');
 const MASTER_URL = 'https://assets.sahi.com/external/instruments.csv';
 let tokenState = null;
 let masterState = null;
+// SAHI market-data calls share a process-wide queue so the UI preview and the
+// live worker cannot burst paired candle/quote requests at the same time.
+let apiQueue = Promise.resolve();
+let lastApiRequestAt = 0;
+let rateLimitedUntil = 0;
 
 function config() {
   const env = process.env;
@@ -73,7 +78,7 @@ async function accessToken(force = false) {
   return tokenState.value;
 }
 
-async function api(path, query = {}) {
+async function apiRequest(path, query = {}) {
   const cfg = config();
   const url = new URL(`${cfg.apiBase}/v1${path}`);
   for (const [key, value] of Object.entries(query)) if (value != null) url.searchParams.set(key, String(value));
@@ -85,6 +90,34 @@ async function api(path, query = {}) {
     token = await accessToken(true);
     return fetchText(url, { headers: { authorization: `Bearer ${token}`, accept: 'application/json' } });
   }
+}
+
+function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+async function api(path, query = {}) {
+  const task = apiQueue.then(async () => {
+    const spacingMs = Math.max(1000, Number(process.env.SAHI_MARKETDATA_MIN_INTERVAL_MS || 1100));
+    const waitMs = Math.max(lastApiRequestAt + spacingMs, rateLimitedUntil) - Date.now();
+    if (waitMs > 0) await delay(waitMs);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      lastApiRequestAt = Date.now();
+      try {
+        const result = await apiRequest(path, query);
+        rateLimitedUntil = 0;
+        return result;
+      } catch (error) {
+        if (Number(error.status) !== 429 || attempt > 0) throw error;
+        const retryMs = Math.max(1000, Number(error.retryAfter) * 1000 || 1000);
+        rateLimitedUntil = Date.now() + retryMs;
+        await delay(retryMs);
+      }
+    }
+    throw new Error('SAHI market-data retry was exhausted.');
+  });
+  // Keep the queue alive after one rejected request while returning its error
+  // to the caller unchanged.
+  apiQueue = task.catch(() => undefined);
+  return task;
 }
 
 function parseCsv(text) {
