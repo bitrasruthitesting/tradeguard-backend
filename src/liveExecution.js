@@ -55,13 +55,31 @@ async function sendEntry(plan, signal, quotes) {
   const quote = quotes[String(instrument.id)];
   const ltp = Number(quote?.last_trade_price || 0);
   if (!Number.isSafeInteger(ltp) || ltp <= 0) throw new Error('SAHI did not return a fresh quote for the entry contract.');
-  const pricesInRupees = buyTriggerLimitPrices(paiseToRupees(signal.triggerPaise), Number(plan.config.tickSizePaise) / 100);
+  const tickPaise = Number(plan.config.tickSizePaise);
+  const entryHighPaise = Number(plan.config.legs?.[side]?.highPaise ?? plan.config.highPaise);
+  let triggerPaise = Number(signal.triggerPaise);
+  let adjustedForLiveMove = false;
+  // A new signal may be confirmed by the completed candle while the live
+  // quote has already crossed High. Rebase once to current + NIFTY's ₹5
+  // continuation distance so the broker receives a valid future trigger.
+  // Re-entries keep their configured-level confirmation rules and never chase.
+  if (!signal.isReentry && ltp >= entryHighPaise) {
+    const liveTriggerPaise = Math.ceil((ltp + 500) / tickPaise) * tickPaise;
+    if (liveTriggerPaise > triggerPaise) {
+      triggerPaise = liveTriggerPaise;
+      adjustedForLiveMove = true;
+    }
+  }
+  const pricesInRupees = buyTriggerLimitPrices(paiseToRupees(triggerPaise), tickPaise / 100);
   const prices = { trigger: rupeesToPaise(pricesInRupees.triggerPrice), limit: rupeesToPaise(pricesInRupees.limitPrice) };
-  if (ltp >= prices.limit) {
+  if (ltp >= prices.limit && signal.isReentry) {
     await persist(plan, { state: 'WAITING_FOR_ENTRY_RETEST', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: `Current premium ₹${paiseToRupees(ltp).toFixed(2)} has already passed the ₹${paiseToRupees(prices.limit).toFixed(2)} limit. Waiting for a valid retest; no chase order was sent.` });
     return;
   }
-  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: 'Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.' });
+  const entryMessage = adjustedForLiveMove
+    ? `Live NIFTY premium already crossed High; submitting the continuation trigger at current + ₹5.00 (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
+    : 'Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.';
+  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: entryMessage });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
   if (ids.length !== 1) { await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'SAHI did not return exactly one entry order ID. No automatic retry will be sent; reconcile SAHI order book.' }); throw new Error('SAHI did not return exactly one entry order ID. Result is uncertain; reconcile the broker order book before retrying.'); }
