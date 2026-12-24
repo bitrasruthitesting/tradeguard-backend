@@ -130,6 +130,15 @@ function latestUnresolvedSignal(events, now) {
     const next = events.slice(index + 1).find(item => ['ENTRY', 'SIGNAL_INVALIDATED', 'ENTRY_SKIPPED', 'ENTRY_BLOCKED'].includes(item.type));
     const reentryWait = events.slice(index + 1).some(item => ['REENTRY_LEVEL_WAIT', 'REENTRY_RETEST_CONFIRMED'].includes(item.type));
     if (!next && event.orderReady !== false && !reentryWait) return event;
+    // runBacktest can simulate an entry on the newest completed candle before
+    // the live worker's next poll. That ENTRY is only a candle replay result,
+    // not a confirmed SAHI order. Give the originating signal one fresh-bar
+    // window so the broker executor can submit its SL-LMT trigger instead.
+    if (next?.type === 'ENTRY' && event.orderReady !== false && !reentryWait) {
+      const exitedAfterReplayEntry = events.slice(events.indexOf(next) + 1).some(item => item.type === 'EXIT');
+      const stillFresh = Number(next.timestamp) + 5 * 60 * 1000 >= Number(now) - 45_000;
+      if (!exitedAfterReplayEntry && stillFresh) return event;
+    }
   }
   return null;
 }
