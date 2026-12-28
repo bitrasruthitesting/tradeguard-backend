@@ -267,4 +267,12 @@ function status() {
   return { configured, tokenReady: Boolean(tokenState && tokenState.expiresAt > Date.now()), instrumentMasterDate: masterState?.date || null, instrumentMasterLoadedAt: masterState?.loadedAt || null, mode: 'READ_ONLY' };
 }
 
-module.exports = { contracts, candles, quotes, status, parseCsv, marketOptions, currentTotp, findUnderlyingInstrument, istSessionStart, atmReference };
+function websocketUrl(path) {
+  const cfg = config();
+  const url = new URL(cfg.apiBase);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.pathname = `${url.pathname.replace(/\/$/, '')}/v1${path}`;
+  return url.toString();
+}
+
+module.exports = { contracts, candles, quotes, status, parseCsv, marketOptions, currentTotp, findUnderlyingInstrument, istSessionStart, atmReference, accessToken, websocketUrl };

@@ -125,4 +125,12 @@ function status() {
   return { configured: ['SAHI_KEY_ID', 'SAHI_API_SECRET', 'SAHI_API_BASE_URL', 'SAHI_AUTH_BASE_URL'].every(key => Boolean(String(process.env[key] || '').trim())), requestedScopes: ['orders.read', 'orders.write', 'positions.read', 'marketdata.read'], writeEnabled: writesEnabled() };
 }
 
-module.exports = { orders, positions, placeOrder, cancelOrder, modifyOrder, status };
+function websocketUrl(path) {
+  const cfg = config();
+  const url = new URL(cfg.apiBase);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.pathname = `${url.pathname.replace(/\/$/, '')}/v1${path}`;
+  return url.toString();
+}
+
+module.exports = { orders, positions, placeOrder, cancelOrder, modifyOrder, status, accessToken, websocketUrl };
