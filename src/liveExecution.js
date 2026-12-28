@@ -17,6 +17,19 @@ const isActive = order => ['OPEN', 'OPENPARTIAL', 'TRIGGERPENDING', 'TRIGGERWAIT
 const isFilled = order => ['COMPLETE', 'COMPLETED', 'FILLED', 'TRADED'].includes(normStatus(order)) || Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0) >= Number(order?.qty ?? order?.quantity ?? Infinity);
 const extractOrders = result => Array.isArray(result) ? result : Array.isArray(result?.orders) ? result.orders : Array.isArray(result?.data?.orders) ? result.data.orders : null;
 const extractPositions = result => Array.isArray(result) ? result : Array.isArray(result?.positions) ? result.positions : Array.isArray(result?.data?.positions) ? result.data.positions : null;
+function quoteFor(quotes, instrumentId) {
+  const id = String(instrumentId);
+  for (const source of [quotes?.data, quotes?.quotes, quotes]) {
+    if (Array.isArray(source)) {
+      const match = source.find(row => String(row?.instrument_id ?? row?.instrumentId ?? row?.id) === id);
+      if (match) return match;
+    } else if (source && typeof source === 'object' && source[id]) return source[id];
+  }
+  return null;
+}
+function quoteLtpPaise(quote) {
+  return Number(quote?.last_trade_price ?? quote?.last_price ?? quote?.ltp ?? 0);
+}
 
 function stopPrices(stopPaise, tickPaise) {
   const trigger = Number((Math.ceil(Number(stopPaise) / Number(tickPaise)) * Number(tickPaise)).toFixed(2));
@@ -52,9 +65,9 @@ function positionFor(positions, symbol) {
 async function sendEntry(plan, signal, quotes) {
   const side = signal.entrySide;
   const instrument = plan.contract[side];
-  const quote = quotes[String(instrument.id)];
-  const ltp = Number(quote?.last_trade_price || 0);
-  if (!Number.isSafeInteger(ltp) || ltp <= 0) throw new Error('SAHI did not return a fresh quote for the entry contract.');
+  const quote = quoteFor(quotes, instrument.id);
+  const ltp = quoteLtpPaise(quote);
+  if (!Number.isSafeInteger(ltp) || ltp <= 0) throw new Error(`SAHI quote response did not contain a valid price for entry contract ${instrument.symbol} (instrument ${instrument.id}).`);
   const tickPaise = Number(plan.config.tickSizePaise);
   const entryHighPaise = Number(plan.config.legs?.[side]?.highPaise ?? plan.config.highPaise);
   let triggerPaise = Number(signal.triggerPaise);
@@ -105,7 +118,7 @@ async function closePosition(plan, position, quote, reason, snapshot) {
   const qty = Math.abs(Number(position.qty));
   if (!qty) return;
   const bid = Number(quote?.best_buys?.[0]?.price || 0);
-  const ltp = Number(quote?.last_trade_price || 0);
+  const ltp = quoteLtpPaise(quote);
   const tick = Number(plan.config.tickSizePaise);
   const base = bid > 0 ? bid : ltp > 0 ? ltp - tick * 2 : 0;
   if (!(base > 0)) throw new Error('Exit condition is true, but SAHI returned no usable bid/last price. Protective stop remains active.');
@@ -169,7 +182,7 @@ async function pollPlan(plan) {
     const order = snapshot.orders.find(row => String(row.order_id) === String(plan.entryOrderId));
     const signalIndex = events.findIndex(event => keyFor(event) === plan.signalKey);
     const cancellation = signalIndex >= 0 && events.slice(signalIndex + 1).find(event => ['SIGNAL_INVALIDATED', 'ENTRY_SKIPPED', 'ENTRY_BLOCKED', 'REENTRY_LEVEL_WAIT'].includes(event.type));
-    const breakQuote = quotes[String(plan.contract[plan.breakSide].id)];
+    const breakQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
     const breakLtp = Number(breakQuote?.last_trade_price || 0);
     const breakLow = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
     const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow + Number(plan.config.oppositeRecoveryPaise || 200);
@@ -250,14 +263,14 @@ async function pollPlan(plan) {
       return;
     }
     const side = plan.entrySide;
-    const oppositeQuote = quotes[String(plan.contract[plan.breakSide].id)];
+    const oppositeQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
     const breakLegLtp = Number(oppositeQuote?.last_trade_price || 0);
     const lowPaise = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
     const recovery = Number(plan.config.oppositeRecoveryPaise || 200);
-    if (breakLegLtp >= lowPaise + recovery) { await closePosition(plan, currentPosition, quotes[String(plan.contract[side].id)], 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
+    if (breakLegLtp >= lowPaise + recovery) { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
     const entryEventIndex = events.findIndex(event => event.type === 'ENTRY' && event.side === side && event.timestamp >= Number(plan.signalTimestamp || 0));
     const engineExit = entryEventIndex >= 0 ? events.slice(entryEventIndex + 1).find(event => event.type === 'EXIT' && event.exitReason !== 'REPLAY_END' && event.timestamp >= events[entryEventIndex].timestamp) : null;
-    if (engineExit && plan.state !== 'EXIT_PENDING') { await closePosition(plan, currentPosition, quotes[String(plan.contract[side].id)], engineExit.exitReason || 'SHARED_STRATEGY_EXIT', snapshot); return; }
+    if (engineExit && plan.state !== 'EXIT_PENDING') { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), engineExit.exitReason || 'SHARED_STRATEGY_EXIT', snapshot); return; }
     const trailEvents = entryEventIndex >= 0 ? events.slice(entryEventIndex + 1).filter(event => event.type === 'TRAIL' && event.stopPaise > Number(plan.activeStopPaise || 0)) : [];
     const trail = trailEvents.at(-1);
     if (trail && plan.stopOrderId) {
@@ -279,7 +292,7 @@ async function pollPlan(plan) {
     return;
   }
   if (recentSignal && (keyFor(recentSignal) !== plan.lastSignalKey || plan.state === 'WAITING_FOR_ENTRY_RETEST')) {
-    const breakQuote = quotes[String(plan.contract[recentSignal.breakSide].id)];
+    const breakQuote = quoteFor(quotes, plan.contract[recentSignal.breakSide].id);
     const breakLtp = Number(breakQuote?.last_trade_price || 0);
     const breakLow = Number(plan.config.legs?.[recentSignal.breakSide]?.lowPaise ?? plan.config.lowPaise);
     if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && breakLtp >= breakLow + Number(plan.config.oppositeRecoveryPaise || 200)) {
