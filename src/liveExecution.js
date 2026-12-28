@@ -247,8 +247,15 @@ async function protectFilled(plan, order, existingBracket = {}) {
   await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
 }
 
-async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
-  if (plan.entrySide || plan.entryOrderId) return 'none';
+async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false) {
+  if (plan.entryOrderId) {
+    if (force) {
+      await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'A SAHI entry order is still pending. Sync will not adopt or modify a position until that entry is reconciled.' });
+      return 'blocked';
+    }
+    return 'none';
+  }
+  if (plan.entrySide && !force) return 'none';
   const contracts = new Map([[String(plan.contract.CE.symbol).toUpperCase(), 'CE'], [String(plan.contract.PE.symbol).toUpperCase(), 'PE']]);
   const openPositions = snapshot.positions.filter(row => {
     const symbol = String(row.symbol || row.trading_symbol || '').toUpperCase();
@@ -263,6 +270,10 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
   const symbol = String(position.symbol || position.trading_symbol || '').toUpperCase();
   const side = contracts.get(symbol);
   const quantity = Number(position.net_qty ?? position.quantity ?? position.qty ?? 0);
+  if (plan.entrySide && plan.entrySide !== side) {
+    await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: `SAHI position is ${side}, while the tracked live plan is ${plan.entrySide}. No orders were changed; reconcile the contract position first.` });
+    return 'blocked';
+  }
   const matchingBuys = snapshot.orders.filter(row => String(row.symbol || row.trading_symbol || '').toUpperCase() === symbol
     && String(row.txn_type || row.transaction_type || '').toUpperCase() === 'B'
     && Number(row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0) > 0)
@@ -279,8 +290,12 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
   const stops = activeSells.filter(row => orderType(row).startsWith('SL'));
   const limitSells = activeSells.filter(row => ['LMT', 'LIMIT'].includes(orderType(row)));
   const unclassifiedSells = activeSells.filter(row => !stops.includes(row) && !limitSells.includes(row));
-  if (stops.length > 1 || limitSells.length > 1 || unclassifiedSells.length
-    || (limitSells.length && Number(limitSells[0].price || 0) <= fillPricePaise)) {
+  const trackedStop = stops.find(row => String(row.order_id) === String(plan.stopOrderId));
+  const trackedTarget = limitSells.find(row => String(row.order_id) === String(plan.targetOrderId));
+  const candidateStops = trackedStop ? [trackedStop] : stops;
+  const candidateTargets = trackedTarget ? [trackedTarget] : limitSells;
+  if (stops.length > 1 || limitSells.length > 1 || candidateStops.length > 1 || candidateTargets.length > 1 || unclassifiedSells.length
+    || (candidateTargets.length && Number(candidateTargets[0].price || 0) <= fillPricePaise)) {
     await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'SAHI shows multiple or ambiguous active sell orders for the open selected-contract position. No duplicate protection was sent; reconcile the broker orders before syncing.' });
     return 'blocked';
   }
@@ -298,7 +313,7 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
   const highWatermarkPaise = Math.max(fillPricePaise, Number.isSafeInteger(currentLtpPaise) ? currentLtpPaise : fillPricePaise);
   await persist(plan, { state: 'BROKER_POSITION_SYNC', message: `SAHI reports an existing ${side} position (${quantity} units). Reading its active stop/target and syncing protection to the strategy.` });
   try {
-    await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: stops[0] || null, target: limitSells[0] || null, imported: true });
+    await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: candidateStops[0] || null, target: candidateTargets[0] || null, imported: true });
   } catch (error) {
     if (!['PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED'].includes(plan.state)) {
       await persist(plan, { state: 'PROTECTION_FAILED', message: `SAHI position sync could not confirm protective coverage: ${error.message}. Check the open position and active stop in SAHI immediately.` });
@@ -700,6 +715,36 @@ function launch(plan) {
   run();
 }
 
+async function syncBrokerOrders(marketInput = 'NIFTY') {
+  const market = String(marketInput || '').toUpperCase();
+  if (market !== 'NIFTY') throw new Error('Broker position sync is available for the armed NIFTY execution plan. GoldM remains signal-only.');
+  if (!liveArm.status(mongoStore.todayIST()).armed) throw Object.assign(new Error('Arm today’s NIFTY live plan before syncing or modifying SAHI orders.'), { status: 403 });
+  if (!sahiOrders.status().writeEnabled) throw Object.assign(new Error('SAHI order-write access and the daily arm key must be active before the app can protect or trail an existing position.'), { status: 503 });
+  const active = activeLoops.get(market);
+  if (!active?.plan?.enabled) throw Object.assign(new Error('Start or arm the NIFTY live monitor for the selected contract before syncing SAHI orders.'), { status: 409 });
+  const plan = active.plan;
+  const now = Date.now();
+  const from = Date.parse(`${plan.date}T00:00:00+05:30`);
+  const ids = [plan.contract.CE.id, plan.contract.PE.id];
+  const [ce, pe, quotes, snapshot] = await Promise.all([
+    marketData.candles({ instrumentId: ids[0], size: '5m', from, to: now }),
+    marketData.candles({ instrumentId: ids[1], size: '5m', from, to: now }),
+    marketData.quotes(ids),
+    getBrokerSnapshot()
+  ]);
+  const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
+  const ceRows = complete(ce);
+  const peRows = complete(pe);
+  if (ceRows.length && peRows.length) {
+    const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
+    plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
+  }
+  const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true);
+  if (result === 'none') throw Object.assign(new Error('SAHI returned no open position for the selected NIFTY CE/PE contracts. Nothing was changed.'), { status: 404 });
+  if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409 });
+  return { market, state: plan.state, message: plan.message, entryOrderIds: plan.brokerEntryOrderIds || [], stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, activeStopPaise: plan.activeStopPaise || null, filledQty: plan.filledQty || null };
+}
+
 async function armMarket(input) {
   const market = String(input?.market || '').toUpperCase();
   if (!['NIFTY', 'GOLDM'].includes(market)) throw new Error('Market must be NIFTY or GOLDM.');
@@ -756,4 +801,4 @@ async function disarm() {
   return { stopped: true };
 }
 
-module.exports = { armMarket, resumeArmedPlans, status, disarm };
+module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders };
