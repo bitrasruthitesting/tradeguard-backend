@@ -185,7 +185,7 @@ async function pollPlan(plan) {
     const breakQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
     const breakLtp = Number(breakQuote?.last_trade_price || 0);
     const breakLow = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
-    const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow + Number(plan.config.oppositeRecoveryPaise || 200);
+    const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow;
     const partialFill = Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0);
     if (order && partialFill > 0) {
       if (isActive(order)) await cancelAndVerify(plan.entryOrderId);
@@ -194,7 +194,7 @@ async function pollPlan(plan) {
     }
     if ((cancellation || quoteInvalidated) && order && isActive(order)) {
       await cancelAndVerify(plan.entryOrderId);
-      await persist(plan, { state: 'SIGNAL_CANCELLED', entryOrderId: null, message: quoteInvalidated ? 'Opposite leg reached Low + ₹2.00; pending SAHI entry cancellation submitted immediately.' : `${cancellation.type}: pending SAHI entry cancellation submitted.` });
+      await persist(plan, { state: 'SIGNAL_CANCELLED', entryOrderId: null, message: quoteInvalidated ? 'Break leg reclaimed its configured Low; pending SAHI entry cancellation submitted immediately.' : `${cancellation.type}: pending SAHI entry cancellation submitted.` });
       return;
     }
     if (order && (isFilled(order) || partialFill > 0)) {
@@ -266,8 +266,7 @@ async function pollPlan(plan) {
     const oppositeQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
     const breakLegLtp = Number(oppositeQuote?.last_trade_price || 0);
     const lowPaise = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
-    const recovery = Number(plan.config.oppositeRecoveryPaise || 200);
-    if (breakLegLtp >= lowPaise + recovery) { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
+    if (breakLegLtp >= lowPaise) { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
     const entryEventIndex = events.findIndex(event => event.type === 'ENTRY' && event.side === side && event.timestamp >= Number(plan.signalTimestamp || 0));
     const engineExit = entryEventIndex >= 0 ? events.slice(entryEventIndex + 1).find(event => event.type === 'EXIT' && event.exitReason !== 'REPLAY_END' && event.timestamp >= events[entryEventIndex].timestamp) : null;
     if (engineExit && plan.state !== 'EXIT_PENDING') { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), engineExit.exitReason || 'SHARED_STRATEGY_EXIT', snapshot); return; }
@@ -295,8 +294,8 @@ async function pollPlan(plan) {
     const breakQuote = quoteFor(quotes, plan.contract[recentSignal.breakSide].id);
     const breakLtp = Number(breakQuote?.last_trade_price || 0);
     const breakLow = Number(plan.config.legs?.[recentSignal.breakSide]?.lowPaise ?? plan.config.lowPaise);
-    if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && breakLtp >= breakLow + Number(plan.config.oppositeRecoveryPaise || 200)) {
-      await persist(plan, { state: 'SIGNAL_CANCELLED', signalKey: null, message: 'Opposite leg reached Low + ₹2.00 while awaiting entry retest; setup cancelled.' });
+    if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && breakLtp >= breakLow) {
+      await persist(plan, { state: 'SIGNAL_CANCELLED', signalKey: null, message: 'Break leg reclaimed its configured Low while awaiting entry retest; setup cancelled.' });
       return;
     }
     const symbols = new Set([plan.contract.CE.symbol.toUpperCase(), plan.contract.PE.symbol.toUpperCase()]);
