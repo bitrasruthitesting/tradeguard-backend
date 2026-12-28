@@ -6,6 +6,7 @@ const mongoStore = require('./mongoStore');
 const liveArm = require('./liveArm');
 const liveStreams = require('./sahiLiveStreams');
 const { runBacktest } = require('./backtestEngine');
+const strategyEngine = require('./strategyEngine');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const TICK_MS = Math.max(15000, Number(process.env.LIVE_EXECUTION_POLL_MS || 15000));
@@ -85,12 +86,13 @@ async function sendEntry(plan, signal, quotes) {
   const entryHighPaise = Number(plan.config.legs?.[side]?.highPaise ?? plan.config.highPaise);
   let triggerPaise = Number(signal.triggerPaise);
   let adjustedForLiveMove = false;
-  // A new signal may be confirmed by the completed candle while the live
-  // quote has already crossed High. Rebase once to current + NIFTY's ₹5
-  // continuation distance so the broker receives a valid future trigger.
-  // Re-entries keep their configured-level confirmation rules and never chase.
-  if (!signal.isReentry && ltp >= entryHighPaise) {
-    const liveTriggerPaise = Math.ceil((ltp + 500) / tickPaise) * tickPaise;
+  // The shared engine must first qualify the configured level (and re-entry
+  // momentum/volume rules). If the live quote then clears that trigger before
+  // the broker order is submitted, require the established continuation offset
+  // so the SL-LMT remains a future trigger instead of a stale/marketable order.
+  const continuationOffsetPaise = plan.market === 'GOLDM' ? 2000 : 500;
+  if (ltp >= triggerPaise + 50) {
+    const liveTriggerPaise = Math.ceil((ltp + continuationOffsetPaise) / tickPaise) * tickPaise;
     if (liveTriggerPaise > triggerPaise) {
       triggerPaise = liveTriggerPaise;
       adjustedForLiveMove = true;
@@ -98,18 +100,89 @@ async function sendEntry(plan, signal, quotes) {
   }
   const pricesInRupees = buyTriggerLimitPrices(paiseToRupees(triggerPaise), tickPaise / 100);
   const prices = { trigger: rupeesToPaise(pricesInRupees.triggerPrice), limit: rupeesToPaise(pricesInRupees.limitPrice) };
-  if (ltp >= prices.limit && signal.isReentry) {
-    await persist(plan, { state: 'WAITING_FOR_ENTRY_RETEST', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: `Current premium ₹${paiseToRupees(ltp).toFixed(2)} has already passed the ₹${paiseToRupees(prices.limit).toFixed(2)} limit. Waiting for a valid retest; no chase order was sent.` });
-    return;
-  }
   const entryMessage = adjustedForLiveMove
-    ? `Live NIFTY premium already crossed High; submitting the continuation trigger at current + ₹5.00 (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
-    : 'Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.';
+    ? `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}The live premium had already passed its configured trigger; submitting a continuation trigger at current + ₹${(continuationOffsetPaise / 100).toFixed(2)} (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
+    : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
   await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: entryMessage });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
   if (ids.length !== 1) { await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'SAHI did not return exactly one entry order ID. No automatic retry will be sent; reconcile SAHI order book.' }); throw new Error('SAHI did not return exactly one entry order ID. Result is uncertain; reconcile the broker order book before retrying.'); }
   await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
+}
+
+function partialCandle(response, quote, timestamp) {
+  const rows = response?.candles || [];
+  const raw = rows.find(row => Number(Array.isArray(row) ? row[0] : row?.timestamp) === timestamp);
+  if (!raw) return null;
+  const candle = strategyEngine.normalizeCandle(raw);
+  const ltp = quoteLtpPaise(quote);
+  if (ltp > 0) {
+    candle.high = Math.max(candle.high, ltp);
+    candle.low = Math.min(candle.low, ltp);
+    candle.close = ltp;
+  }
+  return candle;
+}
+
+function intrabarReentryReady(runtime, bars) {
+  const base = runtime?.session;
+  if (!base || (!base.reentryEligible && !base.pending?.isReentry)) return null;
+  const candidateSession = structuredClone(base);
+  const before = candidateSession.events.length;
+  const context = { history: runtime.history || { CE: [], PE: [] } };
+  strategyEngine.advance(candidateSession, bars, context);
+  // A re-entry break and its opposite-leg confirmation may both already be
+  // present in the forming candle. Re-evaluate that candle once after creating
+  // the pending setup so the tick path need not wait for close.
+  if (!candidateSession.events.slice(before).some(event => event.type === 'ENTRY_ORDER_READY')
+    && candidateSession.pending?.isReentry
+    && Number(candidateSession.pending.timestamp) === Number(bars.CE.timestamp)) {
+    candidateSession.lastProcessedTimestamp = Number(bars.CE.timestamp) - 1;
+    candidateSession.pending.timestamp = Number(bars.CE.timestamp) - 1;
+    strategyEngine.advance(candidateSession, bars, context);
+  }
+  return candidateSession.events.slice(before).find(event => event.type === 'ENTRY_ORDER_READY' && event.isReentry) || null;
+}
+
+function quotesWithTick(plan, quotes, instrumentId, tick) {
+  const data = {};
+  for (const id of [plan.contract.CE.id, plan.contract.PE.id]) data[String(id)] = quoteFor(quotes, id) || {};
+  const current = data[String(instrumentId)] || {};
+  data[String(instrumentId)] = { ...current, instrument_id: Number(instrumentId), last_trade_price: Number(tick.last_trade_price), last_trade_time: tick.last_trade_time || Date.now() };
+  return { data, fetchedAt: Number(tick.receivedAt || Date.now()) };
+}
+
+async function tryFastReentry(plan, tick = null) {
+  const context = plan.fastReentryContext;
+  if (!context || Date.now() - context.refreshedAt > 20000 || context.slot !== Math.floor(Date.now() / 300000) * 300000) return false;
+  if (tick && Math.floor(Number(tick.receivedAt || 0) / 300000) * 300000 !== context.slot) return false;
+  if (plan.entryOrderId || ['ENTRY_SUBMISSION_PENDING', 'ENTRY_ORDER_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'POSITION_PROTECTED', 'EXIT_PENDING', 'RECONCILE_REQUIRED', 'TARGET_RECONCILE_REQUIRED'].includes(plan.state)) return false;
+  const bars = structuredClone(context.bars);
+  let quotes = context.quotes;
+  if (tick) {
+    const side = String(tick.instrument_id) === String(plan.contract.CE.id) ? 'CE' : String(tick.instrument_id) === String(plan.contract.PE.id) ? 'PE' : null;
+    if (!side || !bars[side]) return false;
+    const price = quoteLtpPaise(tick);
+    if (!(price > 0)) return false;
+    bars[side].high = Math.max(bars[side].high, price);
+    bars[side].low = Math.min(bars[side].low, price);
+    bars[side].close = price;
+    quotes = quotesWithTick(plan, quotes, tick.instrument_id, tick);
+  }
+  const signal = intrabarReentryReady(context.runtime, bars);
+  if (!signal) return false;
+  const breakQuote = quoteFor(quotes, plan.contract[signal.breakSide].id);
+  const breakLtp = quoteLtpPaise(breakQuote);
+  const breakLowPaise = Number(plan.config.legs?.[signal.breakSide]?.lowPaise ?? plan.config.lowPaise);
+  if (breakLtp > 0 && breakLtp >= breakLowPaise + 200) return false;
+  const entrySide = signal.entrySide;
+  const entryQuote = quoteFor(quotes, plan.contract[entrySide].id);
+  if (!Number.isSafeInteger(quoteLtpPaise(entryQuote)) || quoteLtpPaise(entryQuote) <= 0) return false;
+  const candidate = { ...signal, type: 'ENTRY_ORDER_READY', isReentry: true };
+  const key = keyFor(candidate);
+  if (key === plan.lastSignalKey) return false;
+  await sendEntry(plan, candidate, quotes);
+  return true;
 }
 
 async function protectFilled(plan, order) {
@@ -246,10 +319,14 @@ async function pollPlan(plan) {
     const distance = candleTrailDistance(entryRows, plan.config.tickSizePaise, targets);
     if (distance !== Number(plan.trailDistancePaise || 0)) await persist(plan, { trailDistancePaise: distance });
   }
-  const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE' });
+  const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
   const currentPosition = positionFor(snapshot.positions, plan.entryOrderSymbol || (plan.entrySide ? plan.contract[plan.entrySide].symbol : ''));
+  const currentSlot = Math.floor(now / 300000) * 300000;
+  const partialCe = partialCandle(ce, quoteFor(quotes, ids[0]), currentSlot);
+  const partialPe = partialCandle(pe, quoteFor(quotes, ids[1]), currentSlot);
+  plan.fastReentryContext = result.runtime && partialCe && partialPe ? { runtime: result.runtime, bars: { CE: partialCe, PE: partialPe }, quotes, slot: currentSlot, refreshedAt: Date.now() } : null;
 
   if (plan.entryOrderId) {
     if (['PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED'].includes(plan.state)) return;
@@ -401,6 +478,7 @@ async function pollPlan(plan) {
   }
 
   if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && !recentSignal) {
+    if (await tryFastReentry(plan)) return;
     await persist(plan, { state: 'SIGNAL_CANCELLED', signalKey: null, message: 'The shared strategy no longer has a valid pending setup. No entry order was submitted.' });
     return;
   }
@@ -423,6 +501,7 @@ async function pollPlan(plan) {
     await sendEntry(plan, recentSignal, quotesNow);
     return;
   }
+  if ((!currentPosition || currentPosition.qty === 0) && !recentSignal && await tryFastReentry(plan)) return;
   await persist(plan, { state: recentSignal ? 'SIGNAL_ALREADY_HANDLED' : 'MONITORING', message: recentSignal ? 'Signal already handled; waiting for broker reconciliation or a new shared-engine setup.' : 'Armed and monitoring the current shared strategy for a fresh NIFTY/GOLDM setup.' });
 }
 
@@ -439,7 +518,7 @@ function launch(plan) {
       const [instrumentId, tick] = next.value;
       queuedTicks.delete(instrumentId);
       busy = true;
-      trailStopOnLiveTick(plan, tick).catch(error => {
+      trailStopOnLiveTick(plan, tick).then(() => tryFastReentry(plan, tick)).catch(error => {
         console.error(`${plan.market} live tick handler failed: ${error.message}`);
         persist(plan, { state: 'EXECUTION_ERROR', message: `${error.message} Tick-based stop update needs broker reconciliation.` }).catch(() => {});
       }).finally(() => { busy = false; drain(); });

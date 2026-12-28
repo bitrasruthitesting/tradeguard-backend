@@ -260,6 +260,7 @@ function advance(session, rawBars, context = {}) {
         return session;
       }
       if (isTargetLevel) addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} completed the required strong-green target-level re-entry confirmation.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: setup.entryReason });
+      else addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} reached the configured High re-entry trigger while ${setup.breakSide} remains below Low.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: setup.entryReason });
     }
     if (entryBar.high < setup.triggerPaise) return session;
     const fillPaise = riskManager.ceilTick(Math.max(entryBar.open, setup.triggerPaise) + session.risk.slippagePaisePerUnit, session.risk.tickSizePaise);
