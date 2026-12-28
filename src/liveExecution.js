@@ -103,11 +103,12 @@ async function sendEntry(plan, signal, quotes) {
   const entryMessage = adjustedForLiveMove
     ? `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}The live premium had already passed its configured trigger; submitting a continuation trigger at current + ₹${(continuationOffsetPaise / 100).toFixed(2)} (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
-  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), message: entryMessage });
+  const entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
+  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
   if (ids.length !== 1) { await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'SAHI did not return exactly one entry order ID. No automatic retry will be sent; reconcile SAHI order book.' }); throw new Error('SAHI did not return exactly one entry order ID. Result is uncertain; reconcile the broker order book before retrying.'); }
-  await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
+  await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
 }
 
 function partialCandle(response, quote, timestamp) {
@@ -190,7 +191,10 @@ async function protectFilled(plan, order) {
   const avgPaise = Number(order.average_price ?? order.avg_price ?? order.price ?? plan.triggerPaise);
   const effectiveTargetsPaise = effectiveTargetsFor(plan, avgPaise);
   const finalTargetPaise = effectiveTargetsPaise.at(-1) || null;
-  const stop = stopPrices(plan.plannedStopPaise, plan.config.tickSizePaise);
+  const entryHistory = plan.entryHistory || plan.latestStrategyHistory || { CE: [], PE: [] };
+  const strategySession = strategyEngine.createSession(plan.config);
+  const structuralStopPaise = strategyEngine.structureStop(strategySession, entryHistory, plan.entrySide, avgPaise);
+  const stop = stopPrices(structuralStopPaise, plan.config.tickSizePaise);
   if (!(filledQty > 0 && avgPaise > stop.trigger && stop.limit > 0)) throw new Error('Entry fill is confirmed but a valid protective stop cannot be calculated. Reconcile and protect the position in SAHI now.');
   await persist(plan, { state: 'PROTECTION_SUBMISSION_PENDING', filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, message: 'Entry fill confirmed; submitting the protective SAHI stop.' });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: plan.entryOrderSymbol, txn_type: 'S', qty: filledQty, order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: stop.limit, trigger_price: stop.trigger });
@@ -214,7 +218,7 @@ async function protectFilled(plan, order) {
       throw new Error(`Position is protected by SAHI stop ${ids[0]}, but target placement is uncertain. Check SAHI before any retry. ${error.message}`);
     }
   }
-  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId: ids[0], targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, message: `Entry fill confirmed (${filledQty} units); protective SL-LMT active at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` Full-size SAHI take-profit LMT ${targetOrderId} is active at the final remaining target ₹${paiseToRupees(finalTargetPaise).toFixed(2)}; earlier targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
+  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId: ids[0], targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, message: `Entry fill confirmed (${filledQty} units); protective SL-LMT was recalculated from the actual fill and confirmed active at ₹${paiseToRupees(stop.trigger).toFixed(2)} before target submission.${targetOrderId ? ` Full-size SAHI take-profit LMT ${targetOrderId} is active at the final remaining target ₹${paiseToRupees(finalTargetPaise).toFixed(2)}; earlier targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
 }
 
 async function closePosition(plan, position, quote, reason, snapshot) {
@@ -320,6 +324,7 @@ async function pollPlan(plan) {
     if (distance !== Number(plan.trailDistancePaise || 0)) await persist(plan, { trailDistancePaise: distance });
   }
   const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
+  plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
   const currentPosition = positionFor(snapshot.positions, plan.entryOrderSymbol || (plan.entrySide ? plan.contract[plan.entrySide].symbol : ''));
