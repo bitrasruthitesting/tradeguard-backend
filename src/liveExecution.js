@@ -452,7 +452,7 @@ function launch(plan) {
     busy = true;
     try { await pollPlan(plan); }
     catch (error) {
-      const uncertain = ['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED', 'STOP_MODIFICATION_PENDING'].includes(plan.state);
+      const uncertain = ['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED', 'STOP_MODIFICATION_PENDING'].includes(plan.state);
       if (!uncertain) await persist(plan, { state: 'EXECUTION_ERROR', message: `${error.message} No broker write is pending; monitoring will retry the data check.` }).catch(() => {});
       console.error(`${plan.market} live executor ${uncertain ? 'requires broker reconciliation' : 'poll error'}: ${error.message}`);
     }
