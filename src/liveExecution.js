@@ -183,18 +183,27 @@ async function pollPlan(plan) {
     const signalIndex = events.findIndex(event => keyFor(event) === plan.signalKey);
     const cancellation = signalIndex >= 0 && events.slice(signalIndex + 1).find(event => ['SIGNAL_INVALIDATED', 'ENTRY_SKIPPED', 'ENTRY_BLOCKED', 'REENTRY_LEVEL_WAIT'].includes(event.type));
     const breakQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
-    const breakLtp = Number(breakQuote?.last_trade_price || 0);
+    const breakLtp = quoteLtpPaise(breakQuote);
     const breakLow = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
     const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow;
+    const entryQuote = quoteFor(quotes, plan.contract[plan.entrySide].id);
+    const entryLtp = quoteLtpPaise(entryQuote);
+    const entryLow = Number(plan.config.legs?.[plan.entrySide]?.lowPaise ?? plan.config.lowPaise);
+    const entryLegAtOrBelowLow = entryLtp > 0 && entryLtp <= entryLow;
     const partialFill = Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0);
     if (order && partialFill > 0) {
       if (isActive(order)) await cancelAndVerify(plan.entryOrderId);
       await protectFilled(plan, order);
       return;
     }
-    if ((cancellation || quoteInvalidated) && order && isActive(order)) {
+    if ((cancellation || quoteInvalidated || entryLegAtOrBelowLow) && order && isActive(order)) {
       await cancelAndVerify(plan.entryOrderId);
-      await persist(plan, { state: 'SIGNAL_CANCELLED', entryOrderId: null, message: quoteInvalidated ? 'Break leg reclaimed its configured Low; pending SAHI entry cancellation submitted immediately.' : `${cancellation.type}: pending SAHI entry cancellation submitted.` });
+      const reason = entryLegAtOrBelowLow
+        ? 'Entry contract touched or fell below its configured Low; pending SAHI entry cancellation submitted immediately.'
+        : quoteInvalidated
+          ? 'Break leg reclaimed its configured Low; pending SAHI entry cancellation submitted immediately.'
+          : `${cancellation.type}: pending SAHI entry cancellation submitted.`;
+      await persist(plan, { state: 'SIGNAL_CANCELLED', entryOrderId: null, message: reason });
       return;
     }
     if (order && (isFilled(order) || partialFill > 0)) {
@@ -263,8 +272,12 @@ async function pollPlan(plan) {
       return;
     }
     const side = plan.entrySide;
+    const entryQuote = quoteFor(quotes, plan.contract[side].id);
+    const entryLtp = quoteLtpPaise(entryQuote);
+    const entryLow = Number(plan.config.legs?.[side]?.lowPaise ?? plan.config.lowPaise);
+    if (entryLtp > 0 && entryLtp <= entryLow) { await closePosition(plan, currentPosition, entryQuote, 'ENTRY_LEG_LOW_BREACH', snapshot); return; }
     const oppositeQuote = quoteFor(quotes, plan.contract[plan.breakSide].id);
-    const breakLegLtp = Number(oppositeQuote?.last_trade_price || 0);
+    const breakLegLtp = quoteLtpPaise(oppositeQuote);
     const lowPaise = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
     if (breakLegLtp >= lowPaise) { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
     const entryEventIndex = events.findIndex(event => event.type === 'ENTRY' && event.side === side && event.timestamp >= Number(plan.signalTimestamp || 0));
@@ -292,7 +305,7 @@ async function pollPlan(plan) {
   }
   if (recentSignal && (keyFor(recentSignal) !== plan.lastSignalKey || plan.state === 'WAITING_FOR_ENTRY_RETEST')) {
     const breakQuote = quoteFor(quotes, plan.contract[recentSignal.breakSide].id);
-    const breakLtp = Number(breakQuote?.last_trade_price || 0);
+    const breakLtp = quoteLtpPaise(breakQuote);
     const breakLow = Number(plan.config.legs?.[recentSignal.breakSide]?.lowPaise ?? plan.config.lowPaise);
     if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && breakLtp >= breakLow) {
       await persist(plan, { state: 'SIGNAL_CANCELLED', signalKey: null, message: 'Break leg reclaimed its configured Low while awaiting entry retest; setup cancelled.' });
