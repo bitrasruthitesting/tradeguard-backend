@@ -263,10 +263,11 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
   const symbol = String(position.symbol || position.trading_symbol || '').toUpperCase();
   const side = contracts.get(symbol);
   const quantity = Number(position.net_qty ?? position.quantity ?? position.qty ?? 0);
-  const matchingBuy = snapshot.orders.filter(row => String(row.symbol || row.trading_symbol || '').toUpperCase() === symbol
+  const matchingBuys = snapshot.orders.filter(row => String(row.symbol || row.trading_symbol || '').toUpperCase() === symbol
     && String(row.txn_type || row.transaction_type || '').toUpperCase() === 'B'
     && Number(row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0) > 0)
-    .sort((a, b) => Number(b.last_modified_at || b.updated_at || b.created_at || 0) - Number(a.last_modified_at || a.updated_at || a.created_at || 0))[0];
+    .sort((a, b) => Number(b.last_modified_at || b.updated_at || b.created_at || 0) - Number(a.last_modified_at || a.updated_at || a.created_at || 0));
+  const matchingBuy = matchingBuys[0];
   const fillPricePaise = Number(position.net_avg_price ?? position.average_price ?? position.avg_price ?? matchingBuy?.average_price ?? matchingBuy?.avg_price ?? matchingBuy?.price ?? 0);
   if (!side || quantity < 1 || !Number.isSafeInteger(fillPricePaise) || fillPricePaise <= 0) {
     await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'SAHI shows an open selected-contract position, but its side, positive quantity or average fill price could not be confirmed. No broker orders were changed.' });
@@ -291,11 +292,19 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
   plan.signalTimestamp = timestamp;
   plan.signalKey = `SAHI_SYNC:${symbol}:${timestamp}`;
   plan.lastSignalKey = plan.signalKey;
+  plan.brokerEntryOrderIds = matchingBuys.map(row => row.order_id).filter(id => id != null).map(String);
   const quote = quoteFor(quotes, plan.contract[side].id);
   const currentLtpPaise = quoteLtpPaise(quote);
   const highWatermarkPaise = Math.max(fillPricePaise, Number.isSafeInteger(currentLtpPaise) ? currentLtpPaise : fillPricePaise);
   await persist(plan, { state: 'BROKER_POSITION_SYNC', message: `SAHI reports an existing ${side} position (${quantity} units). Reading its active stop/target and syncing protection to the strategy.` });
-  await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: stops[0] || null, target: limitSells[0] || null, imported: true });
+  try {
+    await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: stops[0] || null, target: limitSells[0] || null, imported: true });
+  } catch (error) {
+    if (!['PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED'].includes(plan.state)) {
+      await persist(plan, { state: 'PROTECTION_FAILED', message: `SAHI position sync could not confirm protective coverage: ${error.message}. Check the open position and active stop in SAHI immediately.` });
+    }
+    throw error;
+  }
   const targets = plan.effectiveTargetsPaise || effectiveTargetsFor(plan, fillPricePaise);
   const milestones = targets.slice(0, -1);
   const targetHits = milestones.filter(value => highWatermarkPaise >= value).length;
