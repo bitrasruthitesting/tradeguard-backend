@@ -186,7 +186,7 @@ async function tryFastReentry(plan, tick = null) {
   return true;
 }
 
-async function protectFilled(plan, order) {
+async function protectFilled(plan, order, existingBracket = {}) {
   const filledQty = Number(order.filled_qty ?? order.filled_quantity ?? order.qty ?? order.quantity ?? 0);
   const avgPaise = Number(order.average_price ?? order.avg_price ?? order.price ?? plan.triggerPaise);
   const effectiveTargetsPaise = effectiveTargetsFor(plan, avgPaise);
@@ -194,17 +194,43 @@ async function protectFilled(plan, order) {
   const entryHistory = plan.entryHistory || plan.latestStrategyHistory || { CE: [], PE: [] };
   const strategySession = strategyEngine.createSession(plan.config);
   const structuralStopPaise = strategyEngine.structureStop(strategySession, entryHistory, plan.entrySide, avgPaise);
-  const stop = stopPrices(structuralStopPaise, plan.config.tickSizePaise);
+  const brokerStopTrigger = Number(existingBracket.stop?.trigger_price ?? existingBracket.stop?.triggerPrice ?? 0);
+  const stop = stopPrices(Math.max(structuralStopPaise, brokerStopTrigger), plan.config.tickSizePaise);
   if (!(filledQty > 0 && avgPaise > stop.trigger && stop.limit > 0)) throw new Error('Entry fill is confirmed but a valid protective stop cannot be calculated. Reconcile and protect the position in SAHI now.');
-  await persist(plan, { state: 'PROTECTION_SUBMISSION_PENDING', filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, message: 'Entry fill confirmed; submitting the protective SAHI stop.' });
-  const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: plan.entryOrderSymbol, txn_type: 'S', qty: filledQty, order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: stop.limit, trigger_price: stop.trigger });
-  const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
-  if (ids.length !== 1) { await persist(plan, { state: 'PROTECTION_FAILED', message: 'Entry filled, but SAHI did not return exactly one protective stop ID. Check the position in SAHI immediately.' }); throw new Error('Entry filled but SAHI did not return a protective stop order ID. Check SAHI immediately.'); }
+  const existingStopId = existingBracket.stop?.order_id == null ? null : String(existingBracket.stop.order_id);
+  await persist(plan, { state: 'PROTECTION_SUBMISSION_PENDING', filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, message: existingStopId ? 'Broker position found; reconciling its existing protective stop against the live fill and strategy structure.' : 'Entry fill confirmed; submitting the protective SAHI stop.' });
+  let stopOrderId = existingStopId;
+  if (existingStopId) {
+    const stopFilledQty = Number(existingBracket.stop.filled_qty ?? existingBracket.stop.filled_quantity ?? 0);
+    const requiredStopQty = stopFilledQty + filledQty;
+    const brokerQty = Number(existingBracket.stop.qty ?? existingBracket.stop.quantity ?? 0);
+    if (brokerStopTrigger < stop.trigger || brokerQty !== requiredStopQty) {
+      await sahiOrders.modifyOrder(existingStopId, { order_type: 'SL-LMT', qty: requiredStopQty, price: stop.limit, trigger_price: stop.trigger });
+    }
+  } else {
+    const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: plan.entryOrderSymbol, txn_type: 'S', qty: filledQty, order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: stop.limit, trigger_price: stop.trigger });
+    const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
+    if (ids.length !== 1) { await persist(plan, { state: 'PROTECTION_FAILED', message: 'Entry filled, but SAHI did not return exactly one protective stop ID. Check the position in SAHI immediately.' }); throw new Error('Entry filled but SAHI did not return a protective stop order ID. Check SAHI immediately.'); }
+    stopOrderId = ids[0];
+  }
   const confirmedOrders = extractOrders(await sahiOrders.orders());
-  const confirmedStop = confirmedOrders?.find(item => String(item.order_id) === ids[0]);
-  if (!confirmedStop || !isActive(confirmedStop)) { await persist(plan, { state: 'PROTECTION_FAILED', message: `Entry filled, but SAHI did not confirm protective stop ${ids[0]} active. Check SAHI immediately.` }); throw new Error('SAHI did not confirm the protective stop as active after submission.'); }
-  let targetOrderId = null;
-  if (finalTargetPaise) {
+  const confirmedStop = confirmedOrders?.find(item => String(item.order_id) === stopOrderId);
+  const confirmedStopFilledQty = Number(confirmedStop?.filled_qty ?? confirmedStop?.filled_quantity ?? 0);
+  if (!confirmedStop || !isActive(confirmedStop) || Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) < stop.trigger || Number(confirmedStop.qty ?? confirmedStop.quantity ?? 0) !== confirmedStopFilledQty + filledQty) { await persist(plan, { state: 'PROTECTION_FAILED', message: `Entry filled, but SAHI did not confirm protective stop ${stopOrderId} active for the remaining ${filledQty} units at or above the required trigger. Check SAHI immediately.` }); throw new Error('SAHI did not confirm the protective stop and quantity after synchronization.'); }
+  let targetOrderId = existingBracket.target?.order_id == null ? null : String(existingBracket.target.order_id);
+  if (targetOrderId) {
+    const targetFilledQty = Number(existingBracket.target.filled_qty ?? existingBracket.target.filled_quantity ?? 0);
+    const requiredTargetQty = targetFilledQty + filledQty;
+    const targetQty = Number(existingBracket.target.qty ?? existingBracket.target.quantity ?? 0);
+    if (targetQty !== requiredTargetQty) await sahiOrders.modifyOrder(targetOrderId, { qty: requiredTargetQty });
+    const targetSnapshot = extractOrders(await sahiOrders.orders());
+    const confirmedTarget = targetSnapshot?.find(item => String(item.order_id) === targetOrderId);
+    const confirmedTargetFilledQty = Number(confirmedTarget?.filled_qty ?? confirmedTarget?.filled_quantity ?? 0);
+    if (!confirmedTarget || !isActive(confirmedTarget) || Number(confirmedTarget.qty ?? confirmedTarget.quantity ?? 0) !== confirmedTargetFilledQty + filledQty) {
+      await persist(plan, { state: 'TARGET_RECONCILE_REQUIRED', stopOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, message: `Protective stop ${stopOrderId} is active, but SAHI did not confirm existing target ${targetOrderId} for ${filledQty} units.` });
+      throw new Error('Protective stop is active, but the existing target order could not be synchronized. Reconcile SAHI.');
+    }
+  } else if (finalTargetPaise) {
     try {
       const target = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: plan.entryOrderSymbol, txn_type: 'S', qty: filledQty, order_type: 'LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: targetLimitPaise(finalTargetPaise, plan.config.tickSizePaise) });
       const targetIds = Array.isArray(target?.order_ids) ? target.order_ids.map(String) : target?.order_id ? [String(target.order_id)] : [];
@@ -214,11 +240,67 @@ async function protectFilled(plan, order) {
       if (!confirmedTarget || !isActive(confirmedTarget)) throw new Error(`SAHI did not confirm target order ${targetIds[0]} active.`);
       targetOrderId = targetIds[0];
     } catch (error) {
-      await persist(plan, { state: 'TARGET_RECONCILE_REQUIRED', stopOrderId: ids[0], filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, message: `Protective stop ${ids[0]} is active, but the T7 take-profit order needs SAHI reconciliation: ${error.message}` });
-      throw new Error(`Position is protected by SAHI stop ${ids[0]}, but target placement is uncertain. Check SAHI before any retry. ${error.message}`);
+      await persist(plan, { state: 'TARGET_RECONCILE_REQUIRED', stopOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, message: `Protective stop ${stopOrderId} is active, but the T7 take-profit order needs SAHI reconciliation: ${error.message}` });
+      throw new Error(`Position is protected by SAHI stop ${stopOrderId}, but target placement is uncertain. Check SAHI before any retry. ${error.message}`);
     }
   }
-  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId: ids[0], targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, message: `Entry fill confirmed (${filledQty} units); protective SL-LMT was recalculated from the actual fill and confirmed active at ₹${paiseToRupees(stop.trigger).toFixed(2)} before target submission.${targetOrderId ? ` Full-size SAHI take-profit LMT ${targetOrderId} is active at the final remaining target ₹${paiseToRupees(finalTargetPaise).toFixed(2)}; earlier targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
+  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
+}
+
+async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp) {
+  if (plan.entrySide || plan.entryOrderId) return 'none';
+  const contracts = new Map([[String(plan.contract.CE.symbol).toUpperCase(), 'CE'], [String(plan.contract.PE.symbol).toUpperCase(), 'PE']]);
+  const openPositions = snapshot.positions.filter(row => {
+    const symbol = String(row.symbol || row.trading_symbol || '').toUpperCase();
+    return contracts.has(symbol) && Math.abs(Number(row.net_qty ?? row.quantity ?? row.qty ?? 0)) > 0;
+  });
+  if (!openPositions.length) return 'none';
+  if (openPositions.length !== 1) {
+    await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'SAHI shows open positions in both legs of the selected contract. No bracket orders were changed; reconcile the two positions before syncing.' });
+    return 'blocked';
+  }
+  const position = openPositions[0];
+  const symbol = String(position.symbol || position.trading_symbol || '').toUpperCase();
+  const side = contracts.get(symbol);
+  const quantity = Number(position.net_qty ?? position.quantity ?? position.qty ?? 0);
+  const matchingBuy = snapshot.orders.filter(row => String(row.symbol || row.trading_symbol || '').toUpperCase() === symbol
+    && String(row.txn_type || row.transaction_type || '').toUpperCase() === 'B'
+    && Number(row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0) > 0)
+    .sort((a, b) => Number(b.last_modified_at || b.updated_at || b.created_at || 0) - Number(a.last_modified_at || a.updated_at || a.created_at || 0))[0];
+  const fillPricePaise = Number(position.net_avg_price ?? position.average_price ?? position.avg_price ?? matchingBuy?.average_price ?? matchingBuy?.avg_price ?? matchingBuy?.price ?? 0);
+  if (!side || quantity < 1 || !Number.isSafeInteger(fillPricePaise) || fillPricePaise <= 0) {
+    await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'SAHI shows an open selected-contract position, but its side, positive quantity or average fill price could not be confirmed. No broker orders were changed.' });
+    return 'blocked';
+  }
+  const activeSells = snapshot.orders.filter(row => String(row.symbol || row.trading_symbol || '').toUpperCase() === symbol
+    && String(row.txn_type || row.transaction_type || '').toUpperCase() === 'S' && isActive(row));
+  const orderType = row => String(row.order_type || row.type || '').toUpperCase().replaceAll('-', '').replaceAll('_', '').replaceAll(' ', '');
+  const stops = activeSells.filter(row => orderType(row).startsWith('SL'));
+  const limitSells = activeSells.filter(row => ['LMT', 'LIMIT'].includes(orderType(row)));
+  const unclassifiedSells = activeSells.filter(row => !stops.includes(row) && !limitSells.includes(row));
+  if (stops.length > 1 || limitSells.length > 1 || unclassifiedSells.length
+    || (limitSells.length && Number(limitSells[0].price || 0) <= fillPricePaise)) {
+    await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'SAHI shows multiple or ambiguous active sell orders for the open selected-contract position. No duplicate protection was sent; reconcile the broker orders before syncing.' });
+    return 'blocked';
+  }
+  plan.entrySide = side;
+  plan.breakSide = side === 'CE' ? 'PE' : 'CE';
+  plan.entryOrderSymbol = symbol;
+  plan.entryOrderId = null;
+  plan.entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
+  plan.signalTimestamp = timestamp;
+  plan.signalKey = `SAHI_SYNC:${symbol}:${timestamp}`;
+  plan.lastSignalKey = plan.signalKey;
+  const quote = quoteFor(quotes, plan.contract[side].id);
+  const currentLtpPaise = quoteLtpPaise(quote);
+  const highWatermarkPaise = Math.max(fillPricePaise, Number.isSafeInteger(currentLtpPaise) ? currentLtpPaise : fillPricePaise);
+  await persist(plan, { state: 'BROKER_POSITION_SYNC', message: `SAHI reports an existing ${side} position (${quantity} units). Reading its active stop/target and syncing protection to the strategy.` });
+  await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: stops[0] || null, target: limitSells[0] || null, imported: true });
+  const targets = plan.effectiveTargetsPaise || effectiveTargetsFor(plan, fillPricePaise);
+  const milestones = targets.slice(0, -1);
+  const targetHits = milestones.filter(value => highWatermarkPaise >= value).length;
+  await persist(plan, { highWatermarkPaise, targetHits, nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: `Synced existing SAHI ${side} position (${quantity} units at ₹${paiseToRupees(fillPricePaise).toFixed(2)}); protective stop and active target are now tracked by the live strategy.` });
+  return 'adopted';
 }
 
 async function closePosition(plan, position, quote, reason, snapshot) {
@@ -338,6 +420,8 @@ async function pollPlan(plan) {
   plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
+  const syncResult = await syncSelectedBrokerPosition(plan, snapshot, quotes, now);
+  if (syncResult === 'blocked') return;
   const currentPosition = positionFor(snapshot.positions, plan.entryOrderSymbol || (plan.entrySide ? plan.contract[plan.entrySide].symbol : ''));
   const currentSlot = Math.floor(now / 300000) * 300000;
   const partialCe = partialCandle(ce, quoteFor(quotes, ids[0]), currentSlot);
@@ -425,7 +509,7 @@ async function pollPlan(plan) {
         const target = snapshot.orders.find(row => String(row.order_id) === String(plan.targetOrderId));
         if (target && isActive(target)) await cancelAndVerify(plan.targetOrderId);
       }
-      await persist(plan, { state: 'POSITION_CLOSED', stopOrderId: null, targetOrderId: null, exitOrderId: null, entryOrderSymbol: null, message: 'SAHI reports no open position; any remaining bracket order was cancelled and the shared-engine re-entry scan continues.' });
+      await persist(plan, { state: 'POSITION_CLOSED', stopOrderId: null, targetOrderId: null, exitOrderId: null, entryOrderSymbol: null, syncedFromBroker: false, message: 'SAHI reports no open position; any remaining bracket order was cancelled and the shared-engine re-entry scan continues.' });
       return;
     }
     if (plan.state === 'EXIT_PENDING') {
@@ -515,7 +599,7 @@ async function pollPlan(plan) {
       await persist(plan, { state: 'POSITION_PROTECTED', activeStopPaise: prices.trigger, message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
       return;
     }
-    await persist(plan, { state: 'POSITION_PROTECTED', message: `Open ${side} position is covered by SAHI stop ${plan.stopOrderId}; shared-engine and opposite-leg exit checks active.` });
+    await persist(plan, { state: 'POSITION_PROTECTED', message: plan.syncedFromBroker ? `Synced SAHI position is covered by stop ${plan.stopOrderId}; shared-engine exit checks and live trailing are active.` : `Open ${side} position is covered by SAHI stop ${plan.stopOrderId}; shared-engine and opposite-leg exit checks active.` });
     return;
   }
 
