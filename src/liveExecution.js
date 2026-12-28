@@ -249,30 +249,41 @@ function effectiveTargetsFor(plan, entryPricePaise = Number(plan.fillPricePaise 
 async function trailStopOnLiveTick(plan, tick) {
   if (plan.state !== 'POSITION_PROTECTED' || String(tick.instrument_id) !== String(plan.contract[plan.entrySide]?.id)) return;
   const ltp = quoteLtpPaise(tick);
+  if (!Number.isSafeInteger(ltp) || ltp <= 0) return;
   const targets = Array.isArray(plan.effectiveTargetsPaise) ? plan.effectiveTargetsPaise : effectiveTargetsFor(plan);
   const milestones = targets.slice(0, -1);
-  const highWatermarkPaise = Math.max(Number(plan.highWatermarkPaise || plan.fillPricePaise), ltp);
+  const previousHighWatermarkPaise = Number(plan.highWatermarkPaise || plan.fillPricePaise);
+  const highWatermarkPaise = Math.max(previousHighWatermarkPaise, ltp);
   const targetHits = Math.max(Number(plan.targetHits || 0), milestones.filter(value => highWatermarkPaise >= value).length);
-  if (targetHits === 0) return;
   let nextStop = Number(plan.activeStopPaise || plan.plannedStopPaise);
   if (targetHits === 1) nextStop = Math.max(nextStop, Math.round(Number(plan.fillPricePaise) + (milestones[0] - Number(plan.fillPricePaise)) * Number(plan.config.firstTargetProtectPct ?? 25) / 100));
-  else nextStop = Math.max(nextStop, milestones[targetHits - 2]);
+  else if (targetHits > 1) nextStop = Math.max(nextStop, milestones[targetHits - 2]);
   const trailDistance = Number(plan.trailDistancePaise || candleTrailDistance([], plan.config.tickSizePaise, targets));
   nextStop = Math.max(nextStop, highWatermarkPaise - trailDistance);
+  const finalTargetPaise = Number(targets.at(-1) || 0);
+  if (finalTargetPaise > Number(plan.fillPricePaise || 0)) nextStop = Math.min(nextStop, finalTargetPaise - Number(plan.config.tickSizePaise));
   const snapped = Math.ceil(nextStop / Number(plan.config.tickSizePaise)) * Number(plan.config.tickSizePaise);
   const higherStop = snapped > Number(plan.activeStopPaise || 0);
   const canModify = Date.now() - Number(plan.lastStopModifyAt || 0) >= 1000;
   if (higherStop && canModify && plan.stopOrderId) {
     const prices = stopPrices(snapped, plan.config.tickSizePaise);
+    await persist(plan, { state: 'STOP_MODIFICATION_PENDING', pendingStopPaise: prices.trigger, targetHits, highWatermarkPaise, message: `Live tick trail is advancing the SAHI stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
     await sahiOrders.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: prices.limit, trigger_price: prices.trigger });
     const confirmedOrders = extractOrders(await sahiOrders.orders());
     const confirmedStop = confirmedOrders?.find(item => String(item.order_id) === String(plan.stopOrderId));
     if (!confirmedStop || !isActive(confirmedStop) || Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) !== prices.trigger) throw new Error('SAHI did not confirm the tick-trailed protective stop.');
-    await persist(plan, { state: 'POSITION_PROTECTED', targetHits, highWatermarkPaise, activeStopPaise: prices.trigger, lastStopModifyAt: Date.now(), nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: `Live tick trail: high ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}, stop ₹${paiseToRupees(prices.trigger).toFixed(2)}; final target ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.` });
+    await persist(plan, { state: 'POSITION_PROTECTED', pendingStopPaise: null, targetHits, highWatermarkPaise, activeStopPaise: prices.trigger, lastStopModifyAt: Date.now(), nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: `Live tick trail: high ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}, stop ₹${paiseToRupees(prices.trigger).toFixed(2)}; final target remains ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.` });
     return;
   }
   plan.highWatermarkPaise = highWatermarkPaise;
-  if (targetHits !== Number(plan.targetHits || 0)) await persist(plan, { state: 'POSITION_PROTECTED', targetHits, highWatermarkPaise, nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: `Live tick reached milestone ${targetHits}; protective stop ₹${paiseToRupees(Number(plan.activeStopPaise || 0)).toFixed(2)}, final target ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.` });
+  const targetChanged = targetHits !== Number(plan.targetHits || 0);
+  const statePersistDue = Date.now() - Number(plan.lastTrailStatePersistAt || 0) >= 1000;
+  if (targetChanged || (highWatermarkPaise > previousHighWatermarkPaise && statePersistDue)) {
+    const now = Date.now();
+    await persist(plan, { state: 'POSITION_PROTECTED', targetHits, highWatermarkPaise, lastTrailStatePersistAt: now, nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: targetChanged
+      ? `Live tick reached milestone ${targetHits}; protective stop ₹${paiseToRupees(Number(plan.activeStopPaise || 0)).toFixed(2)}, final target remains ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.`
+      : `Live tick high watermark ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}; stop ₹${paiseToRupees(Number(plan.activeStopPaise || 0)).toFixed(2)} is trailing by ₹${paiseToRupees(trailDistance).toFixed(2)}.` });
+  }
 }
 
 function latestUnresolvedSignal(events, now) {
@@ -372,7 +383,33 @@ async function pollPlan(plan) {
     return;
   }
 
-  if (['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED', 'STOP_MODIFICATION_PENDING'].includes(plan.state)) return;
+  if (plan.state === 'STOP_MODIFICATION_PENDING') {
+    const stopOrder = snapshot.orders.find(row => String(row.order_id) === String(plan.stopOrderId));
+    const brokerTriggerPaise = Number(stopOrder?.trigger_price ?? stopOrder?.triggerPrice ?? 0);
+    if (!stopOrder || !isActive(stopOrder)) {
+      await persist(plan, { state: 'RECONCILE_REQUIRED', message: `SAHI did not show protective stop ${plan.stopOrderId} active while a trailing update was pending. Check the open position and broker orders immediately.` });
+      return;
+    }
+    const requestedTriggerPaise = Number(plan.pendingStopPaise || 0);
+    if (brokerTriggerPaise >= requestedTriggerPaise && requestedTriggerPaise > 0) {
+      await persist(plan, { state: 'POSITION_PROTECTED', pendingStopPaise: null, activeStopPaise: brokerTriggerPaise, lastStopModifyAt: Date.now(), message: `SAHI order book confirmed the trailed protective stop at ₹${paiseToRupees(brokerTriggerPaise).toFixed(2)}.` });
+      return;
+    }
+    if (!(requestedTriggerPaise > 0)) {
+      await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'A stop update was pending without a valid requested trigger. Check SAHI and reconcile the protective stop before continuing.' });
+      return;
+    }
+    const prices = stopPrices(requestedTriggerPaise, plan.config.tickSizePaise);
+    await sahiOrders.modifyOrder(plan.stopOrderId, { order_type: 'SL-LMT', price: prices.limit, trigger_price: prices.trigger });
+    const confirmedOrders = extractOrders(await sahiOrders.orders());
+    const confirmedStop = confirmedOrders?.find(item => String(item.order_id) === String(plan.stopOrderId));
+    const confirmedTriggerPaise = Number(confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0);
+    if (!confirmedStop || !isActive(confirmedStop) || confirmedTriggerPaise < prices.trigger) throw new Error('SAHI did not confirm the pending trailing-stop update.');
+    await persist(plan, { state: 'POSITION_PROTECTED', pendingStopPaise: null, activeStopPaise: confirmedTriggerPaise, lastStopModifyAt: Date.now(), message: `Recovered pending trail; SAHI confirmed the protective stop at ₹${paiseToRupees(confirmedTriggerPaise).toFixed(2)}.` });
+    return;
+  }
+
+  if (['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED'].includes(plan.state)) return;
 
   if (plan.state === 'POSITION_PROTECTED' || plan.state === 'EXIT_PENDING' || plan.state === 'BRACKET_FILL_RECONCILING') {
     if (!currentPosition || currentPosition.qty === 0) {
@@ -525,7 +562,8 @@ function launch(plan) {
       busy = true;
       trailStopOnLiveTick(plan, tick).then(() => tryFastReentry(plan, tick)).catch(error => {
         console.error(`${plan.market} live tick handler failed: ${error.message}`);
-        persist(plan, { state: 'EXECUTION_ERROR', message: `${error.message} Tick-based stop update needs broker reconciliation.` }).catch(() => {});
+        const safeState = ['POSITION_PROTECTED', 'STOP_MODIFICATION_PENDING'].includes(plan.state) ? plan.state : 'EXECUTION_ERROR';
+        persist(plan, { state: safeState, message: `${error.message} Tick-based stop update needs broker reconciliation.` }).catch(() => {});
       }).finally(() => { busy = false; drain(); });
       return;
     }
