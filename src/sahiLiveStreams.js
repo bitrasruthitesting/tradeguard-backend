@@ -36,11 +36,25 @@ function encodeSubscribe(instrumentIds) {
   const subscribe = Buffer.concat([varint(8), varint(1), fieldBytes(2, packedIds)]); // MODE_LTP
   return fieldBytes(1, subscribe); // ClientMessage.subscribe
 }
-function skipField(buffer, cursor, wireType) {
+function skipField(buffer, cursor, wireType, field) {
   if (wireType === 0) { readVarint(buffer, cursor); return; }
-  if (wireType === 1) { cursor.offset += 8; return; }
-  if (wireType === 2) { cursor.offset += readVarint(buffer, cursor); return; }
-  if (wireType === 5) { cursor.offset += 4; return; }
+  if (wireType === 1) { cursor.offset += 8; if (cursor.offset > buffer.length) throw new Error('Truncated protobuf fixed64 field.'); return; }
+  if (wireType === 2) { cursor.offset += readVarint(buffer, cursor); if (cursor.offset > buffer.length) throw new Error('Truncated protobuf length-delimited field.'); return; }
+  if (wireType === 3) {
+    while (cursor.offset < buffer.length) {
+      const key = readVarint(buffer, cursor);
+      const nestedField = key >>> 3;
+      const nestedWireType = key & 7;
+      if (nestedWireType === 4) {
+        if (nestedField !== field) throw new Error('Mismatched protobuf end-group field.');
+        return;
+      }
+      skipField(buffer, cursor, nestedWireType, nestedField);
+    }
+    throw new Error('Unterminated protobuf group field.');
+  }
+  if (wireType === 4) throw new Error('Unexpected protobuf end-group field.');
+  if (wireType === 5) { cursor.offset += 4; if (cursor.offset > buffer.length) throw new Error('Truncated protobuf fixed32 field.'); return; }
   throw new Error(`Unsupported protobuf wire type ${wireType}.`);
 }
 function decodeTickPayload(buffer) {
@@ -55,7 +69,7 @@ function decodeTickPayload(buffer) {
       if (field === 1) tick.instrument_id = value;
       if (field === 4) tick.last_trade_price = value;
       if (field === 5) tick.last_trade_time = value;
-    } else skipField(buffer, cursor, wireType);
+    } else skipField(buffer, cursor, wireType, field);
   }
   return tick;
 }
@@ -72,7 +86,7 @@ function decodeServerFrame(data) {
       cursor.offset += length;
       return decodeTickPayload(payload);
     }
-    skipField(buffer, cursor, wireType);
+    skipField(buffer, cursor, wireType, field);
   }
   return null;
 }
