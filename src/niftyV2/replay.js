@@ -36,7 +36,20 @@ function candles(raw,start) {
   return rows;
 }
 
+// Standard intraday options estimate using https://www.sahi.com/pricing.
+// Premium inputs are paise. Use the same schedule for historical comparisons.
+function estimateFees(entry,exit,units,ordersPerSide) {
+  const buy=entry*units/100, sell=exit*units/100;
+  const taxable=20*ordersPerSide+(buy+sell)*(.000355299+.000001+.000000001);
+  return money(taxable*1.18+sell*.0015+buy*.00003);
+}
+
 function replay(x) {
+  const auto=x.automaticCosts===true;
+  if(auto) {
+    const tickPrice=x.contract?.CE?.tickSizePaise/100;
+    x={...x,tradeCap:3000,dailyCap:5000,priorLoss:0,fees:0,spread:tickPrice,slippage:tickPrice,volume:true};
+  }
   const {start,tick,lots,lotSize,quantity,multiplier,units,costs}=validate(x);
   const {tradeCap,dailyCap,priorLoss,highPaise,lowPaise,targetsPaise}=x;
   const data={CE:candles(x.ceCandles,start),PE:candles(x.peCandles,start)};
@@ -68,10 +81,15 @@ function replay(x) {
   const atr=indicators(before).at(-1)?.atr;
   const support=structure(before).support;
   const level=support>0&&support<entry?support:Math.min(...before.slice(-5).map(b=>b.low));
-  const gate=entryGate({market:'NIFTY',entry,structure:level,atr,quantity,tick,multiplier,costs,tradeCap,dailyCap,realized:-priorLoss});
+  const freeze=Number(x.contract[side].freezeQuantity);
+  const ordersPerSide=freeze>=lotSize?Math.ceil(lots/Math.floor(freeze/lotSize)):1;
+  const costAt=q=>auto?money(costs+estimateFees(entry,q,units,ordersPerSide)):costs;
+  const plannedCosts=costAt(entry);
+  result.costs=plannedCosts;
+  const gate=entryGate({market:'NIFTY',entry,structure:level,atr,quantity,tick,multiplier,costs:plannedCosts,tradeCap,dailyCap,realized:-priorLoss});
   if(atr>0 && x.spread*100>.3*atr) gate.reason='WIDE_SPREAD';
   Object.assign(result,{entry,side,entryTime:fill.timestamp,targets,gate,atr,level});
-  const net=q=>money((q-entry)*units/100-costs);
+  const net=q=>money((q-entry)*units/100-costAt(q));
   const baseline=session.trades[0];
   const states=['A','B','C','D'].map(id=>({id,initial:id==='A'?fill.stopPaise:gate.stop,active:id==='A'?fill.stopPaise:gate.stop,
     peak:entry,stage:0,events:[],drawdown:0,best:0,modified:fill.timestamp,blocked:id==='A'?null:gate.reason}));
@@ -91,7 +109,7 @@ function replay(x) {
       const stage=targets.filter(t=>t<=state.peak).length;
       const snapshot={profile:profiles.NIFTY,d:1,entry,initial:state.initial,active:prior,quote:q,
         tick,stage,peakQ:state.peak,mfe:state.peak-entry,net:net(q),regime:ctx.regime,
-        costPerUnit:costs*100/units,scale:100,fresh:true,final,minuteBars:i-entryIndex,
+        costPerUnit:costAt(q)*100/units,scale:100,fresh:true,final,minuteBars:i-entryIndex,
         elapsedMs:ts-state.modified,dailyRisk:net(q)-priorLoss<=-dailyCap,sweep:evidence.sweep,evidence};
       let decision;
       if(base) {
@@ -116,7 +134,7 @@ function replay(x) {
       state.stage=stage;
       if(action==='EXIT') {
         const next=targets[stage];
-        state.exit={timestamp:ts,reason,price:q,gross:money((q-entry)*units/100),net:net(q),
+        state.exit={timestamp:ts,reason,price:q,costs:costAt(q),fees:money(costAt(q)-(auto?costs:0)),gross:money((q-entry)*units/100),net:net(q),
           capture:state.peak>entry?money(100*(q-entry)/(state.peak-entry)):null,giveback:money((state.peak-q)/100),
           laterTarget:next==null?null:rows.slice(i+1,i+16).some(r=>r.high>=next)?true:i+15<rows.length?false:null};
       }

@@ -90,3 +90,14 @@ test('lots scale all four results and planned risk, with fixed fees charged once
   for(const lots of [0,-1,1.5,null,'2',Number.MAX_SAFE_INTEGER])
     assert.throws(()=>replay({...x,lots}),/Lots/);
 });
+
+test('automatic risk, fees, spread and slippage require no manual inputs',()=>{
+  const x=fixture();
+  for(const key of ['fees','slippage','spread','tradeCap','dailyCap','priorLoss','volume'])delete x[key];
+  const a=replay({...x,automaticCosts:true,lots:3});
+  const exit=a.variants[3].exit;
+  assert.equal(Math.round((exit.costs-exit.fees)*100),3375);
+  assert.equal(exit.net,Math.round((exit.gross-exit.costs)*100)/100);
+  assert.ok(exit.fees>20 && exit.costs>a.costs);
+  assert.equal(replay({...x,automaticCosts:true,lots:10}).gate.reason,'RISK_CAP');
+});
