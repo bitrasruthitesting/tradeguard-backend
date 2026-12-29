@@ -78,13 +78,13 @@ function profit(s) {
   return {...proposal,score,retention,threshold,giveback};
 }
 
-function decide(snapshot, variant='D') {
+function decide(snapshot) {
   const s = Object.freeze({...snapshot,evidence:Object.freeze({...snapshot.evidence})});
   if (!s.fresh || ![1,-1].includes(s.d) || ![s.entry,s.active,s.initial,s.quote,s.tick].every(x=>Number.isFinite(x)&&x>0))
     return s.dailyRisk ? exit('DAILY_RISK') : hold('STALE_RECONCILE');
   const protection = capital(s);
-  const trail = variant==='B' ? hold('OFF') : adaptive(s);
-  const booking = variant==='D' ? profit(s) : hold('OFF');
+  const trail = adaptive(s);
+  const booking = profit(s);
   const proposals = {protection,trail,booking};
   // A profitable change of character belongs to profit booking unless the
   // original entry thesis also failed.

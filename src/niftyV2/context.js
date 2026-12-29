@@ -77,8 +77,12 @@ function analyze(rows,tick,level,volume,state) {
     outside:b.high>p.high&&b.low<p.low,exhaustion,velocityWarning,divergence,
     bullishBOS:b.close>s.resistance+.1*atr,bearishBOS:pivotBreak,upperRejection:e.upper,lowerRejection:e.lower,
     sweepConfirmed,confirmation3m:confirmed,HH_HL:s.rising,LH_LL:s.falling};
-  const recent={failed,structure:structureLost,upper:e.upper,consecutive,divergence,
-    expansion:e.expansion,context:e.context,repeated:e.repeated,momentum:e.velocity<0&&(broken||pivotBreak||failed)};
+  // Supporting evidence acts within the existing score groups, never as a separate sell order.
+  const patterns={...e.patterns,bullFlag:flag(rows,atr,1),bearFlag:flag(rows,atr,-1)};
+  const adverseFlag=patterns.bearFlag==='confirmed' && broken;
+  const recent={failed,structure:structureLost||adverseFlag,upper:e.upper||e.engulfing||tags.hangingMan,
+    consecutive:consecutive||exhaustion,divergence,
+    expansion:e.expansion,context:e.context,repeated:e.repeated,momentum:e.velocity<0&&(broken||pivotBreak||failed||reversal)};
   state.recent=[...(state.recent||[]),recent].slice(-3);
   const groups=Object.fromEntries(Object.keys(recent).map(k=>[k,state.recent.some(r=>r[k])]));
   const weak=structureLost && (e.fast<prior.fast || e.minus>e.plus || (e.adx!=null&&prior.adx!=null&&e.adx<prior.adx));
@@ -87,6 +91,6 @@ function analyze(rows,tick,level,volume,state) {
   state.previous=regime;
   return {...e,...groups,regime,broken,reversal,support:s.support,
     sweep:Boolean(reclaimed||sweepConfirmed),acceleration:v.at(-1)-v.at(-2),
-    tags:Object.keys(tags).filter(k=>tags[k]),patterns:{...e.patterns,bullFlag:flag(rows,atr,1),bearFlag:flag(rows,atr,-1)}};
+    tags:Object.keys(tags).filter(k=>tags[k]),patterns};
 }
 module.exports={aggregate,structure,analyze};

@@ -50,98 +50,159 @@ function replay(x) {
     const tickPrice=x.contract?.CE?.tickSizePaise/100;
     x={...x,tradeCap:3000,dailyCap:5000,priorLoss:0,fees:0,spread:tickPrice,slippage:tickPrice,volume:true};
   }
-  const {start,tick,lots,lotSize,quantity,multiplier,units,costs}=validate(x);
+  const {start,tick,lots,lotSize,quantity,multiplier}=validate(x);
   const {tradeCap,dailyCap,priorLoss,highPaise,lowPaise,targetsPaise}=x;
   const data={CE:candles(x.ceCandles,start),PE:candles(x.peCandles,start)};
   if(!data.CE.length||data.CE.length!==data.PE.length) throw Error('CE and PE must cover the same completed minutes.');
   if(!(lowPaise>0)) throw Error('Low must be positive.');
   const session=strategy.createSession({market:'NIFTY',lots,candleSize:'1m',tickSizePaise:tick,
-    highPaise,lowPaise,targetsPaise,maxTradesPerDay:1});
+    highPaise,lowPaise,targetsPaise,maxTradesPerDay:20});
   // Historical lot sizes can differ from the shared live defaults.
   Object.assign(session.risk,{lotSize,quantity,priceMultiplier:multiplier});
   const history={CE:[],PE:[]};
-  const result={date:x.date,lots,lotSize,quantity,tick,costs,bars:data.CE.length,variants:[],signals:[]};
-  // Seed ATR using 15 completed minutes. A signal on that close can fill from 09:30.
-  if(data.CE.length<16) return {...result,reason:'ATR_WARMUP_INCOMPLETE'};
-  let entryIndex=-1;
-  for(let i=0;i<data.CE.length;i++) {
-    const CE=data.CE[i], PE=data.PE[i];
-    if(i>=14 && (entryIndex>=0 || i<360)) strategy.advance(session,{CE,PE},{history});
-    history.CE.push(CE);history.PE.push(PE);
-    if(entryIndex<0 && session.tradesStarted) entryIndex=i;
-    if(session.trades.length) break;
+  const events=[],trades=[];
+  const result={date:x.date,lots,lotSize,quantity,tick,bars:data.CE.length,events,trades,
+    gross:0,costs:0,net:0,drawdown:0,orders:0};
+  let pos=null,peakEquity=0;
+  const price=p=>'₹'+(p/100).toFixed(2);
+  const mark=pnl=>{
+    const equity=result.net+pnl;
+    peakEquity=Math.max(peakEquity,equity);
+    result.drawdown=Math.max(result.drawdown,money(peakEquity-equity));
+  };
+
+  function size(fill) {
+    const {entryPaise:entry,side}=fill;
+    const before=history[side], atr=indicators(before).at(-1)?.atr;
+    const support=structure(before).support;
+    const level=support>0&&support<entry?support:Math.min(...before.slice(-5).map(b=>b.low));
+    const freeze=Number(x.contract[side].freezeQuantity);
+    function plan(n) {
+      const units=n*lotSize*multiplier;
+      const orders=freeze>=lotSize?Math.ceil(n/Math.floor(freeze/lotSize)):1;
+      const friction=money((x.spread+2*x.slippage)*units);
+      const costAt=q=>money(friction+(auto?estimateFees(entry,q,units,orders):x.fees));
+      const gate=entryGate({market:'NIFTY',entry,structure:level,atr,quantity:n*lotSize,tick,multiplier,
+        costs:costAt(entry),tradeCap,dailyCap,realized:result.net-priorLoss});
+      if(atr>0&&x.spread*100>.3*atr) gate.reason='WIDE_SPREAD';
+      return {gate,units,orders,costAt,n,friction,level,atr};
+    }
+    let lo=1,hi=lots,best=plan(1);
+    while(lo<=hi){
+      const mid=lo+Math.floor((hi-lo)/2), candidate=plan(mid);
+      if(candidate.gate.reason) hi=mid-1;
+      else {best=candidate;lo=mid+1;}
+    }
+    return best;
   }
-  const fill=session.events.find(e=>e.type==='ENTRY');
-  result.signals=session.events.filter(e=>!fill||e.timestamp<fill.timestamp).map(e=>({
-    timestamp:e.timestamp,type:e.type,message:e.triggerPaise?
-      e.breakSide+' below Low · '+e.entrySide+' trigger ₹'+(e.triggerPaise/100).toFixed(2)+' · limit ₹'+(e.limitPaise/100).toFixed(2):e.message}));
-  if(!fill) return {...result,reason:session.pending?'TRIGGER_NOT_FILLED':'NO_ENTRY'};
-  const {side,entryPaise:entry,effectiveTargetsPaise:targets}=fill;
-  const rows=data[side], opposite=data[side==='CE'?'PE':'CE'],before=rows.slice(0,entryIndex);
-  const atr=indicators(before).at(-1)?.atr;
-  const support=structure(before).support;
-  const level=support>0&&support<entry?support:Math.min(...before.slice(-5).map(b=>b.low));
-  const freeze=Number(x.contract[side].freezeQuantity);
-  const ordersPerSide=freeze>=lotSize?Math.ceil(lots/Math.floor(freeze/lotSize)):1;
-  const costAt=q=>auto?money(costs+estimateFees(entry,q,units,ordersPerSide)):costs;
-  const plannedCosts=costAt(entry);
-  result.costs=plannedCosts;
-  const gate=entryGate({market:'NIFTY',entry,structure:level,atr,quantity,tick,multiplier,costs:plannedCosts,tradeCap,dailyCap,realized:-priorLoss});
-  if(atr>0 && x.spread*100>.3*atr) gate.reason='WIDE_SPREAD';
-  Object.assign(result,{entry,side,entryTime:fill.timestamp,targets,gate,atr,level});
-  const net=q=>money((q-entry)*units/100-costAt(q));
-  const baseline=session.trades[0];
-  const states=['A','B','C','D'].map(id=>({id,initial:id==='A'?fill.stopPaise:gate.stop,active:id==='A'?fill.stopPaise:gate.stop,
-    peak:entry,stage:0,events:[],drawdown:0,best:0,modified:fill.timestamp,blocked:id==='A'?null:gate.reason}));
-  const ctx={regime:'normal'};
-  for(let i=entryIndex;i<rows.length;i++) {
-    const b=rows[i],ts=b.timestamp;
-    const evidence=i===entryIndex?{available:false}:analyze(rows.slice(0,i+1),tick,entry,x.volume===true,ctx);
-    for(const state of states) {
-      if(state.exit || state.blocked) continue;
-      const base=state.id==='A', prior=state.active;
-      const hit=b.low<=prior, collision=hit&&targets.some(t=>t>state.peak&&t<=b.high);
-      const final=!hit&&i>entryIndex&&targets.length>0&&b.high>=targets.at(-1);
-      const baseExit=base&&baseline?.exitTimestamp===ts;
-      let q=baseExit?baseline.exitPaise:hit?Math.min(prior,b.open):!base&&final?targets.at(-1):b.close;
-      if(i>entryIndex&&!hit) state.peak=Math.max(state.peak,!base&&final?targets.at(-1):b.high);
-      else state.peak=Math.max(state.peak,q);
-      const stage=targets.filter(t=>t<=state.peak).length;
-      const snapshot={profile:profiles.NIFTY,d:1,entry,initial:state.initial,active:prior,quote:q,
-        tick,stage,peakQ:state.peak,mfe:state.peak-entry,net:net(q),regime:ctx.regime,
-        costPerUnit:costAt(q)*100/units,scale:100,fresh:true,final,minuteBars:i-entryIndex,
-        elapsedMs:ts-state.modified,dailyRisk:net(q)-priorLoss<=-dailyCap,sweep:evidence.sweep,evidence};
-      let decision;
-      if(base) {
-        const trail=session.events.filter(e=>e.timestamp===ts&&e.type==='TRAIL').at(-1);
-        decision=baseExit?{action:'EXIT',reason:baseline.exitReason}:trail?
-          {action:'AMEND',reason:'BASELINE_TRAIL',stop:trail.stopPaise}:{action:'HOLD',reason:'HOLD'};
-      } else {
-        decision=decide(snapshot,state.id);
-        if(!hit&&!final&&decision.reason!=='DAILY_RISK'&&opposite[i].high>=lowPaise+session.oppositeRecoveryPaise)
-          decision={...decision,action:'EXIT',reason:'OPPOSITE_LEG_RECOVERY'};
+
+  for(let i=0;i<data.CE.length;i++){
+    const bars={CE:data.CE[i],PE:data.PE[i]},timestamp=bars.CE.timestamp;
+    if(i){for(const k of ['CE','PE']) history[k].push(data[k][i-1]);}
+    if(i<14) continue;
+    if(!pos && (i>=360||result.net-priorLoss<=-dailyCap)){
+      events.push({timestamp,type:i>=360?'ENTRY_CUTOFF':'DAILY_LOCK'});
+      break;
+    }
+    // Run the shared rules on a disposable copy. Only V2 commits fills and P&L.
+    const trial={...session,events:[],trades:[],pending:session.pending&&{...session.pending},
+      consumedBreaks:{...session.consumedBreaks},position:pos?{...pos.shared}:null};
+    // Confirmation uses the close. The confirmed order can only fill on a later bar.
+    if(trial.pending?.confirmedAtClose){
+      if(i>=359){events.push({timestamp,type:'REENTRY_CUTOFF'});break;}
+      trial.pending.isReentry=false;
+    }
+    strategy.advance(trial,bars,{history});
+    if(!pos){
+      const fill=trial.events.find(e=>e.type==='ENTRY');
+      for(const e of trial.events){
+        if(e===fill) break;
+        events.push({timestamp,type:e.type,message:e.triggerPaise&&e.breakSide?
+          e.breakSide+' below Low · '+e.entrySide+' trigger '+price(e.triggerPaise)+' · limit '+price(e.limitPaise):e.message});
       }
-      if(i===rows.length-1&&decision.action!=='EXIT') decision={...decision,action:'EXIT',reason:'END_OF_DATA'};
-      const {action,reason,proposals}=decision;
-      if(action==='AMEND') {state.active=Math.max(prior,decision.stop);state.modified=ts;}
-      state.best=Math.max(state.best,net(state.peak));
-      state.drawdown=Math.max(state.drawdown,money(state.best-net(q)));
-      const event={timestamp:ts,action,reason,quote:q,stop:state.active,stage,regime:ctx.regime,
-        peak:state.peak,net:net(q),collision,proposals,tags:evidence.tags,atr:evidence.atr,adx:evidence.adx,
-        rsi:evidence.rsi,velocity:evidence.velocity,patterns:evidence.patterns,sweep:evidence.sweep};
-      if(i>entryIndex&&!base) event.evidence=evidence;
-      state.events.push(event);
-      state.stage=stage;
-      if(action==='EXIT') {
-        const next=targets[stage];
-        state.exit={timestamp:ts,reason,price:q,costs:costAt(q),fees:money(costAt(q)-(auto?costs:0)),gross:money((q-entry)*units/100),net:net(q),
-          capture:state.peak>entry?money(100*(q-entry)/(state.peak-entry)):null,giveback:money((state.peak-q)/100),
-          laterTarget:next==null?null:rows.slice(i+1,i+16).some(r=>r.high>=next)?true:i+15<rows.length?false:null};
+      if(!fill){Object.assign(session,trial);continue;}
+      const {side,entryPaise:entry,effectiveTargetsPaise:targets}=fill;
+      const pending=session.pending;
+      if(pending.isReentry && trial.events.some(e=>e.type==='ENTRY_ORDER_READY'&&e.triggerPaise>highPaise)){
+        const ready=trial.events.filter(e=>e.type==='ENTRY_ORDER_READY').at(-1);
+        session.pending={...pending,confirmedAtClose:true,timestamp,triggerPaise:ready.triggerPaise,
+          limitPaise:ready.limitPaise,waitingForHighRetest:false};
+        events.push({timestamp,type:'REENTRY_CONFIRMED',message:'Waiting for a subsequent fill at '+price(ready.triggerPaise)+' within the limit.'});
+        continue;
+      }
+      const plan=size(fill),{gate,n,orders}=plan;
+      session.pending=null;
+      session.state='WAITING_FOR_BREAK';
+      if(gate.reason||!targets.length||session.executedOrders+2*orders>session.maxDailyOrderCount){
+        const type=gate.reason||(!targets.length?'NO_REMAINING_TARGET':'DAILY_ORDER_LIMIT');
+        events.push({timestamp,type,message:side+' at '+price(entry)+(gate.risk!=null?' · '+n+' lot risk ₹'+gate.risk.toFixed(2):'')});
+        session.consumedBreaks[pending.breakSide]=false;
+        continue;
+      }
+      session.tradesStarted++;
+      session.executedOrders+=orders;
+      session.reentryEligible=false;
+      const shared=trial.position||{...fill,entryTimestamp:timestamp,breakSide:pending.breakSide,
+        entryReferencePaise:pending.entryReferencePaise,targetHits:0,maxFavorableExcursionPaise:0,maxAdverseExcursionPaise:0};
+      Object.assign(shared,{quantity:n*lotSize,lots:n,stopPaise:gate.stop});
+      pos={...plan,shared,side,entry,targets,index:i,peak:entry,modified:timestamp,ctx:{regime:'normal'}};
+      events.push({timestamp,type:'ENTRY',message:side+' at '+price(entry)+' · '+n+' of '+lots+
+        ' lots · stop '+price(gate.stop)+' · planned risk ₹'+gate.risk.toFixed(2)+' · effective targets '+targets.map(price).join(' / ')});
+    }
+    const {side,entry,targets,shared,ctx,units,costAt,gate,n,orders}=pos;
+    const b=bars[side],prior=shared.stopPaise,first=i===pos.index;
+    const hit=b.low<=prior,final=!hit&&b.high>=targets.at(-1);
+    const legacy=first?null:trial.trades[0];
+    const reversal=legacy?.exitReason==='PRE_T1_REVERSAL_LEVEL_TOUCHED';
+    const q=hit?(first?prior:Math.min(prior,b.open)):final?targets.at(-1):
+      reversal?Math.min(b.open,legacy.exitPaise):b.close;
+    const net=p=>money((p-entry)*units/100-costAt(p));
+    const evidence=analyze(data[side].slice(0,i+1),tick,entry,x.volume===true,ctx);
+    if(!hit&&!reversal) pos.peak=Math.max(pos.peak,final?q:b.high);
+    const stage=targets.filter(t=>t<=pos.peak).length;
+    const snapshot={profile:profiles.NIFTY,d:1,entry,initial:gate.stop,active:prior,quote:q,
+      tick,stage,peakQ:pos.peak,mfe:pos.peak-entry,net:net(q),regime:ctx.regime,
+      costPerUnit:costAt(q)*100/units,scale:100,fresh:true,final,minuteBars:i-pos.index,
+      elapsedMs:timestamp-pos.modified,dailyRisk:net(q)+result.net-priorLoss<=-dailyCap,sweep:evidence.sweep,evidence};
+    const decision=decide(snapshot);
+    let {action,reason}=decision;
+    if(!hit&&!final&&!snapshot.dailyRisk&&legacy){
+      action='EXIT';reason=legacy.exitReason;
+    } else if(final){action='EXIT';reason='FINAL_TARGET';}
+    for(let j=shared.targetHits;j<stage;j++)
+      events.push({timestamp,type:'TARGET',message:'Effective T'+(j+1)+' at '+price(targets[j])});
+    shared.targetHits=stage;
+    // Keep the original target floors alongside the adaptive candidate.
+    if(action!=='EXIT'&&stage&&!evidence.sweep&&net(q)>0){
+      const floor=stage===1?entry+(targets[0]-entry)*session.firstTargetProtectPct/100:targets[stage-2];
+      const stop=Math.floor(floor/tick)*tick;
+      if(q<=stop){action='EXIT';reason='TARGET_TRAIL_CROSSED';}
+      else if(stop>=(prior+2*tick)&&stop>(decision.stop||0)){
+        action='AMEND';reason='TARGET_TRAIL';decision.stop=stop;
       }
     }
-    if(states.every(s=>s.exit||s.blocked)) break;
+    if(i===data.CE.length-1&&action!=='EXIT'){action='EXIT';reason='END_OF_DATA';}
+    if(action==='AMEND'){shared.stopPaise=Math.max(prior,decision.stop);pos.modified=timestamp;}
+    mark(net(pos.peak));mark(net(q));
+    events.push({timestamp,type:action,reason,side,quote:q,stop:shared.stopPaise,stage,regime:ctx.regime,
+      peak:pos.peak,net:net(q),collision:hit&&targets.some(t=>t>pos.peak&&t<=b.high),proposals:decision.proposals,evidence});
+    if(action!=='EXIT') continue;
+    const gross=money((q-entry)*units/100),costs=costAt(q);
+    trades.push({side,lots:n,entry,entryTime:shared.entryTimestamp,initial:gate.stop,risk:gate.risk,targets,
+      later:targets[stage]==null?null:data[side].slice(i+1,i+16).some(row=>row.high>=targets[stage])?true:i+15<data.CE.length?false:null,
+      stage,stop:shared.stopPaise,exitTime:timestamp,reason,price:q,gross,costs,fees:money(costs-pos.friction),net:net(q),
+      capture:pos.peak>entry?money(100*(q-entry)/(pos.peak-entry)):null});
+    result.gross=money(result.gross+gross);result.costs=money(result.costs+costs);
+    result.net=money(result.net+net(q));
+    session.dayRealizedPnlInr=result.net;
+    session.executedOrders+=orders;
+    result.orders=session.executedOrders;
+    session.consumedBreaks[shared.breakSide]=false;
+    session.reentryEligible=true;
+    if(net(q)<0) session.cooldownUntilTimestamp=timestamp+session.cooldownBarsAfterLoss*5*minute;
+    pos=null;
   }
-  result.variants=states;
+  if(!trades.length) result.reason=result.bars<16?'ATR_WARMUP_INCOMPLETE':session.pending?'TRIGGER_NOT_FILLED':'NO_ENTRY';
   return result;
 }
 module.exports={replay};

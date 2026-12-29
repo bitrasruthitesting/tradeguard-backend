@@ -19,37 +19,40 @@ function fixture() {
   }
   return x;
 }
-test('same entry for four variants, lot from master, costs once, full final exit',()=>{
-  const x=fixture(), a=replay(x);
-  assert.equal(a.entry,12000);assert.equal(a.quantity,75);assert.equal(a.costs,35);
-  assert.equal(a.variants.length,4);
-  for(const v of a.variants.slice(1)){
-    assert.equal(v.exit.reason,'FINAL_TARGET');
-    assert.equal(v.exit.net,2590);
-    assert.ok(v.events.every((e,i)=>!i||e.stop>=v.events[i-1].stop));
-  }
-  assert.ok(a.variants[2].active>12000);
-  assert.equal(a.variants[1].active,a.gate.stop);
+test('one coordinated position with all three checks, target floors and fees once',()=>{
+  const x=fixture(),a=replay(x);
+  assert.equal(a.variants,undefined);
+  assert.equal(a.trades.length,1);
+  const t=a.trades[0];
+  assert.equal(t.entry,12000);assert.equal(t.reason,'FINAL_TARGET');
+  assert.equal(a.net,2590);assert.equal(a.costs,35);assert.equal(a.orders,2);
+  const checks=a.events.filter(e=>e.proposals);
+  assert.equal(checks.length,(t.exitTime-t.entryTime)/60000+1);
+  assert.ok(checks.every((e,i)=>e.proposals.protection&&e.proposals.trail&&e.proposals.booking&&(!i||e.stop>=checks[i-1].stop)));
+  assert.ok(t.stop>t.entry);
   assert.deepEqual(replay(x),a);
   const put=replay({...x,ceCandles:x.peCandles,peCandles:x.ceCandles});
-  assert.equal(put.side,'PE');assert.deepEqual(put.variants,a.variants);
+  assert.equal(put.trades[0].side,'PE');assert.equal(put.net,a.net);
 });
-test('risk gate, daily loss, costs, wide spread and invalid markets',()=>{
+test('risk limits and invalid inputs',()=>{
   const x=fixture();
-  for(const [values,expected] of [[{tradeCap:1},'RISK_CAP'],[{priorLoss:5000},'DAILY_LOCK'],[{spread:2},'WIDE_SPREAD']]){
+  for(const [values,type] of [[{tradeCap:1},'RISK_CAP'],[{priorLoss:5000},'DAILY_LOCK'],[{spread:2},'WIDE_SPREAD']]){
     const r=replay({...x,...values});
-    assert.ok(r.variants[0].exit);
-    for(const v of r.variants.slice(1))assert.equal(v.blocked,expected);
+    assert.equal(r.orders,0);assert.ok(r.events.some(e=>e.type===type));
   }
   assert.throws(()=>replay({...x,market:'GOLDM'}));
   assert.throws(()=>replay({...x,tradeCap:0}));
   assert.throws(()=>replay({...x,fees:undefined}));
 });
-test('gap and simultaneous target/stop use adverse opening price',()=>{
+test('stop before target on ambiguous bar, then re-entry after loss cooldown',()=>{
   const x=fixture(); x.ceCandles[22]=[x.ceCandles[22][0],10800,15900,10700,11800,400];
-  const v=replay(x).variants[3];
-  assert.equal(v.exit.price,10800);assert.ok(v.events.at(-1).collision);
-  assert.equal(v.stage,0);
+  for(let i=23;i<40;i++)x.ceCandles[i]=[x.ceCandles[i][0],11700,11900,11600,11800,100];
+  x.ceCandles[40]=[x.ceCandles[40][0],11900,12100,11800,12050,100];
+  const a=replay(x);
+  assert.equal(a.trades[0].price,10800);assert.ok(a.events.some(e=>e.collision));
+  assert.equal(a.trades[0].stage,0);
+  assert.equal(a.trades[1].entryTime,x.ceCandles[40][0]);
+  assert.equal(a.orders,4);
 });
 test('no forming, missing, duplicate or future bars accepted',()=>{
   const x=fixture(); x.peCandles.splice(5,1);
@@ -76,28 +79,26 @@ test('stop priority, structural exhaustion, sweep freeze and stale quote',()=>{
   assert.equal(executable({bid:100,ask:105,timestamp:0,connected:true},4000,'NIFTY',1),null);
 });
 
-test('lots scale all four results and planned risk, with fixed fees charged once',()=>{
-  const x=fixture(),single=replay(x),multi=replay({...x,lots:3});
-  assert.equal(multi.quantity,225);
-  assert.equal(multi.costs,65);
-  assert.equal(multi.gate.risk,3*(single.gate.risk-20)+20);
-  multi.variants.forEach((v,i)=>{
-    assert.equal(v.exit.gross,single.variants[i].exit.gross*3);
-    assert.equal(v.exit.net,v.exit.gross-65);
-  });
-  const capped=replay({...x,lots:3,tradeCap:single.gate.risk});
-  assert.ok(capped.variants.slice(1).every(v=>v.blocked==='RISK_CAP'));
+test('whole lots fit both budgets and automatic costs scale',()=>{
+  const x=fixture(),single=replay(x).trades[0],multi=replay({...x,lots:3}).trades[0];
+  assert.equal(multi.costs,65);assert.equal(multi.gross,single.gross*3);
+  assert.equal(replay({...x,lots:3,tradeCap:single.risk}).trades[0].lots,1);
+  assert.equal(replay({...x,lots:3,priorLoss:5000-single.risk}).trades[0].lots,1);
+  const auto=replay({...x,automaticCosts:true,lots:10}).trades[0];
+  assert.ok(auto.lots<10&&auto.risk<=3000&&auto.fees>20);
+  assert.equal(Math.round((auto.costs-auto.fees)*100),auto.lots*75*15);
   for(const lots of [0,-1,1.5,null,'2',Number.MAX_SAFE_INTEGER])
     assert.throws(()=>replay({...x,lots}),/Lots/);
 });
-
-test('automatic risk, fees, spread and slippage require no manual inputs',()=>{
+test('target wick exits once and confirmed re-entry cannot fill retrospectively',()=>{
   const x=fixture();
-  for(const key of ['fees','slippage','spread','tradeCap','dailyCap','priorLoss','volume'])delete x[key];
-  const a=replay({...x,automaticCosts:true,lots:3});
-  const exit=a.variants[3].exit;
-  assert.equal(Math.round((exit.costs-exit.fees)*100),3375);
-  assert.equal(exit.net,Math.round((exit.gross-exit.costs)*100)/100);
-  assert.ok(exit.fees>20 && exit.costs>a.costs);
-  assert.equal(replay({...x,automaticCosts:true,lots:10}).gate.reason,'RISK_CAP');
+  const bar=(i,...v)=>x.ceCandles[i]=[x.ceCandles[i][0],...v];
+  bar(22,12100,12800,12050,12200,100);
+  bar(23,12200,12400,12190,12390,100);
+  bar(24,12390,12530,12380,12520,300);
+  bar(25,12500,12600,12480,12570,100);
+  const r=replay(x);
+  assert.equal(r.trades[0].reason,'TARGET_WICK_REJECTION');
+  assert.equal(r.trades[1].entryTime,x.ceCandles[25][0]);
+  assert.equal(r.trades[1].targets[0],13000);
 });
