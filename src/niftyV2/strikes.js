@@ -40,7 +40,7 @@ function score(rows,spot,i,side){
   return {score:Math.round(score*10)/10,momentum,volume,sensitivity,structure};
 }
 
-function select(chain,reference,levels,spot,i,session,mode){
+function select(chain,reference,levels,spot,i,session){
   const close=spot[i].close/100;
   const center=chain.reduce((a,b,k)=>Math.abs(b.contract.strike-close)<Math.abs(chain[a].contract.strike-close)?k:a,0);
   const breaks=['CE','PE'].filter(s=>strategy.isFullyBelowLow(reference[s][i],levels[s].lowPaise,session.minimumBreakBelowLowPaise));
@@ -48,7 +48,6 @@ function select(chain,reference,levels,spot,i,session,mode){
   const opposite=breaks[0],side=opposite==='CE'?'PE':'CE';
   const ranks=[];
   for(let depth=0;depth<=2;depth++){
-    if(mode!=='auto'&&depth!==mode)continue;
     const pair=chain[center+depth*(side==='CE'?-1:1)];
     if(!pair)continue;
     const legs=project(reference,pair,levels,i,session.risk.tickSizePaise);
@@ -59,6 +58,6 @@ function select(chain,reference,levels,spot,i,session,mode){
   ranks.sort((a,b)=>b.score-a.score);
   if(!ranks.length)return {unavailable:true};
   const {pair,legs,...winner}=ranks[0];
-  return {pair,legs,selection:{...winner,spot:close,legs,candidates:ranks.map(({strike,label,score})=>({strike,label,score}))}};
+  return {pair,legs,selection:{...winner,spot:close,legs}};
 }
 module.exports={select};

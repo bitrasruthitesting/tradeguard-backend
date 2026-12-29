@@ -133,7 +133,7 @@ function dynamicFixture(){
   });
   return x;
 }
-test('dynamic CE and PE select opposite strike directions, scale levels and compare with fixed replay',()=>{
+test('dynamic CE and PE select opposite strike directions, scale levels and return one result',()=>{
   for(const put of [false,true]){
     const x=dynamicFixture();
     if(put)for(const pair of [x,...x.alternatives])[pair.ceCandles,pair.peCandles]=[pair.peCandles,pair.ceCandles];
@@ -141,11 +141,11 @@ test('dynamic CE and PE select opposite strike directions, scale levels and comp
     assert.equal(t.strike,put?25050:24950);
     assert.equal(t.side,put?'PE':'CE');
     assert.equal(t.selection.label,'1 ITM');
-    assert.equal(t.selection.candidates.length,3);
+    assert.equal(t.selection.candidates,undefined);
     assert.equal(t.entry,put?10800:13200);
-    assert.equal(a.comparison.length,5);
-    assert.equal(a.comparison[0].net,replay({...x,dynamic:false}).net);
-    assert.equal(a.comparison[4].net,a.net);
+    assert.equal(a.dynamic,true);
+    assert.equal(a.comparison,undefined);
+    assert.equal(replay({...x,dynamic:false}).dynamic,false);
   }
 });
 test('future prices and volume cannot change the chosen strike or ladder',()=>{

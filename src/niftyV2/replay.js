@@ -62,21 +62,16 @@ function replay(x) {
     return {contract,CE,PE};
   }
   const reference=parsePair(x);
-  if(!x.dynamic)return run(x,reference,null,null,'reference');
+  if(!x.dynamic)return run(x,reference,null,null);
   if(!Array.isArray(x.alternatives)||x.alternatives.length>32)throw Error('Invalid V2 strike window.');
   const spot=candles(x.spotCandles,start);
   const chain=[reference,...x.alternatives.map(parsePair)].sort((a,b)=>a.contract.strike-b.contract.strike);
   if(chain.length<5||new Set(chain.map(p=>p.contract.strike)).size!==chain.length||
     chain.some(p=>p.CE.length!==spot.length))throw Error('Use distinct strikes and matching index and option minutes.');
-  const result=run(x,reference,chain,spot,'auto');
-  result.comparison=['reference',0,1,2,'auto'].map((mode,i)=>{
-    const r=mode==='auto'?result:run(x,reference,mode==='reference'?null:chain,spot,mode);
-    return {label:['Your strike','ATM','1 ITM','2 ITM','Automatic'][i],count:r.trades.length,net:r.net,drawdown:r.drawdown};
-  });
-  return result;
+  return run(x,reference,chain,spot);
 }
 
-function run(x,reference,chain,spot,mode){
+function run(x,reference,chain,spot){
   const {tick,lots,lotSize,quantity,multiplier}=validate(x);
   const {tradeCap,dailyCap,priorLoss,highPaise,lowPaise,targetsPaise}=x;
   const auto=x.automaticCosts===true;
@@ -89,7 +84,7 @@ function run(x,reference,chain,spot,mode){
   const baseLevels=session.levels;
   let history;
   const events=[],trades=[];
-  const result={date:x.date,lots,lotSize,quantity,tick,bars:data.CE.length,events,trades,
+  const result={dynamic:Boolean(chain),date:x.date,lots,lotSize,quantity,tick,bars:data.CE.length,events,trades,
     gross:0,costs:0,net:0,drawdown:0,orders:0};
   let pos=null,peakEquity=0;
   const price=p=>'₹'+(p/100).toFixed(2);
@@ -122,7 +117,7 @@ function run(x,reference,chain,spot,mode){
       break;
     }
     if(chain&&!pos&&!session.pending){
-      const pick=select(chain,reference,baseLevels,spot,i,session,mode);
+      const pick=select(chain,reference,baseLevels,spot,i,session);
       if(pick?.unavailable){
         if(events.at(-1)?.type!=='STRIKE_WAIT')events.push({timestamp,type:'STRIKE_WAIT',message:'No candidate confirmed the reference break.'});
         continue;
