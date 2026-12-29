@@ -11,15 +11,19 @@ function validate(x) {
   const start=Date.parse(date+'T09:15:00+05:30');
   if(market!=='NIFTY'||!Number.isFinite(start)||new Date(start).toISOString().slice(0,10)!==date||
     !c?.expiry||c.expiry<date||!(c.strike>0)) throw Error('Choose a valid NIFTY date, expiry and strike.');
-  const tick=c.CE?.tickSizePaise,quantity=c.CE?.lotSize,multiplier=c.CE?.priceMultiplier;
-  if(!Number.isSafeInteger(tick)||tick<1||!Number.isSafeInteger(quantity)||quantity<1||!Number.isFinite(multiplier)||multiplier<=0||
+  const tick=c.CE?.tickSizePaise,lotSize=c.CE?.lotSize,multiplier=c.CE?.priceMultiplier;
+  if(!Number.isSafeInteger(tick)||tick<1||!Number.isSafeInteger(lotSize)||lotSize<1||!Number.isFinite(multiplier)||multiplier<=0||
     !['CE','PE'].every(k=>c[k]?.underlying==='NIFTY'&&c[k].optionType===k&&c[k].strike===c.strike&&c[k].expiry===c.expiry&&
-      c[k].lotSize===quantity&&c[k].tickSizePaise===tick&&c[k].priceMultiplier===multiplier))
+      c[k].lotSize===lotSize&&c[k].tickSizePaise===tick&&c[k].priceMultiplier===multiplier))
     throw Error('Missing or inconsistent NIFTY lot size, tick, multiplier or contract pair.');
   if(![tradeCap,dailyCap,fees,spread,slippage,priorLoss].every(v=>Number.isFinite(v)&&v>=0)||
     !tradeCap||!dailyCap||tradeCap>3000||dailyCap>5000) throw Error('Enter valid costs and positive risk limits (₹3,000 per trade, ₹5,000 daily maximum).');
+  const lots=x.lots===undefined?1:x.lots;
+  if(!Number.isSafeInteger(lots)||lots<1||!Number.isSafeInteger(lots*lotSize))
+    throw Error('Lots must be a positive whole number.');
+  const quantity=lots*lotSize;
   const units=quantity*multiplier;
-  return {start,tick,quantity,multiplier,units,costs:money(fees+(spread+2*slippage)*units)};
+  return {start,tick,lots,lotSize,quantity,multiplier,units,costs:money(fees+(spread+2*slippage)*units)};
 }
 
 function candles(raw,start) {
@@ -33,15 +37,17 @@ function candles(raw,start) {
 }
 
 function replay(x) {
-  const {start,tick,quantity,multiplier,units,costs}=validate(x);
+  const {start,tick,lots,lotSize,quantity,multiplier,units,costs}=validate(x);
   const {tradeCap,dailyCap,priorLoss,highPaise,lowPaise,targetsPaise}=x;
   const data={CE:candles(x.ceCandles,start),PE:candles(x.peCandles,start)};
   if(!data.CE.length||data.CE.length!==data.PE.length) throw Error('CE and PE must cover the same completed minutes.');
   if(!(lowPaise>0)) throw Error('Low must be positive.');
-  const session=strategy.createSession({market:'NIFTY',lots:1,candleSize:'1m',tickSizePaise:tick,
+  const session=strategy.createSession({market:'NIFTY',lots,candleSize:'1m',tickSizePaise:tick,
     highPaise,lowPaise,targetsPaise,maxTradesPerDay:1});
+  // Historical lot sizes can differ from the shared live defaults.
+  Object.assign(session.risk,{lotSize,quantity,priceMultiplier:multiplier});
   const history={CE:[],PE:[]};
-  const result={date:x.date,quantity,tick,costs,bars:data.CE.length,variants:[],signals:[]};
+  const result={date:x.date,lots,lotSize,quantity,tick,costs,bars:data.CE.length,variants:[],signals:[]};
   // Seed ATR using 15 completed minutes. A signal on that close can fill from 09:30.
   if(data.CE.length<16) return {...result,reason:'ATR_WARMUP_INCOMPLETE'};
   let entryIndex=-1;

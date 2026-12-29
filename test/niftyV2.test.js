@@ -75,3 +75,18 @@ test('stop priority, structural exhaustion, sweep freeze and stale quote',()=>{
   assert.equal(decide({...s,net:-1}).reason,'FAILED_ENTRY');
   assert.equal(executable({bid:100,ask:105,timestamp:0,connected:true},4000,'NIFTY',1),null);
 });
+
+test('lots scale all four results and planned risk, with fixed fees charged once',()=>{
+  const x=fixture(),single=replay(x),multi=replay({...x,lots:3});
+  assert.equal(multi.quantity,225);
+  assert.equal(multi.costs,65);
+  assert.equal(multi.gate.risk,3*(single.gate.risk-20)+20);
+  multi.variants.forEach((v,i)=>{
+    assert.equal(v.exit.gross,single.variants[i].exit.gross*3);
+    assert.equal(v.exit.net,v.exit.gross-65);
+  });
+  const capped=replay({...x,lots:3,tradeCap:single.gate.risk});
+  assert.ok(capped.variants.slice(1).every(v=>v.blocked==='RISK_CAP'));
+  for(const lots of [0,-1,1.5,null,'2',Number.MAX_SAFE_INTEGER])
+    assert.throws(()=>replay({...x,lots}),/Lots/);
+});
