@@ -59,6 +59,11 @@ function createSession(config = {}) {
 function addEvent(session, timestamp, type, message, extra = {}) { session.events.push({ timestamp, type, message, ...extra }); }
 function opposite(side) { return side === 'CE' ? 'PE' : 'CE'; }
 function priceText(paise) { return `₹${(paise / 100).toFixed(2)}`; }
+function isReentryCutoffReached(market, timestamp) {
+  if (String(market || '').toUpperCase() !== 'NIFTY' || !Number.isFinite(Number(timestamp))) return false;
+  const ist = new Date(Number(timestamp) + 330 * 60 * 1000);
+  return ist.getUTCHours() * 60 + ist.getUTCMinutes() >= 15 * 60 + 15;
+}
 // The opposite-leg breakout must be fully below Low, including its wick, and
 // clear the configured level by more than ₹10. Opening candles and startup
 // replay qualify under the same rule.
@@ -174,6 +179,18 @@ function advance(session, rawBars, context = {}) {
   if (ts <= session.lastProcessedTimestamp) return session;
   session.lastProcessedTimestamp = ts;
   if (session.state === 'LOCKED' && !session.position) return session;
+
+  const barDurationMs = ({ '1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000, '30m': 1_800_000, '1h': 3_600_000 })[session.candleSize] || 300_000;
+  if (isReentryCutoffReached(session.market, ts + barDurationMs) && (session.reentryEligible || session.pending?.isReentry)) {
+    if (session.pending?.isReentry) {
+      addEvent(session, ts, 'REENTRY_CUTOFF', 'NIFTY re-entry setup expired at 3:15 pm IST; no re-entry order will be opened after the cutoff.');
+      session.pending = null;
+      session.state = 'WAITING_FOR_BREAK';
+    } else addEvent(session, ts, 'REENTRY_CUTOFF', 'NIFTY re-entry watch stopped at 3:15 pm IST; existing positions remain under normal stop and target management.');
+    session.reentryEligible = false;
+    session.reentryWatchStopped = true;
+  }
+  if (session.reentryWatchStopped && session.tradesStarted > 0 && !session.position) return session;
 
   if (session.position) {
     const pos = session.position;
@@ -354,4 +371,4 @@ function evaluateOppositeLegTick({ positionSide, oppositeLastPaise, lowPaise, th
   return oppositeLastPaise >= exitThresholdPaise ? { exit: true, reason: 'OPPOSITE_LEG_RECOVERY', thresholdPaise: exitThresholdPaise } : { exit: false, reason: 'OPPOSITE_LEG_WITHIN_RULE', thresholdPaise: exitThresholdPaise };
 }
 
-module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow, isStrongGreen, hasVolumeExpansion };
+module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow, isStrongGreen, hasVolumeExpansion, isReentryCutoffReached };

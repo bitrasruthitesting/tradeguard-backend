@@ -104,11 +104,11 @@ async function sendEntry(plan, signal, quotes) {
     ? `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}The live premium had already passed its configured trigger; submitting a continuation trigger at current + ₹${(continuationOffsetPaise / 100).toFixed(2)} (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
   const entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
-  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
+  await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
   if (ids.length !== 1) { await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'SAHI did not return exactly one entry order ID. No automatic retry will be sent; reconcile SAHI order book.' }); throw new Error('SAHI did not return exactly one entry order ID. Result is uncertain; reconcile the broker order book before retrying.'); }
-  await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
+  await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
 }
 
 function partialCandle(response, quote, timestamp) {
@@ -154,6 +154,7 @@ function quotesWithTick(plan, quotes, instrumentId, tick) {
 }
 
 async function tryFastReentry(plan, tick = null) {
+  if (strategyEngine.isReentryCutoffReached(plan.market, Date.now())) return false;
   const context = plan.fastReentryContext;
   if (!context || Date.now() - context.refreshedAt > 20000 || context.slot !== Math.floor(Date.now() / 300000) * 300000) return false;
   if (tick && Math.floor(Number(tick.receivedAt || 0) / 300000) * 300000 !== context.slot) return false;
@@ -261,7 +262,7 @@ async function protectFilled(plan, order, existingBracket = {}, confirmedPositio
       throw new Error(`Position is protected by SAHI stop ${stopOrderId}, but target placement is uncertain. Check SAHI before any retry. ${error.message}`);
     }
   }
-  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
+  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, entryIsReentry: false, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
 }
 
 async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false, candleRows = null) {
@@ -509,20 +510,23 @@ async function pollPlan(plan) {
     const entryLtp = quoteLtpPaise(entryQuote);
     const entryLow = Number(plan.config.legs?.[plan.entrySide]?.lowPaise ?? plan.config.lowPaise);
     const entryLegAtOrBelowLow = entryLtp > 0 && entryLtp <= entryLow;
+    const reentryCutoff = Boolean(plan.entryIsReentry) && strategyEngine.isReentryCutoffReached(plan.market, now);
     const partialFill = Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0);
     if (order && partialFill > 0) {
       if (isActive(order)) await cancelAndVerify(plan.entryOrderId);
       await protectFilled(plan, order, {}, positionFor(snapshot.positions, plan.entryOrderSymbol));
       return;
     }
-    if ((cancellation || quoteInvalidated || entryLegAtOrBelowLow) && order && isActive(order)) {
+    if ((cancellation || quoteInvalidated || entryLegAtOrBelowLow || reentryCutoff) && order && isActive(order)) {
       await cancelAndVerify(plan.entryOrderId);
       const reason = entryLegAtOrBelowLow
         ? 'Entry contract touched or fell below its configured Low; pending SAHI entry cancellation submitted immediately.'
+        : reentryCutoff
+          ? 'Unfilled NIFTY re-entry was cancelled at the 3:15 pm IST cutoff.'
         : quoteInvalidated
           ? 'Break leg reclaimed its configured Low; pending SAHI entry cancellation submitted immediately.'
           : `${cancellation.type}: pending SAHI entry cancellation submitted.`;
-      await persist(plan, { state: 'SIGNAL_CANCELLED', entryOrderId: null, message: reason });
+      await persist(plan, { state: reentryCutoff ? 'REENTRY_CUTOFF' : 'SIGNAL_CANCELLED', entryOrderId: null, entryIsReentry: false, message: reason });
       return;
     }
     if (order && (isFilled(order) || partialFill > 0)) {
@@ -674,6 +678,10 @@ async function pollPlan(plan) {
   if (plan.state === 'WAITING_FOR_ENTRY_RETEST' && !recentSignal) {
     if (await tryFastReentry(plan)) return;
     await persist(plan, { state: 'SIGNAL_CANCELLED', signalKey: null, message: 'The shared strategy no longer has a valid pending setup. No entry order was submitted.' });
+    return;
+  }
+  if (recentSignal?.isReentry && strategyEngine.isReentryCutoffReached(plan.market, now)) {
+    await persist(plan, { state: 'REENTRY_CUTOFF', signalKey: keyFor(recentSignal), lastSignalKey: keyFor(recentSignal), message: 'NIFTY re-entry watch stopped at 3:15 pm IST. No re-entry order was submitted; open-position protection remains active.' });
     return;
   }
   if (recentSignal && (keyFor(recentSignal) !== plan.lastSignalKey || plan.state === 'WAITING_FOR_ENTRY_RETEST')) {
