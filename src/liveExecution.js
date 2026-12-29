@@ -1,6 +1,5 @@
 'use strict';
 
-const managedExit = require('./managedExit');
 const marketData = require('./sahiMarketData');
 const sahiOrders = require('./sahiOrders');
 const mongoStore = require('./mongoStore');
@@ -101,15 +100,6 @@ async function sendEntry(plan, signal, quotes) {
   }
   const pricesInRupees = buyTriggerLimitPrices(paiseToRupees(triggerPaise), tickPaise / 100);
   const prices = { trigger: rupeesToPaise(pricesInRupees.triggerPrice), limit: rupeesToPaise(pricesInRupees.limitPrice) };
-  if (plan.config.exitMode === 'managed') {
-    const {risk} = strategyEngine.createSession(plan.config);
-    const guard = managedExit.initial(risk,plan.latestStrategyHistory?.[side] || [],prices.limit,risk.quantity);
-    if (guard.reason) {
-      await persist(plan,{state:'WAITING_FOR_SETUP',message:guard.reason});
-      return;
-    }
-    signal = {...signal,stopPaise:guard.stopPaise};
-  }
   const entryMessage = adjustedForLiveMove
     ? `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}The live premium had already passed its configured trigger; submitting a continuation trigger at current + ₹${(continuationOffsetPaise / 100).toFixed(2)} (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
@@ -214,11 +204,7 @@ async function protectFilled(plan, order, existingBracket = {}, confirmedPositio
   const finalTargetPaise = effectiveTargetsPaise.at(-1) || null;
   const entryHistory = plan.entryHistory || plan.latestStrategyHistory || { CE: [], PE: [] };
   const strategySession = strategyEngine.createSession(plan.config);
-  const managed = plan.config.exitMode === 'managed';
-  const structuralStopPaise = managed
-    ? managedExit.initial(strategySession.risk,entryHistory[plan.entrySide],avgPaise,filledQty).stopPaise
-      ?? avgPaise - strategySession.risk.tickSizePaise
-    : strategyEngine.structureStop(strategySession, entryHistory, plan.entrySide, avgPaise);
+  const structuralStopPaise = strategyEngine.structureStop(strategySession, entryHistory, plan.entrySide, avgPaise);
   const brokerStopTrigger = Number(existingBracket.stop?.trigger_price ?? existingBracket.stop?.triggerPrice ?? 0);
   const stop = stopPrices(Math.max(structuralStopPaise, brokerStopTrigger), plan.config.tickSizePaise);
   if (!(filledQty > 0 && avgPaise > stop.trigger && stop.limit > 0)) throw new Error('Entry fill is confirmed but a valid protective stop cannot be calculated. Reconcile and protect the position in SAHI now.');
@@ -276,7 +262,7 @@ async function protectFilled(plan, order, existingBracket = {}, confirmedPositio
       throw new Error(`Position is protected by SAHI stop ${stopOrderId}, but target placement is uncertain. Check SAHI before any retry. ${error.message}`);
     }
   }
-  await persist(plan, { state: 'POSITION_PROTECTED', protectedAt: Date.now(), stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, entryIsReentry: false, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
+  await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, entryIsReentry: false, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
 }
 
 async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false, candleRows = null) {
@@ -399,16 +385,6 @@ async function closePosition(plan, position, quote, reason, snapshot) {
     const sibling = snapshot.orders.find(row => String(row.order_id) === String(siblingId));
     if (sibling && isActive(sibling)) await cancelAndVerify(siblingId);
   }
-  const refreshed = await getBrokerSnapshot();
-  const remaining = positionFor(refreshed.positions,plan.entryOrderSymbol);
-  const siblings = [plan.stopOrderId,plan.targetOrderId].filter(Boolean);
-  if (remaining?.qty !== qty || siblings.some(id=> {
-    const row = refreshed.orders.find(o=>String(o.order_id)===String(id));
-    return !row || isActive(row) || isFilled(row);
-  })) {
-    await persist(plan,{state:'RECONCILE_REQUIRED',message:'Position or exit orders changed during cancellation. Verify protection in SAHI immediately.'});
-    return;
-  }
   await persist(plan, { state: 'EXIT_SUBMISSION_PENDING', exitReason: reason, message: `${reason}; preparing an immediate SAHI exit. No duplicate exit will be sent if the response is uncertain.` });
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: plan.entryOrderSymbol, txn_type: 'S', qty, order_type: 'LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'IOC', price: limit });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
@@ -435,10 +411,6 @@ async function trailStopOnLiveTick(plan, tick) {
   else if (targetHits > 1) nextStop = Math.max(nextStop, milestones[targetHits - 2]);
   const trailDistance = Number(plan.trailDistancePaise || candleTrailDistance([], plan.config.tickSizePaise, targets));
   nextStop = Math.max(nextStop, highWatermarkPaise - trailDistance);
-  if (plan.config.exitMode === 'managed') {
-    const decision = managedExit.brokerDecision(plan,ltp,highWatermarkPaise,plan.filledQty,Date.now());
-    nextStop = decision.action==='AMEND' ? decision.stop : plan.activeStopPaise;
-  }
   const finalTargetPaise = Number(targets.at(-1) || 0);
   if (finalTargetPaise > Number(plan.fillPricePaise || 0)) nextStop = Math.min(nextStop, finalTargetPaise - Number(plan.config.tickSizePaise));
   const snapped = Math.ceil(nextStop / Number(plan.config.tickSizePaise)) * Number(plan.config.tickSizePaise);
@@ -504,10 +476,6 @@ async function pollPlan(plan) {
     marketData.quotes(ids),
     getBrokerSnapshot()
   ]);
-  if (plan.config.exitMode === 'managed') {
-    const risk = strategyEngine.createSession(plan.config).risk;
-    plan.config.dailyLossSoFarInr = Math.max(risk.dailyLossSoFarInr,managedExit.dayLoss(snapshot.orders,risk));
-  }
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce); const peRows = complete(pe);
   if (!ceRows.length || !peRows.length) { await persist(plan, { state: 'WAITING_FOR_CANDLES', message: 'Waiting for completed paired SAHI 5-minute candles.' }); return; }
@@ -517,7 +485,7 @@ async function pollPlan(plan) {
     const distance = candleTrailDistance(entryRows, plan.config.tickSizePaise, targets);
     if (distance !== Number(plan.trailDistancePaise || 0)) await persist(plan, { trailDistancePaise: distance });
   }
-  const result = runBacktest({ date: plan.date, config: plan.config.exitMode === 'managed' ? { ...plan.config, dailyLossSoFarInr: 0 } : plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
+  const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
   plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
@@ -688,25 +656,11 @@ async function pollPlan(plan) {
     const breakLegLtp = quoteLtpPaise(oppositeQuote);
     const lowPaise = Number(plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise);
     if (breakLegLtp >= lowPaise) { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), 'OPPOSITE_LEG_RECOVERY', snapshot); return; }
-    const managed = plan.config.exitMode === 'managed';
-    let recommendation;
-    if (managed) {
-      const bid = Number(entryQuote?.best_buys?.[0]?.price || 0);
-      if (!(bid>0 && entryLtp>0 && currentPosition.qty>0 && plan.state==='POSITION_PROTECTED')) return;
-      const peak = Math.max(plan.highWatermarkPaise || plan.fillPricePaise,entryLtp);
-      plan.highWatermarkPaise = peak;
-      recommendation = managedExit.brokerDecision(plan,bid,peak,currentPosition.qty,now);
-      if (recommendation.action==='EXIT') {
-        if (bid<=plan.activeStopPaise) return; // broker stop owns this crossing
-        await closePosition(plan,currentPosition,entryQuote,recommendation.reason,snapshot);
-        return;
-      }
-    }
-    const entryEventIndex = managed ? -1 : events.findIndex(event => event.type === 'ENTRY' && event.side === side && event.timestamp >= Number(plan.signalTimestamp || 0));
+    const entryEventIndex = events.findIndex(event => event.type === 'ENTRY' && event.side === side && event.timestamp >= Number(plan.signalTimestamp || 0));
     const engineExit = entryEventIndex >= 0 ? events.slice(entryEventIndex + 1).find(event => event.type === 'EXIT' && event.exitReason !== 'REPLAY_END' && event.timestamp >= events[entryEventIndex].timestamp) : null;
     if (engineExit && plan.state !== 'EXIT_PENDING') { await closePosition(plan, currentPosition, quoteFor(quotes, plan.contract[side].id), engineExit.exitReason || 'SHARED_STRATEGY_EXIT', snapshot); return; }
     const trailEvents = entryEventIndex >= 0 ? events.slice(entryEventIndex + 1).filter(event => event.type === 'TRAIL' && event.stopPaise > Number(plan.activeStopPaise || 0)) : [];
-    const trail = managed ? (recommendation.action==='AMEND' ? {stopPaise:recommendation.stop} : null) : trailEvents.at(-1);
+    const trail = trailEvents.at(-1);
     if (trail && plan.stopOrderId) {
       const prices = stopPrices(trail.stopPaise, plan.config.tickSizePaise);
       await persist(plan, { state: 'STOP_MODIFICATION_PENDING', pendingStopPaise: prices.trigger, message: `Modifying the SAHI protective stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
@@ -714,7 +668,7 @@ async function pollPlan(plan) {
       const confirmedOrders = extractOrders(await sahiOrders.orders());
       const confirmedStop = confirmedOrders?.find(row => String(row.order_id) === String(plan.stopOrderId));
       if (!confirmedStop || !isActive(confirmedStop) || Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) !== prices.trigger) throw new Error('SAHI did not confirm the trailed protective stop.');
-      await persist(plan, { state: 'POSITION_PROTECTED', lastStopModifyAt: Date.now(), activeStopPaise: prices.trigger, message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
+      await persist(plan, { state: 'POSITION_PROTECTED', activeStopPaise: prices.trigger, message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
       return;
     }
     await persist(plan, { state: 'POSITION_PROTECTED', message: plan.syncedFromBroker ? `Synced SAHI position is covered by stop ${plan.stopOrderId}; shared-engine exit checks and live trailing are active.` : `Open ${side} position is covered by SAHI stop ${plan.stopOrderId}; shared-engine and opposite-leg exit checks active.` });
@@ -830,15 +784,11 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
     marketData.quotes(ids),
     getBrokerSnapshot()
   ]);
-  if (plan.config.exitMode === 'managed') {
-    const risk = strategyEngine.createSession(plan.config).risk;
-    plan.config.dailyLossSoFarInr = Math.max(risk.dailyLossSoFarInr,managedExit.dayLoss(snapshot.orders,risk));
-  }
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce);
   const peRows = complete(pe);
   if (ceRows.length && peRows.length) {
-    const result = runBacktest({ date: plan.date, config: plan.config.exitMode === 'managed' ? { ...plan.config, dailyLossSoFarInr: 0 } : plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
+    const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
     plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   }
   const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true, { CE: ceRows, PE: peRows });
@@ -857,7 +807,7 @@ async function armMarket(input) {
   if (!config || String(config.market).toUpperCase() !== market || !contract?.CE?.id || !contract?.PE?.id || !contract?.CE?.symbol || !contract?.PE?.symbol) throw new Error('Select a current paired SAHI option contract and valid strategy inputs before arming.');
   if (String(config.candleSize || '5m') !== '5m') throw new Error('Automatic live execution currently uses the shared 5-minute strategy interval.');
   if (Number(config.tickSizePaise) <= 0 || Number(config.lots) < 1) throw new Error('Valid contract tick size and positive lots are required.');
-  const plan = { market, date, enabled: true, config: { ...config, exitMode: 'managed' }, contract: { CE: { id: Number(contract.CE.id), symbol: String(contract.CE.symbol) }, PE: { id: Number(contract.PE.id), symbol: String(contract.PE.symbol) } }, state: 'ARMED', signalKey: null, lastSignalKey: null, entryOrderId: null, stopOrderId: null, entryOrderSymbol: null, createdAt: Date.now(), message: 'Live plan armed; monitoring the shared strategy.' };
+  const plan = { market, date, enabled: true, config: { ...config }, contract: { CE: { id: Number(contract.CE.id), symbol: String(contract.CE.symbol) }, PE: { id: Number(contract.PE.id), symbol: String(contract.PE.symbol) } }, state: 'ARMED', signalKey: null, lastSignalKey: null, entryOrderId: null, stopOrderId: null, entryOrderSymbol: null, createdAt: Date.now(), message: 'Live plan armed; monitoring the shared strategy.' };
   await mongoStore.saveLivePlan(plan);
   launch(plan);
   return { market, date, armed: true, state: plan.state, message: plan.message };

@@ -36,13 +36,12 @@ function validateLevels(config) {
   return { CE: normalizeLeg(config.legs?.CE, legacy), PE: normalizeLeg(config.legs?.PE, legacy) };
 }
 
-const managedExit = require('./managedExit');
 function createSession(config = {}) {
   const risk = riskManager.validateRiskConfig(config);
   const levels = validateLevels(config);
   const candleSize = String(config.candleSize || DEFAULTS.candleSize);
   if (!['1m', '3m', '5m', '15m', '30m', '1h'].includes(candleSize)) throw new Error('Unsupported candle interval.');
-  return { managed: config.exitMode === "managed", version: STRATEGY_VERSION, market: risk.market, candleSize, risk, levels, state: 'WAITING_FOR_BREAK', pending: null, position: null,
+  return { version: STRATEGY_VERSION, market: risk.market, candleSize, risk, levels, state: 'WAITING_FOR_BREAK', pending: null, position: null,
     trades: [], events: [], dayRealizedPnlInr: 0, dailyLossSoFarInr: risk.dailyLossSoFarInr, tradesStarted: 0, executedOrders: risk.executedOrdersToday,
     maxTradesPerDay: Math.max(1, Math.min(100, Math.floor(Number(config.maxTradesPerDay || 20)))),
     minNetRewardRisk: Math.max(0.5, Number(config.minNetRewardRisk ?? DEFAULTS.minNetRewardRisk)),
@@ -124,7 +123,6 @@ function structureStop(session, history, side, entryPaise) {
 // configured ₹3,000/₹1,000 trade cap. Targets can tighten it later.
 function protectiveStop(session, history, side, entryPaise, quantity = session.risk.quantity) {
   const risk = session.risk;
-  if (session.managed) return managedExit.initial(risk, history[side], entryPaise, quantity, session.dayRealizedPnlInr);
   const stopPaise = structureStop(session, history, side, entryPaise);
   const costs = riskManager.estimatedCostsInr(risk, quantity);
   return { stopPaise, estimatedRiskInr: ((entryPaise - stopPaise) * quantity * risk.priceMultiplier) / 100 + costs };
@@ -163,7 +161,7 @@ function closeTrade(session, timestamp, exitPaise, reason) {
   session.trades.push(trade);
   session.dayRealizedPnlInr += netPnlInr;
   session.executedOrders += 1;
-  addEvent(session, timestamp, 'EXIT', `${reason}; estimated net P&L ₹${netPnlInr.toFixed(2)}.`, { tradeIndex: session.trades.length - 1, exitPaise, exitReason: reason });
+  addEvent(session, timestamp, 'EXIT', `${reason}; estimated net P&L ₹${netPnlInr.toFixed(2)}.`, { tradeIndex: session.trades.length - 1, exitPaise });
   if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, timestamp, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
   if (netPnlInr < 0) session.cooldownUntilTimestamp = timestamp + session.cooldownBarsAfterLoss * 5 * 60 * 1000;
   // A trade exit does not consume future valid breaks in the same direction.
@@ -211,31 +209,6 @@ function advance(session, rawBars, context = {}) {
     const pos = session.position;
     const breakLevel = session.levels[pos.breakSide];
     const other = bars[pos.breakSide];
-    if (session.managed) {
-      const held = bars[pos.side];
-      const exit = (price,reason) => { closeTrade(session,ts,price,reason); return session; };
-      pos.maxAdverseExcursionPaise = Math.max(pos.maxAdverseExcursionPaise,pos.entryPaise-held.low);
-      if (held.low<=pos.stopPaise) return exit(Math.min(held.open,pos.stopPaise),'ACTIVE_STOP');
-      if (other.high>=breakLevel.lowPaise+session.oppositeRecoveryPaise) return exit(held.close,'OPPOSITE_LEG_RECOVERY');
-      const targets = pos.effectiveTargetsPaise;
-      const peak = Math.max(pos.entryPaise+pos.maxFavorableExcursionPaise,held.high);
-      pos.maxFavorableExcursionPaise = peak-pos.entryPaise;
-      while (pos.targetHits<targets.length && peak>=targets[pos.targetHits]) {
-        const pricePaise = targets[pos.targetHits++];
-        addEvent(session,ts,'TARGET',`Effective T${pos.targetHits} reached at ${priceText(pricePaise)}.`,{target:pos.targetHits,pricePaise});
-      }
-      if (targets.length && pos.targetHits===targets.length) return exit(targets.at(-1),'FINAL_TARGET');
-      const decision = managedExit.evaluate({risk:session.risk, rows:[...(context.history?.[pos.side] || []),held],
-        entry:pos.entryPaise,quantity:pos.quantity,targets,active:pos.stopPaise,peak,quote:held.close,
-        level:targets[pos.targetHits-1] || pos.entryPaise,elapsed:barDurationMs,
-        minutes:(ts-pos.entryTimestamp)/60000,realized:session.dayRealizedPnlInr});
-      if (decision.action==='EXIT') return exit(held.close,decision.reason);
-      if (decision.action==='AMEND') {
-        pos.stopPaise = decision.stop;
-        addEvent(session,ts,'TRAIL',`Adaptive stop advanced to ${priceText(decision.stop)}.`,{stopPaise:decision.stop});
-      }
-      return session;
-    }
     if (other.high >= breakLevel.lowPaise + session.oppositeRecoveryPaise) {
       closeTrade(session, ts, roundedSellFill(pos.stopPaise, bars[pos.side], session.risk), 'OPPOSITE_LEG_RECOVERY');
       return session;
@@ -346,12 +319,6 @@ function advance(session, rawBars, context = {}) {
     const quantity = session.risk.quantity;
     const lots = session.risk.requestedLots;
     const protection = protectiveStop(session, entryHistory, setup.entrySide, fillPaise, quantity);
-    if (protection.reason) {
-      addEvent(session,ts,'ENTRY_BLOCKED',protection.reason);
-      session.pending = null;
-      session.state = 'WAITING_FOR_BREAK';
-      return session;
-    }
     const stopPaise = protection.stopPaise;
     const plan = targetPlan(session, setup.entrySide, fillPaise);
     const allowed = canStartNewEntry(session, ts);
@@ -366,7 +333,7 @@ function advance(session, rawBars, context = {}) {
     if (setup.isReentry) session.reentryEligible = false;
     const skippedText = plan.skippedTargetsPaise.length ? `; skipped original targets ${plan.skippedTargetsPaise.map(priceText).join(', ')}` : '';
     addEvent(session, ts, 'ENTRY', `Paper ${setup.entrySide} entry at ${priceText(fillPaise)}; post-entry protective stop ${priceText(stopPaise)}; ${lots} lot(s). Original target ladder: ${plan.originalTargetsPaise.map(priceText).join(', ') || 'none'}. Effective ladder from this fill: ${plan.effectiveTargetsPaise.map(priceText).join(', ') || 'none'}${skippedText}.`, { side: setup.entrySide, entryPaise: fillPaise, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, skippedTargetsPaise: plan.skippedTargetsPaise, reason: setup.entryReason, lots, quantity, estimatedRiskInr: protection.estimatedRiskInr, protectionBudgetInr: protection.budgetInr, netRewardRisk: rr.ratio });
-    addEvent(session, ts, 'PROTECTIVE_STOP_SET', session.managed ? `Initial stop ${priceText(stopPaise)} · estimated risk ₹${protection.estimatedRiskInr.toFixed(2)}.` : `Entry was allowed; initial stop set to ${priceText(stopPaise)} below structural/volatility support. Estimated trade risk is ₹${protection.estimatedRiskInr.toFixed(2)} and may exceed the configured per-trade cap; the stop trails upward after targets. Gaps and slippage can exceed the estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr });
+    addEvent(session, ts, 'PROTECTIVE_STOP_SET', `Entry was allowed; initial stop set to ${priceText(stopPaise)} below structural/volatility support. Estimated trade risk is ₹${protection.estimatedRiskInr.toFixed(2)} and may exceed the configured per-trade cap; the stop trails upward after targets. Gaps and slippage can exceed the estimate.`, { stopPaise, estimatedRiskInr: protection.estimatedRiskInr });
     if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, ts, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
     if (bars[setup.breakSide].high >= breakLevels.lowPaise + session.oppositeRecoveryPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'OPPOSITE_LEG_RECOVERY_SAME_BAR');
     else if (entryBar.low <= stopPaise) closeTrade(session, ts, roundedSellFill(stopPaise, entryBar, session.risk), 'PROTECTIVE_STOP_SAME_BAR');
@@ -408,13 +375,7 @@ function advance(session, rawBars, context = {}) {
   const limitPaise = riskManager.ceilTick(triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
   const history = context.history || { CE: [], PE: [] };
   const protection = protectiveStop(session, history, entrySide, triggerPaise, session.risk.quantity);
-  if (protection.reason) {
-      addEvent(session,ts,'ENTRY_BLOCKED',protection.reason);
-      session.pending = null;
-      session.state = 'WAITING_FOR_BREAK';
-      return session;
-    }
-    const stopPaise = protection.stopPaise;
+  const stopPaise = protection.stopPaise;
   const plan = targetPlan(session, entrySide, triggerPaise);
   const rr = rewardRisk(session, entrySide, triggerPaise, stopPaise, session.risk.quantity, plan.effectiveTargetsPaise);
   const entryReason = waitForHighRetest
@@ -427,7 +388,7 @@ function advance(session, rawBars, context = {}) {
   const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
   const eventType = isReentry ? 'REENTRY_SIGNAL' : 'SIGNAL';
   const reentryRule = isReentry ? ` Re-entry check: ${breakSide} is still fully below its configured Low. ${entryReason}.` : '';
-  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by more than ₹${(session.minimumBreakBelowLowPaise / 100).toFixed(2)}; this confirms the opposite-leg setup. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule}`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, orderReady: !waitForHighRetest, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
+  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by more than ₹${(session.minimumBreakBelowLowPaise / 100).toFixed(2)}; this confirms the opposite-leg setup. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, orderReady: !waitForHighRetest, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
   return session;
 }
 

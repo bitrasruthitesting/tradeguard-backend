@@ -128,7 +128,7 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
     const otherMarket = market === 'NIFTY' ? 'GOLDM' : market === 'GOLDM' ? 'NIFTY' : null;
     const otherRun = otherMarket ? await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket) : null;
     const otherLossInr = Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0));
-    const effectiveRequest = { ...requestBody, config: { ...(requestBody.config || {}), exitMode: "managed", dailyLossSoFarInr: otherLossInr } };
+    const effectiveRequest = { ...requestBody, config: { ...(requestBody.config || {}), dailyLossSoFarInr: otherLossInr } };
     const result = runBacktest(effectiveRequest);
     result.dailyRiskContext = { combinedDailyLossCapInr: 5000, otherMarketLossCountedInr: otherLossInr, otherMarket: otherRun ? otherMarket : null };
     if (otherLossInr > 0) result.assumptions.push(`Combined NIFTY/GOLDM daily loss budget counts ₹${otherLossInr.toFixed(2)} net loss from the latest ${otherMarket} replay saved for this date.`);
@@ -148,7 +148,7 @@ app.post('/api/paper/monitor', appAuth.requireOwnerSession, async (req, res) => 
     if (!validMarket(market) || requestBody.date !== mongoStore.todayIST()) return res.status(400).json({ error: 'Live read-only monitoring requires NIFTY or GOLDM candles from today in IST.' });
     const otherMarket = market === 'NIFTY' ? 'GOLDM' : 'NIFTY';
     const otherRun = await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket);
-    const config = { ...(requestBody.config || {}), exitMode: "managed", dailyLossSoFarInr: Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0)) };
+    const config = { ...(requestBody.config || {}), dailyLossSoFarInr: Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0)) };
     const isCompleted = row => {
       const timestamp = Number(Array.isArray(row) ? row[0] : row?.timestamp);
       return Number.isSafeInteger(timestamp) && timestamp + 5 * 60 * 1000 <= Date.now();
