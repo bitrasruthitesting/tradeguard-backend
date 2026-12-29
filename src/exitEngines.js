@@ -66,12 +66,13 @@ function profit(s) {
   const retention = tiers.filter(t=>t[0]*s.scale<=s.mfe).at(-1)?.[index+1] ?? null;
   const threshold = retention==null ? null : Math.max(s.mfe*(1-retention),e.atr*[2.5,1.8,1.2][index]);
   const giveback = s.peakQ-s.d*s.quote;
-  const score = 25*!!e.reversal + 15*!!e.failed + 10*!!e.repeated + 15*!!e.momentum
+  const score = 25*!!(e.reversal || e.broken || e.engulfing) + 15*!!e.failed + 10*!!e.repeated + 15*!!e.momentum
     + 10*!!e.expansion + 15*!!(threshold!=null && giveback>=threshold) + 10*!!e.context;
   let proposal = hold(score>=50?'PROFIT_WARNING':'HOLD');
   if (s.net>0 && e.available) {
     if (e.reversal) proposal = exit('PROFIT_STRUCTURE');
     else if (s.sweep) proposal = hold('SWEEP_KEEP_STOP');
+    else if (e.targetRejected) proposal = exit('TARGET_WICK_REJECTION');
     else if (retention!=null && score>=80 && (e.failed||e.repeated) && (e.momentum||e.expansion||e.context)) proposal = exit('PROFIT_EXHAUSTION');
     else if (threshold!=null && giveback>=threshold && e.failed && (e.displacement||e.momentum)) proposal = exit('PROFIT_GIVEBACK');
   }

@@ -129,8 +129,8 @@ function evidence(rows, tick, level, penetration, volumeReliable) {
   const momentum = current.velocity<0 && (broken || failed || repeated);
   const weak = (broken || failed || repeated) && (current.fast<prior.fast || current.minus>current.plus);
   const strong = rising && !broken && current.adx>=25 && current.plus>current.minus && current.fast>current.slow;
-  return {available:true, atr, support, upper, lower, repeated, displacement, engulfing, broken, reversal,
+  return {available:true, support, upper, lower, repeated, displacement, engulfing, broken, reversal,
     sweep, failed, expansion, momentum, context, regime: weak?'weak':strong?'strong':'normal',
-    patterns, ...current};
+    patterns, ...current, atr};
 }
 module.exports = { indicators, pivots, rejection, evidence };
