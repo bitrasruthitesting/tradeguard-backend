@@ -120,6 +120,11 @@ app.post('/api/paper/runs', appAuth.requireOwnerSession, async (req, res) => {
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 
+app.post('/api/paper/nifty-v2', appAuth.requireOwnerSession, (req, res) => {
+  try { res.json(require('./niftyV2/replay').replay(req.body)); }
+  catch (error) { res.status(400).json({ error: error.message }); }
+});
+
 app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const { runBacktest } = require('./backtestEngine');
