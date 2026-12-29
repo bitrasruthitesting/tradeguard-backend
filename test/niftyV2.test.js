@@ -36,7 +36,7 @@ test('one coordinated position with all three checks, target floors and fees onc
 });
 test('risk limits and invalid inputs',()=>{
   const x=fixture();
-  for(const [values,type] of [[{tradeCap:1},'RISK_CAP'],[{priorLoss:5000},'DAILY_LOCK'],[{spread:2},'WIDE_SPREAD']]){
+  for(const [values,type] of [[{spread:2},'WIDE_SPREAD']]){
     const r=replay({...x,...values});
     assert.equal(r.orders,0);assert.ok(r.events.some(e=>e.type===type));
   }
@@ -79,13 +79,13 @@ test('stop priority, structural exhaustion, sweep freeze and stale quote',()=>{
   assert.equal(executable({bid:100,ask:105,timestamp:0,connected:true},4000,'NIFTY',1),null);
 });
 
-test('whole lots fit both budgets and automatic costs scale',()=>{
+test('requested lots stay fixed above both budgets and automatic costs scale',()=>{
   const x=fixture(),single=replay(x).trades[0],multi=replay({...x,lots:3}).trades[0];
   assert.equal(multi.costs,65);assert.equal(multi.gross,single.gross*3);
-  assert.equal(replay({...x,lots:3,tradeCap:single.risk}).trades[0].lots,1);
-  assert.equal(replay({...x,lots:3,priorLoss:5000-single.risk}).trades[0].lots,1);
+  assert.equal(replay({...x,lots:3,tradeCap:single.risk}).trades[0].lots,3);
+  assert.equal(replay({...x,lots:3,priorLoss:5000-single.risk}).trades[0].lots,3);
   const auto=replay({...x,automaticCosts:true,lots:10}).trades[0];
-  assert.ok(auto.lots<10&&auto.risk<=3000&&auto.fees>20);
+  assert.ok(auto.lots===10&&auto.risk>3000&&auto.fees>20);
   assert.equal(Math.round((auto.costs-auto.fees)*100),auto.lots*75*15);
   for(const lots of [0,-1,1.5,null,'2',Number.MAX_SAFE_INTEGER])
     assert.throws(()=>replay({...x,lots}),/Lots/);
@@ -101,4 +101,17 @@ test('target wick exits once and confirmed re-entry cannot fill retrospectively'
   assert.equal(r.trades[0].reason,'TARGET_WICK_REJECTION');
   assert.equal(r.trades[1].entryTime,x.ceCandles[25][0]);
   assert.equal(r.trades[1].targets[0],13000);
+});
+
+test('actual losses trigger exits after entry, including when daily budget is exhausted',()=>{
+  const x=fixture();
+  x.ceCandles[22]=[x.ceCandles[22][0],12075,12100,11550,11575,100];
+  for(const [settings,reason] of [[{lots:10},'TRADE_RISK'],[{lots:1,priorLoss:5000},'DAILY_RISK']]){
+    const r=replay({...x,...settings});
+    assert.equal(r.trades[0].lots,settings.lots);
+    assert.equal(r.trades[0].entryTime,x.ceCandles[21][0]);
+    assert.equal(r.trades[0].exitTime,x.ceCandles[22][0]);
+    assert.equal(r.trades[0].reason,reason);
+    assert.ok(!r.events.some(e=>['RISK_CAP','DAILY_LOCK'].includes(e.type)));
+  }
 });

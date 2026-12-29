@@ -18,18 +18,16 @@ function executable(quote, now, market, d) {
   return d===1 ? quote.bid : quote.ask;
 }
 
-function entryGate({market, entry, structure, atr, quantity, tick, multiplier, costs, tradeCap, dailyCap, realized, d=1}) {
-  if (![entry,structure,atr,quantity,tick,multiplier,tradeCap,dailyCap].every(x=>Number.isFinite(x)&&x>0)
-    || !Number.isFinite(realized) || !(Number.isFinite(costs)&&costs>=0) || ![1,-1].includes(d)
+function initialProtection({market, entry, structure, atr, quantity, tick, multiplier, costs, d=1}) {
+  if (![entry,structure,atr,quantity,tick,multiplier].every(x=>Number.isFinite(x)&&x>0)
+    || !(Number.isFinite(costs)&&costs>=0) || ![1,-1].includes(d)
     || !Number.isSafeInteger(quantity) || !Number.isSafeInteger(tick) || d*(entry-structure)<=0)
     return {reason:'MISSING_RISK_OR_STRUCTURE'};
   const profile = profiles[market];
   const distance = Math.max(profile.initial*atr,d*(entry-structure)+profile.buffer*atr);
   const stop = d*Math.floor((d*entry-distance)/tick)*tick;
   const risk = Math.ceil(d*(entry-stop)*quantity*multiplier+100*costs)/100;
-  const reason = stop<=0 ? 'INVALID_STOP' : realized<=-dailyCap ? 'DAILY_LOCK'
-    : risk>Math.min(tradeCap,dailyCap+realized) ? 'RISK_CAP' : null;
-  return {stop,risk,reason};
+  return {stop,risk,reason:stop<=0?'INVALID_STOP':null};
 }
 
 function capital(s) {
@@ -38,6 +36,7 @@ function capital(s) {
     + 10*!!e.momentum + 10*!!e.expansion + 10*!!e.context;
   const invalid = (e.reversal && (s.net<=0 || e.failed)) || (e.displacement && (e.failed || (e.structure && e.momentum)));
   if (s.dailyRisk) return exit('DAILY_RISK');
+  if (s.tradeRisk) return exit('TRADE_RISK');
   if (s.d*s.quote<=s.d*s.initial) return exit('HARD_STOP');
   if (s.d*s.quote<=s.d*s.active) return exit('ACTIVE_STOP');
   if (invalid) return {...exit('FAILED_ENTRY'),score};
@@ -91,4 +90,4 @@ function decide(snapshot) {
   const winner = [protection, s.final && exit('FINAL_TARGET'), booking, trail].find(p=>p && p.action!=='HOLD');
   return {...(winner || hold(s.sweep?'SWEEP_KEEP_STOP':'HOLD')),proposals};
 }
-module.exports = { profiles, executable, entryGate, capital, adaptive, profit, decide };
+module.exports = { profiles, executable, initialProtection, capital, adaptive, profit, decide };

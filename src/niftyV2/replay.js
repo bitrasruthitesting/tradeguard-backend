@@ -1,6 +1,6 @@
 'use strict';
 const strategy=require('../strategyEngine');
-const {profiles,entryGate,decide}=require('./engines');
+const {profiles,initialProtection,decide}=require('./engines');
 const {indicators}=require('./evidence');
 const {structure,analyze}=require('./context');
 const minute=60000;
@@ -71,37 +71,27 @@ function replay(x) {
     result.drawdown=Math.max(result.drawdown,money(peakEquity-equity));
   };
 
-  function size(fill) {
+  function protectionPlan(fill) {
     const {entryPaise:entry,side}=fill;
     const before=history[side], atr=indicators(before).at(-1)?.atr;
     const support=structure(before).support;
     const level=support>0&&support<entry?support:Math.min(...before.slice(-5).map(b=>b.low));
     const freeze=Number(x.contract[side].freezeQuantity);
-    function plan(n) {
-      const units=n*lotSize*multiplier;
-      const orders=freeze>=lotSize?Math.ceil(n/Math.floor(freeze/lotSize)):1;
-      const friction=money((x.spread+2*x.slippage)*units);
-      const costAt=q=>money(friction+(auto?estimateFees(entry,q,units,orders):x.fees));
-      const gate=entryGate({market:'NIFTY',entry,structure:level,atr,quantity:n*lotSize,tick,multiplier,
-        costs:costAt(entry),tradeCap,dailyCap,realized:result.net-priorLoss});
-      if(atr>0&&x.spread*100>.3*atr) gate.reason='WIDE_SPREAD';
-      return {gate,units,orders,costAt,n,friction,level,atr};
-    }
-    let lo=1,hi=lots,best=plan(1);
-    while(lo<=hi){
-      const mid=lo+Math.floor((hi-lo)/2), candidate=plan(mid);
-      if(candidate.gate.reason) hi=mid-1;
-      else {best=candidate;lo=mid+1;}
-    }
-    return best;
+    const units=quantity*multiplier;
+    const orders=freeze>=lotSize?Math.ceil(lots/Math.floor(freeze/lotSize)):1;
+    const friction=money((x.spread+2*x.slippage)*units);
+    const costAt=q=>money(friction+(auto?estimateFees(entry,q,units,orders):x.fees));
+    const gate=initialProtection({market:'NIFTY',entry,structure:level,atr,quantity,tick,multiplier,costs:costAt(entry)});
+    if(atr>0&&x.spread*100>.3*atr) gate.reason='WIDE_SPREAD';
+    return {gate,units,orders,costAt,friction};
   }
 
   for(let i=0;i<data.CE.length;i++){
     const bars={CE:data.CE[i],PE:data.PE[i]},timestamp=bars.CE.timestamp;
     if(i){for(const k of ['CE','PE']) history[k].push(data[k][i-1]);}
     if(i<14) continue;
-    if(!pos && (i>=360||result.net-priorLoss<=-dailyCap)){
-      events.push({timestamp,type:i>=360?'ENTRY_CUTOFF':'DAILY_LOCK'});
+    if(!pos && i>=360){
+      events.push({timestamp,type:'ENTRY_CUTOFF'});
       break;
     }
     // Run the shared rules on a disposable copy. Only V2 commits fills and P&L.
@@ -130,12 +120,12 @@ function replay(x) {
         events.push({timestamp,type:'REENTRY_CONFIRMED',message:'Waiting for a subsequent fill at '+price(ready.triggerPaise)+' within the limit.'});
         continue;
       }
-      const plan=size(fill),{gate,n,orders}=plan;
+      const plan=protectionPlan(fill),{gate,orders}=plan;
       session.pending=null;
       session.state='WAITING_FOR_BREAK';
       if(gate.reason||!targets.length||session.executedOrders+2*orders>session.maxDailyOrderCount){
         const type=gate.reason||(!targets.length?'NO_REMAINING_TARGET':'DAILY_ORDER_LIMIT');
-        events.push({timestamp,type,message:side+' at '+price(entry)+(gate.risk!=null?' · '+n+' lot risk ₹'+gate.risk.toFixed(2):'')});
+        events.push({timestamp,type,message:side+' at '+price(entry)});
         session.consumedBreaks[pending.breakSide]=false;
         continue;
       }
@@ -144,12 +134,12 @@ function replay(x) {
       session.reentryEligible=false;
       const shared=trial.position||{...fill,entryTimestamp:timestamp,breakSide:pending.breakSide,
         entryReferencePaise:pending.entryReferencePaise,targetHits:0,maxFavorableExcursionPaise:0,maxAdverseExcursionPaise:0};
-      Object.assign(shared,{quantity:n*lotSize,lots:n,stopPaise:gate.stop});
+      Object.assign(shared,{quantity,lots,stopPaise:gate.stop});
       pos={...plan,shared,side,entry,targets,index:i,peak:entry,modified:timestamp,ctx:{regime:'normal'}};
-      events.push({timestamp,type:'ENTRY',message:side+' at '+price(entry)+' · '+n+' of '+lots+
+      events.push({timestamp,type:'ENTRY',message:side+' at '+price(entry)+' · '+lots+
         ' lots · stop '+price(gate.stop)+' · planned risk ₹'+gate.risk.toFixed(2)+' · effective targets '+targets.map(price).join(' / ')});
     }
-    const {side,entry,targets,shared,ctx,units,costAt,gate,n,orders}=pos;
+    const {side,entry,targets,shared,ctx,units,costAt,gate,orders}=pos;
     const b=bars[side],prior=shared.stopPaise,first=i===pos.index;
     const hit=b.low<=prior,final=!hit&&b.high>=targets.at(-1);
     const legacy=first?null:trial.trades[0];
@@ -163,10 +153,11 @@ function replay(x) {
     const snapshot={profile:profiles.NIFTY,d:1,entry,initial:gate.stop,active:prior,quote:q,
       tick,stage,peakQ:pos.peak,mfe:pos.peak-entry,net:net(q),regime:ctx.regime,
       costPerUnit:costAt(q)*100/units,scale:100,fresh:true,final,minuteBars:i-pos.index,
-      elapsedMs:timestamp-pos.modified,dailyRisk:net(q)+result.net-priorLoss<=-dailyCap,sweep:evidence.sweep,evidence};
+      elapsedMs:timestamp-pos.modified,tradeRisk:net(q)<=-tradeCap,
+      dailyRisk:money(net(q)+result.net-priorLoss)<=-dailyCap,sweep:evidence.sweep,evidence};
     const decision=decide(snapshot);
     let {action,reason}=decision;
-    if(!hit&&!final&&!snapshot.dailyRisk&&legacy){
+    if(!hit&&!final&&!snapshot.dailyRisk&&!snapshot.tradeRisk&&legacy){
       action='EXIT';reason=legacy.exitReason;
     } else if(final){action='EXIT';reason='FINAL_TARGET';}
     for(let j=shared.targetHits;j<stage;j++)
@@ -188,7 +179,7 @@ function replay(x) {
       peak:pos.peak,net:net(q),collision:hit&&targets.some(t=>t>pos.peak&&t<=b.high),proposals:decision.proposals,evidence});
     if(action!=='EXIT') continue;
     const gross=money((q-entry)*units/100),costs=costAt(q);
-    trades.push({side,lots:n,entry,entryTime:shared.entryTimestamp,initial:gate.stop,risk:gate.risk,targets,
+    trades.push({side,lots,entry,entryTime:shared.entryTimestamp,initial:gate.stop,risk:gate.risk,targets,
       later:targets[stage]==null?null:data[side].slice(i+1,i+16).some(row=>row.high>=targets[stage])?true:i+15<data.CE.length?false:null,
       stage,stop:shared.stopPaise,exitTime:timestamp,reason,price:q,gross,costs,fees:money(costs-pos.friction),net:net(q),
       capture:pos.peak>entry?money(100*(q-entry)/(pos.peak-entry)):null});
