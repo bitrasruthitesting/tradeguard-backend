@@ -75,6 +75,19 @@ function isStrongGreen(candle) {
   const body = candle.close - candle.open;
   return range > 0 && body > 0 && body >= range * 0.5 && candle.close >= candle.low + range * 0.75;
 }
+// A long upper wick is treated as a failed upside auction only when the
+// candle also closes back below a target it swept. This is a measurable
+// rejection pattern, not a claim about the intent behind the orders.
+function isTargetWickRejection(candle, sweptTargetPaise) {
+  const range = candle.high - candle.low;
+  if (range <= 0 || !Number.isFinite(sweptTargetPaise) || candle.high < sweptTargetPaise) return false;
+  const body = Math.abs(candle.close - candle.open);
+  const upperWick = candle.high - Math.max(candle.open, candle.close);
+  return upperWick >= range * 0.4
+    && upperWick >= Math.max(body * 1.5, 1)
+    && candle.close < sweptTargetPaise
+    && candle.close <= candle.low + range * 0.6;
+}
 function hasVolumeExpansion(candle, history, side) {
   const recent = (history?.[side] || []).slice(-5).map(row => row.volume).filter(value => Number.isFinite(value) && value > 0);
   if (recent.length < 3) return false;
@@ -213,6 +226,7 @@ function advance(session, rawBars, context = {}) {
       const exitReference = reversalTouched ? reversalLevel : held.close;
       closeTrade(session, ts, roundedSellFill(exitReference, held, session.risk), reversalTouched ? 'PRE_T1_REVERSAL_LEVEL_TOUCHED' : 'PRE_T1_HIGH_VOLUME_REVERSAL'); return session;
     }
+    const firstUnreachedTarget = pos.targetHits;
     for (let index = pos.targetHits; index < targets.length; index += 1) {
       const target = targets[index];
       if (held.high < target) break;
@@ -224,6 +238,19 @@ function advance(session, rawBars, context = {}) {
       else nextStop = Math.max(nextStop, targets[index - 1]);
       nextStop = riskManager.floorTick(nextStop, session.risk.tickSizePaise);
       if (nextStop > pos.stopPaise) { pos.stopPaise = nextStop; addEvent(session, ts, 'TRAIL', `Protective stop advanced to ${priceText(nextStop)} after Effective T${index + 1}.`, { stopPaise: nextStop }); }
+    }
+    // A target swept and rejected by a large upper wick can give back the
+    // move before a candle-based trailing stop would otherwise react. After
+    // recording all milestones reached by the candle, exit at its close when
+    // it closes back below the highest newly swept target. This keeps the
+    // same completed-candle behavior in replay and live execution.
+    if (pos.targetHits > firstUnreachedTarget) {
+      const sweptTarget = targets[pos.targetHits - 1];
+      if (isTargetWickRejection(held, sweptTarget)) {
+        addEvent(session, ts, 'TARGET_WICK_REJECTION', `Large upper rejection wick swept Effective T${pos.targetHits} at ${priceText(sweptTarget)} and closed back below it; exiting to protect the achieved move.`, { target: pos.targetHits, targetPaise: sweptTarget, closePaise: held.close, upperWickPaise: held.high - Math.max(held.open, held.close), candleRangePaise: held.high - held.low });
+        closeTrade(session, ts, roundedSellFill(held.close, held, session.risk), 'TARGET_WICK_REJECTION');
+        return session;
+      }
     }
     return session;
   }
