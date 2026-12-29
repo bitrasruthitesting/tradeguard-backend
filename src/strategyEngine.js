@@ -2,7 +2,7 @@
 
 const riskManager = require('./riskManager');
 const STRATEGY_VERSION = 'shared-engine-v2';
-const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, niftyAlreadyAboveHighOffsetPaise: 500, goldmAlreadyAboveHighOffsetPaise: 2000, oppositeRecoveryPaise: 200, preTargetReversalBufferPaise: 1000, firstTargetProtectPct: 25, minNetRewardRisk: 1.5, cooldownBarsAfterLoss: 2, maxExecutedOrdersPerDay: 30, orderWarningThreshold: 15 });
+const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, niftyAlreadyAboveHighOffsetPaise: 500, goldmAlreadyAboveHighOffsetPaise: 2000, minimumBreakBelowLowPaise: 1000, oppositeRecoveryPaise: 200, preTargetReversalBufferPaise: 1000, firstTargetProtectPct: 25, minNetRewardRisk: 1.5, cooldownBarsAfterLoss: 2, maxExecutedOrdersPerDay: 30, orderWarningThreshold: 15 });
 
 function normalizeCandle(candle) {
   if (candle && !Array.isArray(candle) && typeof candle === 'object') candle = [candle.timestamp, candle.openPaise ?? candle.open, candle.highPaise ?? candle.high, candle.lowPaise ?? candle.low, candle.closePaise ?? candle.close, candle.volume, candle.openInterest];
@@ -50,6 +50,7 @@ function createSession(config = {}) {
     firstTargetProtectPct: Math.max(0, Math.min(100, Number(config.firstTargetProtectPct ?? DEFAULTS.firstTargetProtectPct))),
     stopLimitOffsetPaise: Number(config.stopLimitOffsetPaise ?? DEFAULTS.stopLimitOffsetPaise),
     alreadyAboveHighOffsetPaise: Number(config.alreadyAboveHighOffsetPaise ?? (risk.market === 'GOLDM' ? DEFAULTS.goldmAlreadyAboveHighOffsetPaise : DEFAULTS.niftyAlreadyAboveHighOffsetPaise)),
+    minimumBreakBelowLowPaise: DEFAULTS.minimumBreakBelowLowPaise,
     oppositeRecoveryPaise: Number(config.oppositeRecoveryPaise ?? DEFAULTS.oppositeRecoveryPaise),
     preTargetReversalBufferPaise: Number(config.preTargetReversalBufferPaise ?? DEFAULTS.preTargetReversalBufferPaise),
     consumedBreaks: { CE: false, PE: false }, maxDailyOrderCount: risk.maxExecutedOrdersPerDay };
@@ -58,10 +59,12 @@ function createSession(config = {}) {
 function addEvent(session, timestamp, type, message, extra = {}) { session.events.push({ timestamp, type, message, ...extra }); }
 function opposite(side) { return side === 'CE' ? 'PE' : 'CE'; }
 function priceText(paise) { return `₹${(paise / 100).toFixed(2)}`; }
-// The breakout is valid when the complete candle, including its wick, is below
-// that leg's Low. The size of the break and whether it is the opening candle
-// do not alter qualification; startup replay evaluates all available bars.
-function isFullyBelowLow(candle, lowPaise) { return candle.high < lowPaise; }
+// The opposite-leg breakout must be fully below Low, including its wick, and
+// clear the configured level by more than ₹10. Opening candles and startup
+// replay qualify under the same rule.
+function isFullyBelowLow(candle, lowPaise, minimumClearancePaise = DEFAULTS.minimumBreakBelowLowPaise) {
+  return candle.high < Number(lowPaise) - Number(minimumClearancePaise);
+}
 function isStrongGreen(candle) {
   const range = candle.high - candle.low;
   const body = candle.close - candle.open;
@@ -293,7 +296,7 @@ function advance(session, rawBars, context = {}) {
     return session;
   }
 
-  const newBreaks = ['CE', 'PE'].filter(side => isFullyBelowLow(bars[side], session.levels[side].lowPaise) && !session.consumedBreaks[side]);
+  const newBreaks = ['CE', 'PE'].filter(side => isFullyBelowLow(bars[side], session.levels[side].lowPaise, session.minimumBreakBelowLowPaise) && !session.consumedBreaks[side]);
   if (newBreaks.length > 1) { addEvent(session, ts, 'AMBIGUOUS_SIGNAL', 'Both option legs are fully below their configured Low; no direction selected.'); return session; }
   if (!newBreaks.length) {
     for (const side of ['CE', 'PE']) if (bars[side].close >= session.levels[side].lowPaise + session.oppositeRecoveryPaise) session.consumedBreaks[side] = false;
@@ -341,7 +344,7 @@ function advance(session, rawBars, context = {}) {
   const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
   const eventType = isReentry ? 'REENTRY_SIGNAL' : 'SIGNAL';
   const reentryRule = isReentry ? ` Re-entry check: ${breakSide} is still fully below its configured Low. ${entryReason}.` : '';
-  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by at least ₹${(breakDistancePaise / 100).toFixed(2)}. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, orderReady: !waitForHighRetest, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
+  addEvent(session, ts, eventType, `${breakSide} candle (including its wick) is fully below its configured Low by more than ₹${(session.minimumBreakBelowLowPaise / 100).toFixed(2)}; this confirms the opposite-leg setup. Opening candles and deeper breaks qualify without another breakdown. ${entrySide} trigger ${priceText(triggerPaise)}, limit ${priceText(limitPaise)}; awaiting further movement.${reentryRule} Entry is not rejected for estimated trade/day risk, low reward/risk or exhausted targets; a wider structural/volatility stop is set after fill.`, { breakSide, entrySide, triggerPaise, limitPaise, breakDistancePaise, entryReason: session.pending.entryReason, isReentry, orderReady: !waitForHighRetest, waitingForHighRetest: waitForHighRetest, stopPaise, originalTargetsPaise: plan.originalTargetsPaise, effectiveTargetsPaise: plan.effectiveTargetsPaise, lots: session.risk.requestedLots, quantity: session.risk.quantity, estimatedRiskInr: protection.estimatedRiskInr, netRewardRisk: rr.ratio });
   return session;
 }
 
