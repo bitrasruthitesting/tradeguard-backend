@@ -226,13 +226,14 @@ function marketOptions(master, market) {
   return { market: key, contracts, expiries: Array.from(new Set(contracts.map(row => row.expiry))).sort() };
 }
 
-async function contracts(market, date = null) {
+async function contracts(market, date = null, includeNiftyIndex = false) {
   const master = await getInstrumentMaster();
   const result = marketOptions(master, market);
   if (date != null && !/^\d{4}-\d{2}-\d{2}$/.test(String(date))) throw new Error('date must use YYYY-MM-DD.');
   const reference = await atmReference(master, result.market, date ? String(date) : null);
   return {
     market: result.market,
+    ...(includeNiftyIndex && result.market==='NIFTY' ? {indexId:findUnderlyingInstrument(master,'NIFTY')?.id} : {}),
     expiries: result.expiries,
     contracts: result.contracts.map(row => ({ expiry: row.expiry, strike: row.strike, CE: row.CE, PE: row.PE })),
     masterDate: master.date,

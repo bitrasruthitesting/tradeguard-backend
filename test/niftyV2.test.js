@@ -115,3 +115,59 @@ test('actual losses trigger exits after entry, including when daily budget is ex
     assert.ok(!r.events.some(e=>['RISK_CAP','DAILY_LOCK'].includes(e.type)));
   }
 });
+
+function dynamicFixture(){
+  const x=fixture();
+  x.dynamic=true;
+  x.spotCandles=x.ceCandles.map(([t],i)=>{
+    const p=2500000+(i%5)*100;
+    return [t,p,p,p,p,0];
+  });
+  x.alternatives=[-2,-1,1,2].map(offset=>{
+    const strike=x.contract.strike+50*offset;
+    const contract=structuredClone(x.contract);
+    for(const part of [contract,contract.CE,contract.PE])part.strike=strike;
+    const scale=(rows,d)=>rows.map(([t,...v],i)=>[t,...v.slice(0,4).map(p=>Math.round(p*(1+d*offset/10))),
+      Math.abs(offset)===1&&i===20?600:100]);
+    return {contract,ceCandles:scale(x.ceCandles,-1),peCandles:scale(x.peCandles,1)};
+  });
+  return x;
+}
+test('dynamic CE and PE select opposite strike directions, scale levels and compare with fixed replay',()=>{
+  for(const put of [false,true]){
+    const x=dynamicFixture();
+    if(put)for(const pair of [x,...x.alternatives])[pair.ceCandles,pair.peCandles]=[pair.peCandles,pair.ceCandles];
+    const a=replay(x),t=a.trades[0];
+    assert.equal(t.strike,put?25050:24950);
+    assert.equal(t.side,put?'PE':'CE');
+    assert.equal(t.selection.label,'1 ITM');
+    assert.equal(t.selection.candidates.length,3);
+    assert.equal(t.entry,put?10800:13200);
+    assert.equal(a.comparison.length,5);
+    assert.equal(a.comparison[0].net,replay({...x,dynamic:false}).net);
+    assert.equal(a.comparison[4].net,a.net);
+  }
+});
+test('future prices and volume cannot change the chosen strike or ladder',()=>{
+  const x=dynamicFixture(),s=replay(x).trades[0].selection;
+  for(const p of x.alternatives)for(const row of p.ceCandles.slice(21))row[5]=50000;
+  for(const row of x.spotCandles.slice(21))row.fill(2505000,1,5);
+  assert.deepEqual(replay(x).trades[0].selection,s);
+  x.alternatives[0].peCandles.pop();
+  assert.throws(()=>replay(x),/same completed minutes/);
+});
+test('a new setup can select another strike after the previous position closes',()=>{
+  const x=dynamicFixture();
+  for(const pair of [x,...x.alternatives]){
+    const factor=1-(pair.contract.strike-25000)/500;
+    function bar(i,prices,volume=100){
+      pair.ceCandles[i]=[x.spotCandles[i][0],...prices.map(p=>Math.round(p*factor)),volume];
+    }
+    bar(22,[10800,11000,10700,10800]);
+    for(let i=23;i<40;i++)bar(i,[11700,11900,11600,11800],i===32&&factor===1.2?800:100);
+    bar(40,[11900,12100,11800,12050]);
+  }
+  const r=replay(x);
+  assert.deepEqual(r.trades.slice(0,2).map(t=>t.strike),[24950,24900]);
+  assert.equal(r.trades[1].entryTime,x.spotCandles[40][0]);
+});
