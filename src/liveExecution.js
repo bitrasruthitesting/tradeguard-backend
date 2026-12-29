@@ -5,6 +5,7 @@ const sahiOrders = require('./sahiOrders');
 const mongoStore = require('./mongoStore');
 const liveArm = require('./liveArm');
 const liveStreams = require('./sahiLiveStreams');
+const liveStrikes = require('./niftyLiveStrikes');
 const { runBacktest } = require('./backtestEngine');
 const strategyEngine = require('./strategyEngine');
 const { buyTriggerLimitPrices, sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
@@ -76,7 +77,81 @@ function positionFor(positions, symbol) {
   return match ? { ...match, qty: Number(match.net_qty ?? match.quantity ?? match.qty ?? 0), avgPricePaise: Number(match.net_avg_price ?? match.average_price ?? match.avg_price ?? 0) } : null;
 }
 
-async function sendEntry(plan, signal, quotes) {
+const selecting = new WeakMap();
+const syncing = new WeakSet();
+function canRoute(plan,signal) {
+  const now=Date.now();
+  return now>=Date.parse(plan.date+'T09:15:00+05:30') && now<Date.parse(plan.date+'T15:30:00+05:30') &&
+    plan.enabled && plan.date===mongoStore.todayIST() && liveArm.status(plan.date).armed &&
+    sahiOrders.status().writeEnabled && activeLoops.get(plan.market)?.plan===plan &&
+    !plan.entryOrderId && !plan.stopOrderId && !plan.targetOrderId && !plan.exitOrderId &&
+    (!plan.lastClosedAtSlot || signal.isReentry) &&
+    (!signal.isReentry || !strategyEngine.isReentryCutoffReached('NIFTY',now));
+}
+
+async function selectLiveEntry(plan, source) {
+  const expiry=plan.dynamicExpiry;
+  const chain=await marketData.niftyOptionChain(expiry);
+  const ranked=liveStrikes.rank(chain,plan.config,source,Date.now());
+  const slot=Math.floor(Date.now()/300000)*300000;
+  const from=Date.parse(plan.date+'T00:00:00+05:30');
+  for(const candidate of ranked){
+    if(!canRoute(plan,source))return false;
+    const pair=candidate.pair;
+    const [ce,pe]=await Promise.all([pair.CE,pair.PE].map(leg=>
+      marketData.candles({instrumentId:leg.id,size:'5m',from,to:Date.now()})));
+    const completed=response=>(response.candles||[]).filter(row=>row[0]<slot);
+    const ceCandles=completed(ce),peCandles=completed(pe);
+    if([ceCandles,peCandles].some(rows=>rows.at(-1)?.[0]!==slot-300000))continue;
+    // Rerun the unchanged V1 strategy on this pair, including cooldown, wick
+    // and re-entry rules. Never copy a trigger or stop from another strike.
+    const replay=runBacktest({date:plan.date,config:plan.config,ceCandles,peCandles,source:'SAHI_LIVE',includeRuntime:true});
+    const [latest,snapshot]=await Promise.all([marketData.niftyOptionChain(expiry),getBrokerSnapshot()]);
+    const now=Date.now();
+    if(now>=slot+300000 || !canRoute(plan,source))return false;
+    const current=liveStrikes.rank(latest,plan.config,source,now).find(c=>c.pair.CE.id===pair.CE.id&&c.pair.PE.id===pair.PE.id);
+    if(!current)continue;
+    const quotes={data:{[pair[source.entrySide].id]:current.leg,[pair[source.breakSide].id]:current.opposite}};
+    let signal=latestUnresolvedSignal(replay.events,now);
+    if(source.isReentry && source.timestamp===slot){
+      const bars={CE:partialCandle(ce,quoteFor(quotes,pair.CE.id),slot),PE:partialCandle(pe,quoteFor(quotes,pair.PE.id),slot)};
+      signal=bars.CE&&bars.PE&&intrabarReentryReady(replay.runtime,bars);
+    }
+    if(!signal || signal.entrySide!==source.entrySide || signal.breakSide!==source.breakSide ||
+      Boolean(signal.isReentry)!==Boolean(source.isReentry) || signal.quantity!==source.quantity ||
+      keyFor(signal)===plan.lastSignalKey || signal.timestamp < (plan.lastClosedAtSlot||0)) continue;
+    const symbols=new Set(latest.pairs.flatMap(p=>[p.CE.symbol,p.PE.symbol]).map(s=>s.toUpperCase()));
+    const related=row=>symbols.has(String(row.symbol||row.trading_symbol||'').toUpperCase());
+    if(snapshot.positions.some(row=>related(row)&&Number(row.net_qty??row.quantity??row.qty)!==0) ||
+       snapshot.orders.some(row=>related(row)&&isActive(row))){
+      await persist(plan,{state:'BROKER_RECONCILIATION_REQUIRED',message:'Existing NIFTY position or pending order for this expiry. No additional entry sent.'});
+      return false;
+    }
+    const loop=activeLoops.get(plan.market);
+    loop.bindTicks(pair);
+    plan.contract=pair;
+    plan.fastReentryContext=null;
+    plan.latestStrategyHistory=replay.runtime.history;
+    plan.strikeSelection={strike:pair.strike,side:signal.entrySide,expiry,spot:latest.chain.last_price/100,
+      label:current.depth?current.depth+' ITM':'ATM',score:Math.round(current.score),greeks:current.leg.greeks,at:now};
+    await submitEntry(plan,signal,quotes);
+    return true;
+  }
+  if(canRoute(plan,source))await persist(plan,{state:'STRIKE_WAIT',message:ranked.length?
+    'Waiting for a ranked strike to confirm the same V1 setup on its own candles.':
+    'No eligible ATM or ITM pair. Checking fresh quotes, Greeks, lot size, liquidity and V1 levels.'});
+  return false;
+}
+
+async function sendEntry(plan,signal,quotes) {
+  if(!plan.dynamicExpiry){await submitEntry(plan,signal,quotes);return true;}
+  if(syncing.has(plan)||Date.now()<(selecting.get(plan)||0)||!canRoute(plan,signal))return false;
+  selecting.set(plan,Infinity);
+  try {return await selectLiveEntry(plan,signal);}
+  finally {selecting.set(plan,Date.now()+5000);}
+}
+
+async function submitEntry(plan, signal, quotes) {
   const side = signal.entrySide;
   const instrument = plan.contract[side];
   const quote = quoteFor(quotes, instrument.id);
@@ -105,6 +180,11 @@ async function sendEntry(plan, signal, quotes) {
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
   const entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
   await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
+  if(plan.dynamicExpiry && (!canRoute(plan,signal) || Date.now()-plan.strikeSelection.at>3000 ||
+    [signal.entrySide,signal.breakSide].some(k=>Date.now()-quoteFor(quotes,plan.contract[k].id).last_trade_time>10000))){
+    await persist(plan,{state:'SIGNAL_CANCELLED',message:'Arming or quote freshness changed before submission. No order sent.'});
+    return;
+  }
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
   const ids = Array.isArray(response?.order_ids) ? response.order_ids.map(String) : response?.order_id ? [String(response.order_id)] : [];
   if (ids.length !== 1) { await persist(plan, { state: 'RECONCILE_REQUIRED', message: 'SAHI did not return exactly one entry order ID. No automatic retry will be sent; reconcile SAHI order book.' }); throw new Error('SAHI did not return exactly one entry order ID. Result is uncertain; reconcile the broker order book before retrying.'); }
@@ -183,8 +263,7 @@ async function tryFastReentry(plan, tick = null) {
   const candidate = { ...signal, type: 'ENTRY_ORDER_READY', isReentry: true };
   const key = keyFor(candidate);
   if (key === plan.lastSignalKey) return false;
-  await sendEntry(plan, candidate, quotes);
-  return true;
+  return sendEntry(plan, candidate, quotes);
 }
 
 async function protectFilled(plan, order, existingBracket = {}, confirmedPosition = null) {
@@ -581,7 +660,7 @@ async function pollPlan(plan) {
         const target = snapshot.orders.find(row => String(row.order_id) === String(plan.targetOrderId));
         if (target && isActive(target)) await cancelAndVerify(plan.targetOrderId);
       }
-      await persist(plan, { state: 'POSITION_CLOSED', stopOrderId: null, targetOrderId: null, exitOrderId: null, entryOrderSymbol: null, syncedFromBroker: false, message: 'SAHI reports no open position; any remaining bracket order was cancelled and the shared-engine re-entry scan continues.' });
+      await persist(plan, { state: 'POSITION_CLOSED', lastClosedAtSlot:currentSlot, fastReentryContext:null, stopOrderId: null, targetOrderId: null, exitOrderId: null, entryOrderSymbol: null, syncedFromBroker: false, message: 'SAHI reports no open position; any remaining bracket order was cancelled and the shared-engine re-entry scan continues.' });
       return;
     }
     if (plan.state === 'EXIT_PENDING') {
@@ -722,6 +801,7 @@ function launch(plan) {
       busy = true;
       trailStopOnLiveTick(plan, tick).then(() => tryFastReentry(plan, tick)).catch(error => {
         console.error(`${plan.market} live tick handler failed: ${error.message}`);
+        if (plan.dynamicExpiry && ['ENTRY_SUBMISSION_PENDING','RECONCILE_REQUIRED'].includes(plan.state)) return;
         const safeState = ['POSITION_PROTECTED', 'STOP_MODIFICATION_PENDING'].includes(plan.state) ? plan.state : 'EXECUTION_ERROR';
         persist(plan, { state: safeState, message: `${error.message} Tick-based stop update needs broker reconciliation.` }).catch(() => {});
       }).finally(() => { busy = false; drain(); });
@@ -742,11 +822,18 @@ function launch(plan) {
   };
   const timer = setInterval(run, TICK_MS);
   timer.unref?.();
-  const ids = [plan.contract.CE.id, plan.contract.PE.id];
-  const unsubscribeTicks = liveStreams.subscribeTicks(ids, tick => {
-    queuedTicks.set(String(tick.instrument_id), tick);
-    drain();
-  });
+  let releaseTicks;
+  const bindTicks = pair => {
+    const next = liveStreams.subscribeTicks([pair.CE.id,pair.PE.id], tick => {
+      queuedTicks.set(String(tick.instrument_id), tick);
+      drain();
+    });
+    releaseTicks?.();
+    queuedTicks.clear();
+    releaseTicks=next;
+  };
+  bindTicks(plan.contract);
+  const unsubscribeTicks=()=>releaseTicks?.();
   const unsubscribeOrders = liveStreams.subscribeOrderUpdates(order => {
     const tracked = [plan.entryOrderId, plan.stopOrderId, plan.targetOrderId, plan.exitOrderId].filter(Boolean).map(String);
     if (!tracked.includes(String(order.order_id))) return;
@@ -763,7 +850,7 @@ function launch(plan) {
     }
     run();
   });
-  activeLoops.set(plan.market, { timer, run, plan, unsubscribeTicks, unsubscribeOrders });
+  activeLoops.set(plan.market, { timer, run, plan, bindTicks, unsubscribeTicks, unsubscribeOrders });
   run();
 }
 
@@ -775,6 +862,12 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   const active = activeLoops.get(market);
   if (!active?.plan?.enabled) throw Object.assign(new Error('Start or arm the NIFTY live monitor for the selected contract before syncing SAHI orders.'), { status: 409 });
   const plan = active.plan;
+  if(syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409});
+  syncing.add(plan);
+  try { return await syncPlan(plan,market); } finally {syncing.delete(plan);}
+}
+
+async function syncPlan(plan,market) {
   const now = Date.now();
   const from = Date.parse(`${plan.date}T00:00:00+05:30`);
   const ids = [plan.contract.CE.id, plan.contract.PE.id];
@@ -803,11 +896,29 @@ async function armMarket(input) {
   if (market === 'GOLDM') throw new Error('GOLDM is signal-only. Review live signals and place orders manually in SAHI.');
   const date = mongoStore.todayIST();
   const config = input?.config;
+  const existing=activeLoops.get(market);
+  if(existing){
+    if(existing.plan.date===date)throw Error('A live plan already exists for today. Reconcile and disarm it before replacing it.');
+    clearInterval(existing.timer);
+    existing.unsubscribeTicks();
+    existing.unsubscribeOrders();
+    activeLoops.delete(market);
+  }
   const contract = input?.contract;
   if (!config || String(config.market).toUpperCase() !== market || !contract?.CE?.id || !contract?.PE?.id || !contract?.CE?.symbol || !contract?.PE?.symbol) throw new Error('Select a current paired SAHI option contract and valid strategy inputs before arming.');
   if (String(config.candleSize || '5m') !== '5m') throw new Error('Automatic live execution currently uses the shared 5-minute strategy interval.');
   if (Number(config.tickSizePaise) <= 0 || Number(config.lots) < 1) throw new Error('Valid contract tick size and positive lots are required.');
   const plan = { market, date, enabled: true, config: { ...config }, contract: { CE: { id: Number(contract.CE.id), symbol: String(contract.CE.symbol) }, PE: { id: Number(contract.PE.id), symbol: String(contract.PE.symbol) } }, state: 'ARMED', signalKey: null, lastSignalKey: null, entryOrderId: null, stopOrderId: null, entryOrderSymbol: null, createdAt: Date.now(), message: 'Live plan armed; monitoring the shared strategy.' };
+  plan.dynamicExpiry=null;
+  plan.strikeSelection=null;
+  plan.lastClosedAtSlot=0;
+  if(input.dynamicStrikes===true){
+    if(!contract.expiry || contract.expiry<date || contract.CE.expiry!==contract.expiry || contract.PE.expiry!==contract.expiry ||
+      contract.CE.underlying!=='NIFTY'||contract.PE.underlying!=='NIFTY') throw Error('Choose a valid NIFTY pair and expiry for dynamic selection.');
+    strategyEngine.createSession(config);
+    plan.dynamicExpiry=contract.expiry;
+    plan.message='NIFTY V1 armed. Dynamic strike selection uses live Greeks and the configured V1 levels.';
+  }
   await mongoStore.saveLivePlan(plan);
   launch(plan);
   return { market, date, armed: true, state: plan.state, message: plan.message };
@@ -818,7 +929,8 @@ function resumeArmedPlans() {
   if (!liveArm.status(mongoStore.todayIST()).armed) return;
   mongoStore.activeLivePlans(mongoStore.todayIST()).then(plans => plans.filter(plan => plan.market === 'NIFTY').forEach(launch)).catch(error => console.error(`Could not restore armed live plans: ${error.message}`));
 }
-function status() { return [...activeLoops.values()].map(({ plan }) => ({ market: plan.market, date: plan.date, enabled: plan.enabled, state: plan.state, message: plan.message, updatedAt: plan.updatedAt || null, entryOrderId: plan.entryOrderId || null, stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, nextTargetPaise: plan.nextTargetPaise || null, activeStopPaise: plan.activeStopPaise || null })); }
+function status() { return [...activeLoops.values()].map(({ plan }) => ({ market: plan.market, date: plan.date, enabled: plan.enabled, state: plan.state, message: plan.message, updatedAt: plan.updatedAt || null, entryOrderId: plan.entryOrderId || null, stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, nextTargetPaise: plan.nextTargetPaise || null, activeStopPaise: plan.activeStopPaise || null,
+  dynamicStrikes:Boolean(plan.dynamicExpiry), strikeSelection:plan.strikeSelection, monitoredPair:plan.dynamicExpiry?plan.contract:undefined })); }
 async function disarm() {
   const activePlans = [...activeLoops.values()].map(({ plan }) => plan);
   for (const { timer, unsubscribeTicks, unsubscribeOrders } of activeLoops.values()) {

@@ -192,12 +192,14 @@ app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
   }
 });
 app.get('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.status(mongoStore.todayIST())));
-app.get('/api/live/status', appAuth.requireOwnerSession, (_req, res) => res.json({ arm: liveArm.status(mongoStore.todayIST()), plans: liveExecution.status(), orderWriteApiEnabled: sahiOrders.status().writeEnabled }));
+app.get('/api/live/status', appAuth.requireOwnerSession, (_req, res) => res.json({ supportsNiftyV1Strikes:true, arm: liveArm.status(mongoStore.todayIST()), plans: liveExecution.status(), orderWriteApiEnabled: sahiOrders.status().writeEnabled }));
 app.post('/api/live/sync', appAuth.requireOwnerSession, async (req, res) => {
   try { res.json(await liveExecution.syncBrokerOrders(req.body?.market || 'NIFTY')); }
   catch (error) { res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_SYNC_FAILED', ...(error.details ? { details: error.details } : {}) }); }
 });
 app.post('/api/live/arm', appAuth.requireOwnerSession, async (req, res) => {
+  if(liveExecution.status().some(p=>p.date===mongoStore.todayIST() && p.market===req.body?.plan?.market))
+    return res.status(409).json({error:'A plan is already active for this market. Check the live monitor.'});
   try {
     if (!sahiOrders.status().writeEnabled) return res.status(503).json({ error: 'Configure the SAHI order credentials and LIVE_ORDER_ARM_KEY in the backend environment before arming.' });
     const armed = liveArm.arm(mongoStore.todayIST(), req.body?.key);
