@@ -109,6 +109,9 @@ function runBacktest(request) {
     date: replayDate,
     candleSize,
     data: { source: request.source || 'uploaded', pairedCompletedCandles: pairs.length, unmatchedCe: ce.length - pairs.length, unmatchedPe: pe.length - pairs.length },
+    ...(request.exitShadow?.enabled === true && !request.includeRuntime ? {
+      exitShadow: require('./exitShadow').compare(pairs, session, request.exitShadow, candleSizeMs, liveMonitoring)
+    } : {}),
     events: session.events,
     trades: session.trades,
     equityCurve,
