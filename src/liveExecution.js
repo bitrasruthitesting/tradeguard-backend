@@ -186,9 +186,19 @@ async function tryFastReentry(plan, tick = null) {
   return true;
 }
 
-async function protectFilled(plan, order, existingBracket = {}) {
-  const filledQty = Number(order.filled_qty ?? order.filled_quantity ?? order.qty ?? order.quantity ?? 0);
-  const avgPaise = Number(order.average_price ?? order.avg_price ?? order.price ?? plan.triggerPaise);
+async function protectFilled(plan, order, existingBracket = {}, confirmedPosition = null) {
+  if (!confirmedPosition) {
+    const positionRows = extractPositions(await sahiOrders.positions());
+    if (!positionRows) throw new Error('SAHI position response could not be read; no protective sell order was sent.');
+    confirmedPosition = positionFor(positionRows, plan.entryOrderSymbol);
+  }
+  const brokerQty = Math.abs(Number(confirmedPosition?.qty ?? confirmedPosition?.net_qty ?? confirmedPosition?.quantity ?? 0));
+  if (!Number.isSafeInteger(brokerQty) || brokerQty < 1) {
+    await persist(plan, { state: 'WAITING_FOR_POSITION_CONFIRMATION', message: `SAHI fill was reported for ${plan.entryOrderSymbol}, but SAHI positions do not yet show a positive open quantity. No sell stop or target was sent; the app will check again before protecting the confirmed position.` });
+    return false;
+  }
+  const filledQty = brokerQty;
+  const avgPaise = Number(confirmedPosition.net_avg_price ?? confirmedPosition.average_price ?? confirmedPosition.avg_price ?? confirmedPosition.avgPricePaise ?? order.average_price ?? order.avg_price ?? order.price ?? plan.triggerPaise);
   const effectiveTargetsPaise = effectiveTargetsFor(plan, avgPaise);
   const finalTargetPaise = effectiveTargetsPaise.at(-1) || null;
   const entryHistory = plan.entryHistory || plan.latestStrategyHistory || { CE: [], PE: [] };
@@ -346,7 +356,7 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, for
   plan.trailDistancePaise = candleTrailDistance(trailRows, plan.config.tickSizePaise, effectiveTargetsFor(plan, fillPricePaise));
   await persist(plan, { state: 'BROKER_POSITION_SYNC', message: `SAHI reports an existing ${side} position (${quantity} units). Reading its active stop/target and syncing protection to the strategy.` });
   try {
-    await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: candidateStops[0] || null, target: candidateTargets[0] || null, imported: true });
+    await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: candidateStops[0] || null, target: candidateTargets[0] || null, imported: true }, position);
   } catch (error) {
     if (!['PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED'].includes(plan.state)) {
       await persist(plan, { state: 'PROTECTION_FAILED', message: `SAHI position sync could not confirm protective coverage: ${error.message}. Check the open position and active stop in SAHI immediately.` });
@@ -502,7 +512,7 @@ async function pollPlan(plan) {
     const partialFill = Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0);
     if (order && partialFill > 0) {
       if (isActive(order)) await cancelAndVerify(plan.entryOrderId);
-      await protectFilled(plan, order);
+      await protectFilled(plan, order, {}, positionFor(snapshot.positions, plan.entryOrderSymbol));
       return;
     }
     if ((cancellation || quoteInvalidated || entryLegAtOrBelowLow) && order && isActive(order)) {
@@ -517,7 +527,7 @@ async function pollPlan(plan) {
     }
     if (order && (isFilled(order) || partialFill > 0)) {
       if (partialFill > 0 && isActive(order)) await cancelAndVerify(plan.entryOrderId);
-      await protectFilled(plan, order); return;
+      await protectFilled(plan, order, {}, positionFor(snapshot.positions, plan.entryOrderSymbol)); return;
     }
     if (order && !isActive(order)) { await persist(plan, { state: 'ENTRY_ORDER_CLOSED', entryOrderId: null, message: `SAHI entry order is ${normStatus(order)}; scanning for a fresh shared-engine signal.` }); return; }
     if (!order) throw new Error('Submitted entry order is missing from SAHI order book; automatic retries are disabled until reconciliation.');
@@ -822,8 +832,12 @@ async function disarm() {
       const filled = Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0);
       if (order && (isFilled(order) || filled > 0)) {
         if (isActive(order)) await cancelAndVerify(String(order.order_id));
-        await protectFilled(plan, order);
-        await persist(plan, { enabled: false, state: 'DISARMED_POSITION_PROTECTED', message: 'Disarmed as the entry filled; a protective SAHI stop was submitted and left active.' });
+        const protectedPosition = await protectFilled(plan, order, {}, positionFor(snapshot.positions, plan.entryOrderSymbol || order.symbol));
+        if (protectedPosition === false) {
+          await persist(plan, { enabled: false, state: 'DISARMED_RECONCILE', message: 'Entry fill was reported, but SAHI has not confirmed the open position quantity. No protective sell was sent; inspect the position and add/confirm protection in SAHI.' });
+        } else {
+          await persist(plan, { enabled: false, state: 'DISARMED_POSITION_PROTECTED', message: 'Disarmed as the entry filled; a protective SAHI stop and target were reconciled and left active.' });
+        }
       } else {
         if (order) await cancelAndVerify(String(order.order_id));
         await persist(plan, { enabled: false, state: order ? 'DISARMED' : 'DISARMED_RECONCILE', entryOrderId: null, message: order ? 'Disarmed; pending entry cancellation submitted. Existing protective stops are left active.' : 'Disarmed, but the entry submission outcome could not be matched in SAHI. Reconcile the order book now.' });
