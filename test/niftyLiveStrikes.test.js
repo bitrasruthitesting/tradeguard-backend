@@ -120,3 +120,19 @@ test('live history and sync recognize the same order book shapes',()=>{
   assert.equal(extractOrders({data:{}}),null);
   assert.deepEqual(extractOrders({orders:[]}),[]);
 });
+test('resume trailing only for the exact broker-confirmed bracket',()=>{
+  const {confirmedBracket}=require('../src/liveExecution');
+  const symbol='NIFTY05JAN27C25400';
+  const plan={entryOrderSymbol:symbol,filledQty:65,stopOrderId:'s',targetOrderId:'t',activeStopPaise:9345,fillPricePaise:22000,effectiveTargetsPaise:[24000,39000],config:{tickSizePaise:5}};
+  const sell={symbol,product:'I',txn_type:'S',qty:65,filled_qty:0,status:'Open'};
+  const stop={...sell,order_id:'s',order_type:'SL-LMT',trigger_price:9345};
+  const target={...sell,order_id:'t',order_type:'LMT',price:39000};
+  const market={...sell,order_id:'m',order_type:'MKT'};
+  const check=(orders,net_qty=65)=>confirmedBracket(plan,{orders,positions:[{symbol,product:'I',net_qty}]});
+  assert.equal(check([stop,market,{...market,order_id:'m2'}]),false);
+  assert.equal(check([stop]),false);
+  assert.equal(check([stop,target,market]),false);
+  assert.equal(check([stop,target],0),false);
+  assert.equal(check([stop,{...target,price:26795}]),false);
+  assert.equal(check([stop,target]),true);
+});
