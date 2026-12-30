@@ -283,7 +283,14 @@ addEvent(session, ts, 'REENTRY_LEVEL_RESET', `${setup.entrySide} closed below Hi
 return session;
 }
 }
-if (setup.waitingForHighRetest && !setup.highRetestObserved) {
+if (setup.waitingForHighRetest && setup.highRetestObserved) {
+const entryHigh = session.levels[setup.entrySide].highPaise;
+setup.triggerPaise = entryHigh;
+setup.limitPaise = riskManager.ceilTick(entryHigh + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
+if (entryBar.high < entryHigh) return session;
+setup.waitingForHighRetest = false;
+addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} reclaimed its configured High while ${setup.breakSide} remains below Low. A new ₹0.50 stop-limit trigger is ready at High.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: 'Fresh High reclaim after close below High' });
+} else if (setup.waitingForHighRetest && !setup.highRetestObserved) {
 const entryHigh = session.levels[setup.entrySide].highPaise;
 if (entryBar.close < entryHigh) {
 setup.highRetestObserved = true;
@@ -374,7 +381,7 @@ const offset = session.market === 'GOLDM' ? DEFAULTS.goldmAlreadyAboveHighOffset
 const strongGreen = isStrongGreen(bars[entrySide]);
 const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
 const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
-const continuationConfirmed = !isReentry || strongGreen;
+const continuationConfirmed = !isReentry || (strongGreen && (!isLateReentry || volumeExpansion));
 const nextReentryLevel = alreadyAboveHigh ? reentryLevelForCandle(entryLevels, bars[entrySide]) : entryLevels.highPaise;
 const waitForHighRetest = isReentry && alreadyAboveHigh && (!continuationConfirmed || !nextReentryLevel);
 const rawTrigger = isReentry ? (alreadyAboveHigh && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
@@ -409,7 +416,8 @@ module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, 
 
 function targetTrailStop(stop, entry, targets, hits, pct, tick) {
   if (!hits || hits > targets.length) return stop;
-  const percent = Math.max(0, Math.min(100, Number(pct ?? DEFAULTS.firstTargetProtectPct)));
+  const rawPct = pct === '' || pct == null ? DEFAULTS.firstTargetProtectPct : Number(pct);
+  const percent = Math.max(0, Math.min(100, Number.isFinite(rawPct) ? rawPct : DEFAULTS.firstTargetProtectPct));
   const level = hits === 1 ? Math.round(entry + (targets[0] - entry) * percent / 100) : targets[hits - 2];
   return Math.max(stop, riskManager.floorTick(level, tick));
 }

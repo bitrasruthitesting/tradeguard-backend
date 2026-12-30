@@ -405,6 +405,12 @@ async function selectLiveEntry(plan, source) {
       return true;
     }
     const loop = activeLoops.get(plan.market);
+    const previousState = {
+      contract: plan.contract,
+      fastReentryContext: plan.fastReentryContext,
+      latestStrategyHistory: plan.latestStrategyHistory,
+      strikeSelection: plan.strikeSelection,
+    };
     loop.bindTicks(pair);
     plan.contract = pair;
     plan.fastReentryContext = null;
@@ -419,7 +425,12 @@ async function selectLiveEntry(plan, source) {
       greeks: current.leg.greeks,
       at: now,
     };
-    await submitEntry(plan, signal, quotes);
+    const submitted = await submitEntry(plan, signal, quotes);
+    if (!submitted) {
+      loop.bindTicks(previousState.contract);
+      Object.assign(plan, previousState);
+      return false;
+    }
     return true;
   }
   if (canRoute(plan, source))
@@ -437,12 +448,6 @@ async function selectLiveEntry(plan, source) {
 }
 
 async function sendEntry(plan, signal, quotes) {
-  if (!plan.dynamicExpiry) {
-    await submitEntry(plan, signal, quotes);
-    return true;
-  }
-  if (syncing.has(plan) || Date.now() < (selecting.get(plan) || 0))
-    return false;
   if (!canRoute(plan, signal)) {
     const reason =
       plan.entryOrderId ||
@@ -457,6 +462,11 @@ async function sendEntry(plan, signal, quotes) {
       recordCheck(plan, "Entry paused", reason);
     return false;
   }
+  if (!plan.dynamicExpiry) {
+    return submitEntry(plan, signal, quotes);
+  }
+  if (syncing.has(plan) || Date.now() < (selecting.get(plan) || 0))
+    return false;
   selecting.set(plan, Infinity);
   try {
     return await selectLiveEntry(plan, signal);
@@ -493,6 +503,11 @@ async function submitEntry(plan, signal, quotes) {
         Math.ceil((ltp + continuationOffsetPaise) / tickPaise) * tickPaise;
       adjustedForLiveMove = true;
     }
+  }
+  if (signal.isReentry && ltp >= triggerPaise) {
+    const message = `Re-entry rung already crossed (LTP ₹${paiseToRupees(ltp).toFixed(2)} >= trigger ₹${paiseToRupees(triggerPaise).toFixed(2)}). Skipping below-market SL-LMT and waiting for the next configured rung or retest.`;
+    recordCheck(plan, "Entry deferred", message);
+    return false;
   }
   const pricesInRupees = buyTriggerLimitPrices(
     paiseToRupees(triggerPaise),
@@ -544,7 +559,8 @@ async function submitEntry(plan, signal, quotes) {
   if (
     (plan.dynamicExpiry || signal.intrabarFirst) &&
     (!canRoute(plan, signal) ||
-      (plan.dynamicExpiry && Date.now() - plan.strikeSelection.at > 3000) ||
+      (plan.dynamicExpiry &&
+        Date.now() - Number(plan.strikeSelection?.at || 0) > 3000) ||
       [signal.entrySide, signal.breakSide].some((k) => {
         const stamp = quoteFor(quotes, plan.contract[k].id)?.last_trade_time;
         return (
@@ -560,7 +576,7 @@ async function submitEntry(plan, signal, quotes) {
       "Arm or quote freshness changed before submission. No order sent. Rechecking V1 eligibility with fresh data.";
     await persist(plan, { ...previous, state: "MONITORING", message });
     recordCheck(plan, "Entry deferred", message);
-    return;
+    return false;
   }
   const response = await sahiOrders.placeOrder({
     exchange_segment: plan.market === "NIFTY" ? "NFO" : "MCX",
@@ -604,6 +620,7 @@ async function submitEntry(plan, signal, quotes) {
     lastEventTimestamp: signal.timestamp,
     message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.`,
   });
+  return true;
 }
 
 function partialCandle(response, quote, timestamp, id) {
@@ -622,7 +639,7 @@ function partialCandle(response, quote, timestamp, id) {
   const ltp = quoteLtpPaise(quote);
   if (
     ltp > 0 &&
-    quote.last_trade_time >= timestamp &&
+    quote?.last_trade_time >= timestamp &&
     quote.last_trade_time < timestamp + 300000
   ) {
     candle.high = Math.max(candle.high, ltp);
@@ -704,13 +721,22 @@ async function tryFastReentry(plan, tick = null) {
     return false;
   if (
     plan.entryOrderId ||
+    plan.stopOrderId ||
+    plan.targetOrderId ||
+    plan.exitOrderId ||
+    plan.pendingMarketExitIds?.length ||
     [
       "ENTRY_SUBMISSION_PENDING",
       "ENTRY_ORDER_PENDING",
+      "WAITING_FOR_POSITION_CONFIRMATION",
+      "BROKER_POSITION_SYNC",
       "PROTECTION_SUBMISSION_PENDING",
       "PROTECTION_FAILED",
+      "STOP_MODIFICATION_PENDING",
       "POSITION_PROTECTED",
+      "EXIT_SUBMISSION_PENDING",
       "EXIT_PENDING",
+      "BRACKET_FILL_RECONCILING",
       "RECONCILE_REQUIRED",
       "TARGET_RECONCILE_REQUIRED",
       "BROKER_RECONCILIATION_REQUIRED",
@@ -761,33 +787,32 @@ async function tryFastReentry(plan, tick = null) {
   const breakLowPaise = Number(
     plan.config.legs?.[signal.breakSide]?.lowPaise ?? plan.config.lowPaise,
   );
-  if (breakLtp > 0 && breakLtp >= breakLowPaise + 200) return false;
+  const recoveryPaise = Number(
+    plan.config.oppositeRecoveryPaise ??
+      strategyEngine.DEFAULTS.oppositeRecoveryPaise,
+  );
+  const now = Date.now();
+  const fresh = [signal.entrySide, signal.breakSide].every((side) => {
+    const stamp = quoteFor(quotes, plan.contract[side].id)?.last_trade_time;
+    return Number.isSafeInteger(stamp) && stamp <= now && now - stamp <= 10000;
+  });
+  if (!fresh || !(breakLtp > 0) || breakLtp >= breakLowPaise + recoveryPaise)
+    return false;
   const entrySide = signal.entrySide;
   const entryQuote = quoteFor(quotes, plan.contract[entrySide].id);
+  const entryLtp = quoteLtpPaise(entryQuote);
+  if (!Number.isSafeInteger(entryLtp) || entryLtp <= 0) return false;
+  if (signal.isReentry && entryLtp >= Number(signal.triggerPaise)) return false;
   if (
-    !Number.isSafeInteger(quoteLtpPaise(entryQuote)) ||
-    quoteLtpPaise(entryQuote) <= 0
+    signal.type === "REENTRY_SIGNAL" &&
+    breakLtp >=
+      breakLowPaise - context.runtime.session.minimumBreakBelowLowPaise
   )
     return false;
-  if (signal.type === "REENTRY_SIGNAL") {
-    const now = Date.now();
-    const fresh = [signal.entrySide, signal.breakSide].every((side) => {
-      const stamp = quoteFor(quotes, plan.contract[side].id)?.last_trade_time;
-      return (
-        Number.isSafeInteger(stamp) && stamp <= now && now - stamp <= 10000
-      );
-    });
-    if (
-      !fresh ||
-      !(breakLtp > 0) ||
-      breakLtp >=
-        breakLowPaise - context.runtime.session.minimumBreakBelowLowPaise
-    )
-      return false;
-  }
   const candidate = signal;
   const key = keyFor(candidate);
   if (key === plan.lastSignalKey) return false;
+  if (!canRoute(plan, candidate)) return false;
   return sendEntry(plan, candidate, quotes);
 }
 
@@ -1068,7 +1093,7 @@ async function protectFilled(
 // Market exits are not protective brackets. Unknown statuses fail closed.
 function pendingMarketExits(plan, snapshot) {
   const symbols = new Set(
-    [plan.contract.CE.symbol, plan.contract.PE.symbol, plan.entryOrderSymbol]
+    [plan.contract?.CE?.symbol, plan.contract?.PE?.symbol, plan.entryOrderSymbol]
       .filter(Boolean)
       .map((s) => String(s).toUpperCase()),
   );
@@ -1416,6 +1441,12 @@ function effectiveTargetsFor(
 
 async function trailStopOnLiveTick(plan, tick) {
   if (
+    plan.enabled === false ||
+    (plan.date &&
+      (!liveArm.status(plan.date).armed || !sahiOrders.status().writeEnabled))
+  )
+    return;
+  if (
     plan.state !== "POSITION_PROTECTED" ||
     String(tick.instrument_id) !== String(plan.contract[plan.entrySide]?.id)
   )
@@ -1463,11 +1494,13 @@ async function trailStopOnLiveTick(plan, tick) {
     const confirmedStop = confirmedOrders?.find(
       (item) => String(item.order_id) === String(plan.stopOrderId),
     );
+    const confirmedTriggerPaise = Number(
+      confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
+    );
     if (
       !confirmedStop ||
       !isActive(confirmedStop) ||
-      Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) !==
-        prices.trigger
+      confirmedTriggerPaise < prices.trigger
     )
       throw new Error("SAHI did not confirm the tick-trailed protective stop.");
     await persist(plan, {
@@ -1475,10 +1508,10 @@ async function trailStopOnLiveTick(plan, tick) {
       pendingStopPaise: null,
       targetHits,
       highWatermarkPaise,
-      activeStopPaise: prices.trigger,
+      activeStopPaise: confirmedTriggerPaise,
       lastStopModifyAt: Date.now(),
       nextTargetPaise: targets[targetHits] || targets.at(-1) || null,
-      message: `Live tick trail: high ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}, stop ₹${paiseToRupees(prices.trigger).toFixed(2)}; final target remains ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.`,
+      message: `Live tick trail: high ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}, stop ₹${paiseToRupees(confirmedTriggerPaise).toFixed(2)}; final target remains ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.`,
     });
     return;
   }
@@ -1846,7 +1879,11 @@ async function pollPlan(plan, check) {
     const breakLow = Number(
       plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise,
     );
-    const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow;
+    const recoveryPaise = Number(
+      plan.config.oppositeRecoveryPaise ??
+        strategyEngine.DEFAULTS.oppositeRecoveryPaise,
+    );
+    const quoteInvalidated = breakLtp > 0 && breakLtp >= breakLow + recoveryPaise;
     const entryQuote = quoteFor(quotes, plan.contract[plan.entrySide].id);
     const entryLtp = quoteLtpPaise(entryQuote);
     const entryLow = Number(
@@ -1886,7 +1923,7 @@ async function pollPlan(plan, check) {
         : reentryCutoff
           ? "Unfilled NIFTY re-entry was cancelled at the 3:15 pm IST cutoff."
           : quoteInvalidated
-            ? "Break leg reclaimed its configured Low; pending SAHI entry cancellation submitted immediately."
+            ? `Break leg recovered to Low + ₹${paiseToRupees(recoveryPaise).toFixed(2)}; pending SAHI entry cancellation submitted immediately.`
             : `${cancellation.type}: pending SAHI entry cancellation submitted.`;
       await persist(plan, {
         state: reentryCutoff ? "REENTRY_CUTOFF" : "SIGNAL_CANCELLED",
@@ -1955,6 +1992,16 @@ async function pollPlan(plan, check) {
         state: "RECONCILE_REQUIRED",
         message:
           "A stop update was pending without a valid requested trigger. Check SAHI and reconcile the protective stop before continuing.",
+      });
+      return;
+    }
+    const pendingEntryLtp = plan.entrySide
+      ? quoteLtpPaise(quoteFor(quotes, plan.contract[plan.entrySide].id))
+      : 0;
+    if (pendingEntryLtp > 0 && requestedTriggerPaise >= pendingEntryLtp) {
+      await persist(plan, {
+        state: "STOP_MODIFICATION_PENDING",
+        message: `Pending stop update (₹${paiseToRupees(requestedTriggerPaise).toFixed(2)}) paused because live LTP (₹${paiseToRupees(pendingEntryLtp).toFixed(2)}) is at or below the requested trigger. Existing broker stop remains active at ₹${paiseToRupees(brokerTriggerPaise).toFixed(2)}.`,
       });
       return;
     }
@@ -2051,6 +2098,17 @@ async function pollPlan(plan, check) {
         targetOrderId: null,
         exitOrderId: null,
         entryOrderSymbol: null,
+        entrySide: null,
+        breakSide: null,
+        filledQty: null,
+        fillPricePaise: null,
+        activeStopPaise: null,
+        effectiveTargetsPaise: null,
+        highWatermarkPaise: null,
+        targetHits: 0,
+        nextTargetPaise: null,
+        pendingStopPaise: null,
+        entryIsReentry: false,
         syncedFromBroker: false,
         message:
           "SAHI reports no open position; any remaining bracket order was cancelled and the shared-engine re-entry scan continues.",
@@ -2243,7 +2301,11 @@ async function pollPlan(plan, check) {
     const lowPaise = Number(
       plan.config.legs?.[plan.breakSide]?.lowPaise ?? plan.config.lowPaise,
     );
-    if (breakLegLtp >= lowPaise) {
+    const recoveryPaise = Number(
+      plan.config.oppositeRecoveryPaise ??
+        strategyEngine.DEFAULTS.oppositeRecoveryPaise,
+    );
+    if (breakLegLtp >= lowPaise + recoveryPaise) {
       await closePosition(
         plan,
         currentPosition,
@@ -2309,34 +2371,56 @@ async function pollPlan(plan, check) {
     const trail = trailEvents.at(-1);
     if (trail && plan.stopOrderId) {
       const prices = stopPrices(trail.stopPaise, plan.config.tickSizePaise);
-      await persist(plan, {
-        state: "STOP_MODIFICATION_PENDING",
-        pendingStopPaise: prices.trigger,
-        message: `Modifying the SAHI protective stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
-      });
-      await sahiOrders.modifyOrder(plan.stopOrderId, {
-        order_type: "SL-LMT",
-        price: prices.limit,
-        trigger_price: prices.trigger,
-      });
-      const confirmedOrders = extractOrders(await sahiOrders.orders());
-      const confirmedStop = confirmedOrders?.find(
-        (row) => String(row.order_id) === String(plan.stopOrderId),
-      );
-      if (
-        !confirmedStop ||
-        !isActive(confirmedStop) ||
-        Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) !==
-          prices.trigger
-      )
-        throw new Error("SAHI did not confirm the trailed protective stop.");
-      await persist(plan, {
-        state: "POSITION_PROTECTED",
-        pendingStopPaise: null,
-        activeStopPaise: prices.trigger,
-        message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
-      });
-      return;
+      if (!(entryLtp > 0 && prices.trigger >= entryLtp)) {
+        const targets = Array.isArray(plan.effectiveTargetsPaise)
+          ? plan.effectiveTargetsPaise
+          : effectiveTargetsFor(plan);
+        const milestones = targets.slice(0, -1);
+        const highWatermarkPaise = Math.max(
+          Number(plan.highWatermarkPaise || plan.fillPricePaise || 0),
+          entryLtp > 0 ? entryLtp : 0,
+        );
+        const targetHits = Math.max(
+          Number(plan.targetHits || 0),
+          milestones.filter((value) => highWatermarkPaise >= value).length,
+        );
+        await persist(plan, {
+          state: "STOP_MODIFICATION_PENDING",
+          pendingStopPaise: prices.trigger,
+          targetHits,
+          highWatermarkPaise,
+          message: `Modifying the SAHI protective stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
+        });
+        await sahiOrders.modifyOrder(plan.stopOrderId, {
+          order_type: "SL-LMT",
+          price: prices.limit,
+          trigger_price: prices.trigger,
+        });
+        const confirmedOrders = extractOrders(await sahiOrders.orders());
+        const confirmedStop = confirmedOrders?.find(
+          (row) => String(row.order_id) === String(plan.stopOrderId),
+        );
+        const confirmedTriggerPaise = Number(
+          confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
+        );
+        if (
+          !confirmedStop ||
+          !isActive(confirmedStop) ||
+          confirmedTriggerPaise < prices.trigger
+        )
+          throw new Error("SAHI did not confirm the trailed protective stop.");
+        await persist(plan, {
+          state: "POSITION_PROTECTED",
+          pendingStopPaise: null,
+          targetHits,
+          highWatermarkPaise,
+          activeStopPaise: confirmedTriggerPaise,
+          lastStopModifyAt: Date.now(),
+          nextTargetPaise: targets[targetHits] || targets.at(-1) || null,
+          message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(confirmedTriggerPaise).toFixed(2)}.`,
+        });
+        return;
+      }
     }
     await persist(plan, {
       state: "POSITION_PROTECTED",
@@ -2384,12 +2468,18 @@ async function pollPlan(plan, check) {
       plan.config.legs?.[recentSignal.breakSide]?.lowPaise ??
         plan.config.lowPaise,
     );
-    if (plan.state === "WAITING_FOR_ENTRY_RETEST" && breakLtp >= breakLow) {
+    const recoveryPaise = Number(
+      plan.config.oppositeRecoveryPaise ??
+        strategyEngine.DEFAULTS.oppositeRecoveryPaise,
+    );
+    if (
+      plan.state === "WAITING_FOR_ENTRY_RETEST" &&
+      breakLtp >= breakLow + recoveryPaise
+    ) {
       await persist(plan, {
         state: "SIGNAL_CANCELLED",
         signalKey: null,
-        message:
-          "Break leg reclaimed its configured Low while awaiting entry retest; setup cancelled.",
+        message: `Break leg recovered to Low + ₹${paiseToRupees(recoveryPaise).toFixed(2)} while awaiting entry retest; setup cancelled.`,
       });
       return;
     }
@@ -2406,7 +2496,9 @@ async function pollPlan(plan, check) {
     );
     const unrelatedPending = snapshot.orders.filter(
       (item) =>
-        symbols.has(String(item.symbol || "").toUpperCase()) && isActive(item),
+        symbols.has(
+          String(item.symbol || item.trading_symbol || "").toUpperCase(),
+        ) && isActive(item),
     );
     if (unrelatedOpen.length || unrelatedPending.length) {
       await persist(plan, {
@@ -2414,6 +2506,20 @@ async function pollPlan(plan, check) {
         message:
           "SAHI already shows an open position or active order for this option pair. No duplicate entry was submitted; reconcile the broker state first.",
       });
+      return;
+    }
+    const recentEntryLtp = quoteLtpPaise(
+      quoteFor(quotes, plan.contract[recentSignal.entrySide].id),
+    );
+    if (
+      recentSignal.isReentry &&
+      recentEntryLtp >= Number(recentSignal.triggerPaise)
+    ) {
+      recordCheck(
+        plan,
+        "Entry deferred",
+        `Re-entry rung already crossed (LTP ₹${paiseToRupees(recentEntryLtp).toFixed(2)} >= trigger ₹${paiseToRupees(recentSignal.triggerPaise).toFixed(2)}); skipping below-market SL-LMT.`,
+      );
       return;
     }
     const quotesNow = quotes;
@@ -2476,8 +2582,13 @@ function launch(plan) {
       queuedTicks.delete(instrumentId);
       lastWasPoll = false;
       busy = true;
-      trailStopOnLiveTick(plan, tick)
+      const tickAllowed =
+        plan.enabled &&
+        liveArm.status(plan.date).armed &&
+        sahiOrders.status().writeEnabled;
+      (tickAllowed ? trailStopOnLiveTick(plan, tick) : Promise.resolve())
         .then(async () => {
+          if (!tickAllowed) return;
           if (!(await tryFirstEntry(plan, tick)))
             await tryFastReentry(plan, tick);
         })
@@ -3174,6 +3285,8 @@ module.exports.reentryCheck = reentryCheck;
 if (process.env.NODE_TEST_CONTEXT)
   Object.assign(module.exports, {
     submitEntry,
+    sendEntry,
+    tryFastReentry,
     intrabarReentryReady,
     partialCandle,
     syncPlan,

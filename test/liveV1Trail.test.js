@@ -160,12 +160,103 @@ test('missing current candles use continuous per-contract ticks without inventin
 });
 test('manual sync reads the tracked entry without overwriting executor state',async t=>{
   const {syncPlan}=require('../src/liveExecution');
-  const plan=Object.freeze({market:'NIFTY',entryOrderId:'123',state:'ENTRY_ORDER_PENDING'});
-  const book=[{order_id:'123',status:'Open',filled_qty:0,qty:65}];
+  const plan={market:'NIFTY',entryOrderId:'123',entryOrderSymbol:'NIFTY05JAN27C25400',
+    contract:{CE:{symbol:'NIFTY05JAN27C25400'},PE:{symbol:'NIFTY05JAN27P25400'}},state:'ENTRY_ORDER_PENDING'};
+  const book=[{order_id:'123',symbol:'NIFTY05JAN27C25400',txn_type:'B',status:'Open',filled_qty:0,qty:65}];
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  t.mock.method(orders,'positions',async()=>({positions:[]}));
   t.mock.method(orders,'orders',async()=>({orders:book}));
   const result=await syncPlan(plan,'NIFTY');
   assert.equal(result.state,'ENTRY_ORDER_PENDING');
-  assert.match(result.message,/OPEN .*0\/65 filled/);
+  assert.match(result.message,/OPEN; zero fill confirmed/);
   book.length=0;
-  await assert.rejects(syncPlan(plan,'NIFTY'),{code:'SAHI_TRACKED_ENTRY_MISSING'});
+  await assert.rejects(syncPlan(plan,'NIFTY'),{code:'SAHI_RECONCILIATION_REQUIRED'});
+});
+
+test('REENTRY_LEVEL_RESET waits for High reclaim and late re-entry checks volume',()=>{
+  const engine=require('../src/strategyEngine');
+  const session=engine.createSession({market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,
+    highPaise:18293,lowPaise:12542,targetsPaise:[21100,24000,26900,29700,32600,36000],
+    estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0});
+  session.reentryEligible=true;
+  const start=Date.parse('2026-12-30T10:00:00+05:30');
+  const history={CE:[
+    {timestamp:start-900000,open:13000,high:13200,low:12900,close:13100,volume:100},
+    {timestamp:start-600000,open:13100,high:13300,low:13000,close:13200,volume:100},
+    {timestamp:start-300000,open:13200,high:13400,low:13100,close:13300,volume:100}
+  ],PE:[
+    {timestamp:start-900000,open:19000,high:19200,low:18900,close:19100,volume:100},
+    {timestamp:start-600000,open:19100,high:19300,low:19000,close:19200,volume:100},
+    {timestamp:start-300000,open:19200,high:19400,low:19100,close:19300,volume:100}
+  ]};
+  // Late re-entry above T1 without volume expansion must wait for High retest.
+  engine.advance(session,{
+    CE:[start,11000,11400,10600,10860,100],
+    PE:[start,21200,22000,21100,21900,100]
+  },{history});
+  assert.equal(session.pending.waitingForHighRetest,true);
+  // Reset scenario: target-level pending closes below High, then reclaims High.
+  session.pending={timestamp:start,breakSide:'CE',entrySide:'PE',triggerPaise:21100,limitPaise:21150,
+    entryReferencePaise:20900,isReentry:true,waitingForHighRetest:false,highRetestObserved:false,history};
+  engine.advance(session,{
+    CE:[start+300000,11000,11400,10600,10860,100],
+    PE:[start+300000,18500,18600,17800,18000,100]
+  },{history});
+  assert.equal(session.events.at(-1).type,'REENTRY_LEVEL_RESET');
+  assert.equal(session.pending.triggerPaise,18293);
+  assert.equal(session.pending.waitingForHighRetest,true);
+  assert.equal(session.pending.highRetestObserved,true);
+  // Next bar stays below High: must remain waiting at High.
+  engine.advance(session,{
+    CE:[start+600000,11000,11400,10600,10860,100],
+    PE:[start+600000,17900,18200,17800,18100,100]
+  },{history});
+  assert.equal(session.pending.triggerPaise,18293);
+  // Next bar reclaims High: must trigger at High (not jump to T1).
+  engine.advance(session,{
+    CE:[start+900000,11000,11400,10600,10860,100],
+    PE:[start+900000,18100,18500,18050,18200,100]
+  },{history});
+  const ready=session.events.find(e=>e.type==='ENTRY_ORDER_READY');
+  assert.ok(ready);
+  assert.equal(ready.triggerPaise,18293);
+});
+
+test('re-entry defers when LTP already crossed trigger and fixed sendEntry enforces canRoute',async t=>{
+  const {submitEntry,sendEntry}=require('../src/liveExecution');
+  const arm=require('../src/liveArm');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  t.mock.method(arm,'status',()=>({armed:false}));
+  const broker=t.mock.method(orders,'placeOrder',async()=>({order_id:'1'}));
+  const plan={enabled:true,market:'NIFTY',date:'2026-12-30',dynamicExpiry:null,
+    contract:{CE:{id:1,symbol:'CE'},PE:{id:2,symbol:'PE'}},config:{tickSizePaise:5,highPaise:18293},
+    state:'MONITORING',lastSignalKey:null};
+  const signal={timestamp:1,type:'ENTRY_ORDER_READY',entrySide:'PE',breakSide:'CE',
+    isReentry:true,quantity:65,triggerPaise:21100,stopPaise:12500};
+  const crossedQuotes={data:{2:{last_trade_price:21200},1:{last_trade_price:10860}}};
+  assert.equal(await submitEntry(plan,signal,crossedQuotes),false);
+  assert.equal(broker.mock.callCount(),0);
+  const okQuotes={data:{2:{last_trade_price:20735},1:{last_trade_price:10860}}};
+  assert.equal(await sendEntry(plan,signal,okQuotes),false);
+  assert.equal(broker.mock.callCount(),0);
+});
+
+test('sellStopLimitPrice floors penny triggers and trail accepts higher broker confirmation',async t=>{
+  const {sellStopLimitPrice}=require('../src/liveOrderPricing');
+  assert.equal(sellStopLimitPrice({price:0.45},0.05),0.4);
+  assert.equal(sellStopLimitPrice({price:0.05},0.05),0.05);
+  assert.equal(sellStopLimitPrice({price:100},0.05),99.5);
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  t.mock.method(orders,'modifyOrder',async()=>{});
+  t.mock.method(orders,'orders',async()=>({orders:[{order_id:'stop',status:'Open',trigger_price:10510}]}));
+  const plan={enabled:true,state:'POSITION_PROTECTED',market:'NIFTY',contract:{CE:{id:123}},entrySide:'CE',
+    stopOrderId:'stop',activeStopPaise:9000,fillPricePaise:10000,
+    effectiveTargetsPaise:[12015,14000,16000,18000,20000,22000,24000],config:{tickSizePaise:5}};
+  await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:12100});
+  assert.equal(plan.state,'POSITION_PROTECTED');
+  assert.equal(plan.activeStopPaise,10510);
+  plan.enabled=false;
+  plan.lastStopModifyAt=0;
+  await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:14100});
+  assert.equal(plan.activeStopPaise,10510);
 });
