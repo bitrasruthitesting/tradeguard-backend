@@ -37,13 +37,17 @@ test('live ATM and ITM directions, stale data, Greeks, contract and V1 break che
     assert.equal(rank(fixture(side),{...config,lotSize:75},signal(side),now).length,0);
   }
 });
-for(const scenario of ['entry','reentry','missing Greeks','broker conflict','disarmed during selection']){
+for(const scenario of ['entry','reentry','missing Greeks','broker conflict','disarmed during selection',
+  'opening','tick','exact threshold','stale','recovered','fixed']){
 test('V1 live routing with mocked SAHI: '+scenario,async t=>{
   const data=require('../src/sahiMarketData'),orders=require('../src/sahiOrders'),store=require('../src/mongoStore');
   const arm=require('../src/liveArm'),streams=require('../src/sahiLiveStreams');
   const live=require('../src/liveExecution');
   const f=fixture(),sent=[],subscriptions=[];
-  let armed=true,reads=0,saved;
+  if(scenario==='fixed')f.chain.strikes[2].ce.last_trade_price=23070;
+  let armed=true,reads=0,saved,onTick;
+  const intrabar=['opening','tick','exact threshold','stale','recovered','fixed'].includes(scenario);
+  if(intrabar)f.chain.strikes[0].pe.last_trade_price=9500;
   if(scenario==='missing Greeks')for(const row of f.chain.strikes)row.ce.greeks=null;
   const mock=(obj,key,fn)=>t.mock.method(obj,key,fn);
   mock(Date,'now',()=>now);
@@ -56,14 +60,21 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
   mock(orders,'positions',async()=>[]);
   mock(orders,'orders',async()=>scenario==='broker conflict'?[{status:'OPEN',symbol:'NIFTY24950CE'}]:[]);
   mock(orders,'placeOrder',async body=>{sent.push(body);return {order_id:'mock-1'};});
-  mock(streams,'subscribeTicks',ids=>{subscriptions.push(ids);return ()=>{};});
+  mock(streams,'subscribeTicks',(ids,cb)=>{subscriptions.push(ids);onTick=cb;return ()=>{};});
   mock(streams,'subscribeOrderUpdates',()=>()=>{});
   mock(data,'niftyOptionChain',async()=>{
     if(++reads===2&&scenario==='disarmed during selection')armed=false;
+    if(reads===2&&scenario==='recovered')for(const row of f.chain.strikes)row.pe.last_trade_price=9500;
     return f;
   });
-  mock(data,'quotes',async()=>({data:{10:f.chain.strikes[2].ce,11:f.chain.strikes[2].pe}}));
+  mock(data,'quotes',async()=>({data:{10:f.chain.strikes[2].ce,11:{...f.chain.strikes[2].pe,
+    last_trade_price:scenario==='fixed'?9920:['tick','exact threshold'].includes(scenario)?9000:8000,
+    last_trade_time:scenario==='stale'?now-20000:now}}}));
   mock(data,'candles',async({instrumentId})=>{
+    if(scenario==='fixed')return {candles:instrumentId===10?
+      [[now-660000,12700,19000,12100,18700,250],[now-360000,18700,22000,18500,21500,250]]:
+      [[now-660000,19000,19000,11500,11800,250],[now-360000,11800,11850,10300,10400,250]]};
+    if(intrabar)return {candles:scenario==='opening'?[]:[[now-360000,11500,12000,10700,11000,100]]};
     // Best-ranked 2 ITM has no V1 break. Only 1 ITM and ATM qualify.
     const p=instrumentId%2===0?13000:instrumentId===7?10500:8000;
     if(scenario==='reentry'){
@@ -73,9 +84,16 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
     return {candles:[[now-360000,p,p+50,p-50,p,250]]};
   });
   try{
-    await live.armMarket({market:'NIFTY',dynamicStrikes:true,config,contract:f.pairs[2]});
+    const settings=scenario==='fixed'?{...config,lowPaise:12542,highPaise:18293,
+      targetsPaise:[21100,24000,26900,29700,32600,36000,39000]}:config;
+    await live.armMarket({market:'NIFTY',dynamicStrikes:scenario!=='fixed',config:settings,contract:f.pairs[2]});
     await new Promise(resolve=>setImmediate(resolve));
-    if(!['entry','reentry'].includes(scenario)){
+    if(scenario==='tick'){
+      assert.equal(sent.length,0);
+      onTick({instrument_id:11,last_trade_price:8995,last_trade_time:now,receivedAt:now});
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    if(!['entry','reentry','tick','opening','fixed'].includes(scenario)){
       assert.equal(sent.length,0);
       assert.deepEqual(subscriptions,[[10,11]]);
       if(scenario==='missing Greeks')assert.equal(saved.state,'STRIKE_WAIT');
@@ -84,10 +102,11 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
     }
     assert.equal(sent.length,1,JSON.stringify(live.status()));
     assert.equal(saved.entryIsReentry,scenario==='reentry');
-    assert.equal(sent[0].symbol,'NIFTY24950CE');
-    assert.equal(sent[0].trigger_price,15000);
-    assert.equal(sent[0].price,15050);
+    assert.equal(sent[0].symbol,scenario==='fixed'?'NIFTY25000CE':'NIFTY24950CE');
+    assert.equal(sent[0].trigger_price,scenario==='fixed'?23570:15000);
+    assert.equal(sent[0].price,scenario==='fixed'?23620:15050);
     assert.equal(sent[0].qty,65);
+    if(scenario==='fixed')return;
     assert.deepEqual(subscriptions,[[10,11],[8,9]]);
     assert.equal(live.status()[0].strikeSelection.label,'1 ITM');
     assert.equal(live.status()[0].state,'ENTRY_ORDER_PENDING');

@@ -79,6 +79,55 @@ function positionFor(positions, symbol) {
 
 const selecting = new WeakMap();
 const syncing = new WeakSet();
+const firstEntryQuotes = new WeakMap();
+
+// Live first entries use actual last trades, not a fabricated completed candle.
+function firstSignal(plan,pair,quotes,history,now){
+  const session=strategyEngine.createSession(plan.config);
+  const prices={};
+  for(const side of ['CE','PE']){
+    const q=quoteFor(quotes,pair[side].id);
+    const age=now-Number(q?.last_trade_time);
+    prices[side]=quoteLtpPaise(q);
+    if(!(age>=0&&age<=10000)||!Number.isSafeInteger(prices[side])||prices[side]<=0)return null;
+  }
+  const breaks=['CE','PE'].filter(k=>prices[k]<session.levels[k].lowPaise-session.minimumBreakBelowLowPaise);
+  if(breaks.length!==1||session.executedOrders+1>=session.maxDailyOrderCount)return null;
+  const breakSide=breaks[0],entrySide=breakSide==='CE'?'PE':'CE';
+  const level=session.levels[entrySide],ltp=prices[entrySide];
+  if(ltp<=level.lowPaise)return null;
+  const triggerPaise=ltp<level.highPaise?level.highPaise:ltp+session.alreadyAboveHighOffsetPaise;
+  const stopPaise=strategyEngine.structureStop(session,history,entrySide,triggerPaise);
+  if(!(stopPaise>0&&stopPaise<triggerPaise))return null;
+  return {type:'SIGNAL',intrabarFirst:true,timestamp:Math.floor(now/300000)*300000,
+    entrySide,breakSide,quantity:session.risk.quantity,triggerPaise,stopPaise,isReentry:false};
+}
+
+async function tryFirstEntry(plan,tick){
+  let quotes=firstEntryQuotes.get(plan);
+  if(!quotes||plan.entrySide||plan.lastSignalKey||syncing.has(plan)||
+    !['ARMED','MONITORING','STRIKE_WAIT','EXECUTION_ERROR'].includes(plan.state))return false;
+  if(tick){
+    if(![plan.contract.CE.id,plan.contract.PE.id].some(id=>String(id)===String(tick.instrument_id)))return false;
+    if(!tick.last_trade_time)return false;
+    quotes=quotesWithTick(plan,quotes,tick.instrument_id,tick);
+    firstEntryQuotes.set(plan,quotes);
+  }
+  const signal=firstSignal(plan,plan.contract,quotes,plan.latestStrategyHistory,Date.now());
+  if(!signal||!canRoute(plan,signal))return false;
+  if(!plan.dynamicExpiry){
+    const snapshot=await getBrokerSnapshot();
+    const symbols=[plan.contract.CE.symbol,plan.contract.PE.symbol];
+    if(symbols.some(s=>positionFor(snapshot.positions,s)?.qty)||
+      snapshot.orders.some(o=>symbols.includes(o.symbol||o.trading_symbol)&&isActive(o))){
+      await persist(plan,{state:'BROKER_RECONCILIATION_REQUIRED',message:'Existing order or position on this pair. No duplicate entry sent.'});
+      return true;
+    }
+    if(!canRoute(plan,signal)||!firstSignal(plan,plan.contract,quotes,plan.latestStrategyHistory,Date.now()))return false;
+  }
+  await sendEntry(plan,signal,quotes);
+  return true;
+}
 function canRoute(plan,signal) {
   const now=Date.now();
   return now>=Date.parse(plan.date+'T09:15:00+05:30') && now<Date.parse(plan.date+'T15:30:00+05:30') &&
@@ -102,17 +151,19 @@ async function selectLiveEntry(plan, source) {
       marketData.candles({instrumentId:leg.id,size:'5m',from,to:Date.now()})));
     const completed=response=>(response.candles||[]).filter(row=>row[0]<slot);
     const ceCandles=completed(ce),peCandles=completed(pe);
-    if([ceCandles,peCandles].some(rows=>rows.at(-1)?.[0]!==slot-300000))continue;
+    if(!source.intrabarFirst&&[ceCandles,peCandles].some(rows=>rows.at(-1)?.[0]!==slot-300000))continue;
     // Rerun the unchanged V1 strategy on this pair, including cooldown, wick
     // and re-entry rules. Never copy a trigger or stop from another strike.
-    const replay=runBacktest({date:plan.date,config:plan.config,ceCandles,peCandles,source:'SAHI_LIVE',includeRuntime:true});
+    const replay=source.intrabarFirst
+      ? {runtime:{history:{CE:ceCandles.map(strategyEngine.normalizeCandle),PE:peCandles.map(strategyEngine.normalizeCandle)}}}
+      : runBacktest({date:plan.date,config:plan.config,ceCandles,peCandles,source:'SAHI_LIVE',includeRuntime:true});
     const [latest,snapshot]=await Promise.all([marketData.niftyOptionChain(expiry),getBrokerSnapshot()]);
     const now=Date.now();
     if(now>=slot+300000 || !canRoute(plan,source))return false;
     const current=liveStrikes.rank(latest,plan.config,source,now).find(c=>c.pair.CE.id===pair.CE.id&&c.pair.PE.id===pair.PE.id);
     if(!current)continue;
     const quotes={data:{[pair[source.entrySide].id]:current.leg,[pair[source.breakSide].id]:current.opposite}};
-    let signal=latestUnresolvedSignal(replay.events,now);
+    let signal=source.intrabarFirst?firstSignal(plan,pair,quotes,replay.runtime.history,now):latestUnresolvedSignal(replay.events,now);
     if(source.isReentry && source.timestamp===slot){
       const bars={CE:partialCandle(ce,quoteFor(quotes,pair.CE.id),slot),PE:partialCandle(pe,quoteFor(quotes,pair.PE.id),slot)};
       signal=bars.CE&&bars.PE&&intrabarReentryReady(replay.runtime,bars);
@@ -138,6 +189,7 @@ async function selectLiveEntry(plan, source) {
     return true;
   }
   if(canRoute(plan,source))await persist(plan,{state:'STRIKE_WAIT',message:ranked.length?
+    source.intrabarFirst?'Waiting for a ranked pair to confirm a live break more than ₹10 below Low.':
     'Waiting for a ranked strike to confirm the same V1 setup on its own candles.':
     'No eligible ATM or ITM pair. Checking fresh quotes, Greeks, lot size, liquidity and V1 levels.'});
   return false;
@@ -152,6 +204,7 @@ async function sendEntry(plan,signal,quotes) {
 }
 
 async function submitEntry(plan, signal, quotes) {
+  firstEntryQuotes.delete(plan);
   const side = signal.entrySide;
   const instrument = plan.contract[side];
   const quote = quoteFor(quotes, instrument.id);
@@ -180,7 +233,7 @@ async function submitEntry(plan, signal, quotes) {
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
   const entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
   await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
-  if(plan.dynamicExpiry && (!canRoute(plan,signal) || Date.now()-plan.strikeSelection.at>3000 ||
+  if((plan.dynamicExpiry||signal.intrabarFirst) && (!canRoute(plan,signal) || (plan.dynamicExpiry&&Date.now()-plan.strikeSelection.at>3000) ||
     [signal.entrySide,signal.breakSide].some(k=>Date.now()-quoteFor(quotes,plan.contract[k].id).last_trade_time>10000))){
     await persist(plan,{state:'SIGNAL_CANCELLED',message:'Arming or quote freshness changed before submission. No order sent.'});
     return;
@@ -557,17 +610,20 @@ async function pollPlan(plan) {
   ]);
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce); const peRows = complete(pe);
-  if (!ceRows.length || !peRows.length) { await persist(plan, { state: 'WAITING_FOR_CANDLES', message: 'Waiting for completed paired SAHI 5-minute candles.' }); return; }
+  const paired=ceRows.length&&peRows.length;
   if (plan.entrySide) {
     const entryRows = plan.entrySide === 'CE' ? ceRows : peRows;
     const targets = plan.effectiveTargetsPaise || effectiveTargetsFor(plan);
     const distance = candleTrailDistance(entryRows, plan.config.tickSizePaise, targets);
     if (distance !== Number(plan.trailDistancePaise || 0)) await persist(plan, { trailDistancePaise: distance });
   }
-  const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
+  const result = paired ? runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true })
+    : {events:[],runtime:null};
+  if(!paired&&!plan.latestStrategyHistory)plan.latestStrategyHistory={CE:[],PE:[]};
   plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
+  firstEntryQuotes.delete(plan);
   const syncResult = await syncSelectedBrokerPosition(plan, snapshot, quotes, now);
   if (syncResult === 'blocked') return;
   const currentPosition = positionFor(snapshot.positions, plan.entryOrderSymbol || (plan.entrySide ? plan.contract[plan.entrySide].symbol : ''));
@@ -782,6 +838,15 @@ async function pollPlan(plan) {
     await sendEntry(plan, recentSignal, quotesNow);
     return;
   }
+  if(!recentSignal&&!plan.entrySide&&!plan.lastSignalKey&&!result.runtime?.session?.tradesStarted){
+    firstEntryQuotes.set(plan,quotes);
+    if(await tryFirstEntry(plan))return;
+    const prices=ids.map(id=>quoteLtpPaise(quoteFor(quotes,id)));
+    const format=p=>p>0?'₹'+(p/100).toFixed(2):'unavailable';
+    await persist(plan,{state:'MONITORING',message:'Live first-entry scan · CE '+format(prices[0])+' · PE '+format(prices[1])+
+      ' · Requires fresh prices and one leg more than ₹10 below Low. No candle close required.'});
+    return;
+  }
   if ((!currentPosition || currentPosition.qty === 0) && !recentSignal && await tryFastReentry(plan)) return;
   await persist(plan, { state: recentSignal ? 'SIGNAL_ALREADY_HANDLED' : 'MONITORING', message: recentSignal ? 'Signal already handled; waiting for broker reconciliation or a new shared-engine setup.' : 'Armed and monitoring the current shared strategy for a fresh NIFTY/GOLDM setup.' });
 }
@@ -799,9 +864,11 @@ function launch(plan) {
       const [instrumentId, tick] = next.value;
       queuedTicks.delete(instrumentId);
       busy = true;
-      trailStopOnLiveTick(plan, tick).then(() => tryFastReentry(plan, tick)).catch(error => {
+      trailStopOnLiveTick(plan, tick).then(async() => {
+        if(!await tryFirstEntry(plan,tick))await tryFastReentry(plan,tick);
+      }).catch(error => {
         console.error(`${plan.market} live tick handler failed: ${error.message}`);
-        if (plan.dynamicExpiry && ['ENTRY_SUBMISSION_PENDING','RECONCILE_REQUIRED'].includes(plan.state)) return;
+        if (['ENTRY_SUBMISSION_PENDING','RECONCILE_REQUIRED'].includes(plan.state)) return;
         const safeState = ['POSITION_PROTECTED', 'STOP_MODIFICATION_PENDING'].includes(plan.state) ? plan.state : 'EXECUTION_ERROR';
         persist(plan, { state: safeState, message: `${error.message} Tick-based stop update needs broker reconciliation.` }).catch(() => {});
       }).finally(() => { busy = false; drain(); });
