@@ -232,11 +232,7 @@ const target = targets[index];
 if (held.high < target) break;
 pos.targetHits = index + 1;
 addEvent(session, ts, 'TARGET', `Effective T${index + 1} reached at ${priceText(target)} (original ${priceText(target)}).`, { target: index + 1, pricePaise: target });
-let nextStop = pos.stopPaise;
-if (index === 0) nextStop = Math.max(nextStop, Math.round(pos.entryPaise + (target - pos.entryPaise) * session.firstTargetProtectPct / 100));
-else if (index === 1) nextStop = Math.max(nextStop, targets[0]);
-else nextStop = Math.max(nextStop, targets[index - 1]);
-nextStop = riskManager.floorTick(nextStop, session.risk.tickSizePaise);
+const nextStop = targetTrailStop(pos.stopPaise, pos.entryPaise, targets, index+1, session.firstTargetProtectPct, session.risk.tickSizePaise);
 if (nextStop > pos.stopPaise) { pos.stopPaise = nextStop; addEvent(session, ts, 'TRAIL', `Protective stop advanced to ${priceText(nextStop)} after Effective T${index + 1}.`, { stopPaise: nextStop }); }
 }
     // A target swept and rejected by a large upper wick can give back the
@@ -399,3 +395,11 @@ return oppositeLastPaise >= exitThresholdPaise ? { exit: true, reason: 'OPPOSITE
 }
 
 module.exports = { STRATEGY_VERSION, DEFAULTS, validateLevels, normalizeCandle, createSession, advance, evaluateOppositeLegTick, targetPlan, structureStop, protectiveStop, rewardRisk, isFullyBelowLow, isStrongGreen, hasVolumeExpansion, isReentryCutoffReached };
+
+function targetTrailStop(stop, entry, targets, hits, pct, tick) {
+  if (!hits || hits > targets.length) return stop;
+  const percent = Math.max(0, Math.min(100, Number(pct ?? DEFAULTS.firstTargetProtectPct)));
+  const level = hits === 1 ? Math.round(entry + (targets[0] - entry) * percent / 100) : targets[hits - 2];
+  return Math.max(stop, riskManager.floorTick(level, tick));
+}
+module.exports.targetTrailStop = targetTrailStop;

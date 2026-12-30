@@ -43,13 +43,6 @@ function targetLimitPaise(targetPaise, tickPaise) {
   return Math.ceil(Number(targetPaise) / Number(tickPaise)) * Number(tickPaise);
 }
 
-function candleTrailDistance(rows, tickPaise, fallbackTargets = []) {
-  const ranges = (rows || []).slice(-14).map(row => Number(row?.[2]) - Number(row?.[3]))
-    .filter(value => Number.isSafeInteger(value) && value > 0).sort((a, b) => a - b);
-  if (ranges.length) return Math.max(Number(tickPaise) * 5, ranges[Math.floor(ranges.length / 2)]);
-  const gaps = fallbackTargets.slice(1).map((value, index) => Number(value) - Number(fallbackTargets[index])).filter(value => value > 0);
-  return Math.max(Number(tickPaise) * 5, gaps.length ? Math.round(gaps.sort((a, b) => a - b)[Math.floor(gaps.length / 2)] / 2) : Number(tickPaise) * 10);
-}
 
 async function persist(plan, changes = {}) {
   Object.assign(plan, changes, { updatedAt: Date.now() });
@@ -398,7 +391,7 @@ async function protectFilled(plan, order, existingBracket = {}, confirmedPositio
   await persist(plan, { state: 'POSITION_PROTECTED', stopOrderId, targetOrderId, filledQty, fillPricePaise: avgPaise, activeStopPaise: stop.trigger, effectiveTargetsPaise, targetHits: 0, highWatermarkPaise: avgPaise, nextTargetPaise: effectiveTargetsPaise[0] || null, entryOrderId: null, entryIsReentry: false, syncedFromBroker: Boolean(existingBracket.imported), message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : ' No configured target remains above the fill; protective stop remains active.'}` });
 }
 
-async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false, candleRows = null) {
+async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false) {
   if (plan.entryOrderId) {
     if (force) {
       await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'A SAHI entry order is still pending. Sync will not adopt or modify a position until that entry is reconciled.' });
@@ -486,8 +479,6 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, for
   plan.brokerEntryOrderIds = matchingBuys.map(row => row.order_id).filter(id => id != null).map(String);
   const quote = quoteFor(quotes, plan.contract[side].id);
   const currentLtpPaise = quoteLtpPaise(quote);
-  const trailRows = candleRows?.[side] || [];
-  plan.trailDistancePaise = candleTrailDistance(trailRows, plan.config.tickSizePaise, effectiveTargetsFor(plan, fillPricePaise));
   await persist(plan, { state: 'BROKER_POSITION_SYNC', message: `SAHI reports an existing ${side} position (${quantity} units). Reading its active stop/target and syncing protection to the strategy.` });
   try {
     await protectFilled(plan, { filled_qty: quantity, quantity, average_price: fillPricePaise }, { stop: candidateStops[0] || null, target: candidateTargets[0] || null, imported: true }, position);
@@ -539,14 +530,8 @@ async function trailStopOnLiveTick(plan, tick) {
   const previousHighWatermarkPaise = Number(plan.highWatermarkPaise || plan.fillPricePaise);
   const highWatermarkPaise = Math.max(previousHighWatermarkPaise, ltp);
   const targetHits = Math.max(Number(plan.targetHits || 0), milestones.filter(value => highWatermarkPaise >= value).length);
-  let nextStop = Number(plan.activeStopPaise || plan.plannedStopPaise);
-  if (targetHits === 1) nextStop = Math.max(nextStop, Math.round(Number(plan.fillPricePaise) + (milestones[0] - Number(plan.fillPricePaise)) * Number(plan.config.firstTargetProtectPct ?? 25) / 100));
-  else if (targetHits > 1) nextStop = Math.max(nextStop, milestones[targetHits - 2]);
-  const trailDistance = Number(plan.trailDistancePaise || candleTrailDistance([], plan.config.tickSizePaise, targets));
-  nextStop = Math.max(nextStop, highWatermarkPaise - trailDistance);
-  const finalTargetPaise = Number(targets.at(-1) || 0);
-  if (finalTargetPaise > Number(plan.fillPricePaise || 0)) nextStop = Math.min(nextStop, finalTargetPaise - Number(plan.config.tickSizePaise));
-  const snapped = Math.ceil(nextStop / Number(plan.config.tickSizePaise)) * Number(plan.config.tickSizePaise);
+  const nextStop = Number(plan.activeStopPaise || plan.plannedStopPaise);
+  const snapped = strategyEngine.targetTrailStop(nextStop, Number(plan.fillPricePaise), targets, targetHits, plan.config.firstTargetProtectPct, plan.config.tickSizePaise);
   const higherStop = snapped > Number(plan.activeStopPaise || 0);
   const canModify = Date.now() - Number(plan.lastStopModifyAt || 0) >= 1000;
   if (higherStop && snapped < ltp && canModify && plan.stopOrderId) {
@@ -566,7 +551,7 @@ async function trailStopOnLiveTick(plan, tick) {
     const now = Date.now();
     await persist(plan, { state: 'POSITION_PROTECTED', targetHits, highWatermarkPaise, lastTrailStatePersistAt: now, nextTargetPaise: targets[targetHits] || targets.at(-1) || null, message: targetChanged
       ? `Live tick reached milestone ${targetHits}; protective stop ₹${paiseToRupees(Number(plan.activeStopPaise || 0)).toFixed(2)}, final target remains ₹${paiseToRupees(targets.at(-1) || 0).toFixed(2)}.`
-      : `Live tick high watermark ₹${paiseToRupees(highWatermarkPaise).toFixed(2)}; stop ₹${paiseToRupees(Number(plan.activeStopPaise || 0)).toFixed(2)} is trailing by ₹${paiseToRupees(trailDistance).toFixed(2)}.` });
+      : "V1 protective stop unchanged. Waiting for the next effective target." });
   }
 }
 
@@ -630,12 +615,6 @@ async function pollPlan(plan) {
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce); const peRows = complete(pe);
   const paired=ceRows.length&&peRows.length;
-  if (plan.entrySide) {
-    const entryRows = plan.entrySide === 'CE' ? ceRows : peRows;
-    const targets = plan.effectiveTargetsPaise || effectiveTargetsFor(plan);
-    const distance = candleTrailDistance(entryRows, plan.config.tickSizePaise, targets);
-    if (distance !== Number(plan.trailDistancePaise || 0)) await persist(plan, { trailDistancePaise: distance });
-  }
   const result = paired ? runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true })
     : {events:[],runtime:null};
   if(!paired&&!plan.latestStrategyHistory)plan.latestStrategyHistory={CE:[],PE:[]};
@@ -835,7 +814,7 @@ async function pollPlan(plan) {
       const confirmedOrders = extractOrders(await sahiOrders.orders());
       const confirmedStop = confirmedOrders?.find(row => String(row.order_id) === String(plan.stopOrderId));
       if (!confirmedStop || !isActive(confirmedStop) || Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) !== prices.trigger) throw new Error('SAHI did not confirm the trailed protective stop.');
-      await persist(plan, { state: 'POSITION_PROTECTED', activeStopPaise: prices.trigger, message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
+      await persist(plan, { state: 'POSITION_PROTECTED', pendingStopPaise: null, activeStopPaise: prices.trigger, message: `Shared strategy trailing stop advanced to ₹${paiseToRupees(prices.trigger).toFixed(2)}.` });
       return;
     }
     await persist(plan, { state: 'POSITION_PROTECTED', message: plan.syncedFromBroker ? `Synced SAHI position is covered by stop ${plan.stopOrderId}; shared-engine exit checks and live trailing are active.` : `Open ${side} position is covered by SAHI stop ${plan.stopOrderId}; shared-engine and opposite-leg exit checks active.` });
@@ -1004,7 +983,7 @@ async function syncPlan(plan,market) {
     const result = runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true });
     plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   }
-  const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true, { CE: ceRows, PE: peRows });
+  const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true);
   if (result === 'none') throw missingPositionError(plan, snapshot);
   if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409, details: { conflictOrders: plan.syncConflictOrders || [] } });
   return { market, state: plan.state, message: plan.message, entryOrderIds: plan.brokerEntryOrderIds || [], stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, activeStopPaise: plan.activeStopPaise || null, filledQty: plan.filledQty || null };
@@ -1090,3 +1069,5 @@ async function disarm() {
 }
 
 module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders, extractOrders, confirmedBracket, missingPositionError };
+
+module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
