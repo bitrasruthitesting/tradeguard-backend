@@ -35,3 +35,15 @@ test('NIFTY live uses V1 target steps only and leaves unresolved exits alone', a
   await tick(23000);
   assert.equal(triggers.length,3);
 });
+test('only an idle plan can report nothing to sync without a conflict', () => {
+  const {noPositionSyncResult} = require('../src/liveExecution');
+  const symbol = 'NIFTY05JAN27C25400';
+  const plan = {market:'NIFTY',state:'MONITORING',contract:{CE:{symbol},PE:{symbol:'NIFTY05JAN27P25400'}}};
+  const check = (changes={}, orders=[], positions=[]) => noPositionSyncResult({...plan,...changes},{orders,positions});
+  assert.equal(check().synced,false);
+  assert.equal(check({},[],[{symbol,net_qty:0}]).code,'SAHI_NO_OPEN_POSITION');
+  assert.throws(()=>check({stopOrderId:'123'}),{status:409,code:'SAHI_TRACKED_POSITION_MISSING'});
+  assert.throws(()=>check({state:'TARGET_RECONCILE_REQUIRED'}),{status:409});
+  assert.throws(()=>check({},[{symbol,status:'Open',order_id:'123'}]),{status:409,code:'SAHI_POSITION_MISSING_WITH_ORDERS'});
+  assert.throws(()=>check({},[],[{symbol:'NIFTY05JAN27C25500',net_qty:65}]),{status:409,code:'SAHI_POSITION_MISMATCH'});
+});

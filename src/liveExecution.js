@@ -938,9 +938,9 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   if (!liveArm.status(mongoStore.todayIST()).armed) throw Object.assign(new Error('Arm today’s NIFTY live plan before syncing or modifying SAHI orders.'), { status: 403 });
   if (!sahiOrders.status().writeEnabled) throw Object.assign(new Error('SAHI order-write access and the daily arm key must be active before the app can protect or trail an existing position.'), { status: 503 });
   const active = activeLoops.get(market);
-  if (!active?.plan?.enabled) throw Object.assign(new Error('Start or arm the NIFTY live monitor for the selected contract before syncing SAHI orders.'), { status: 409 });
+  if (!active?.plan?.enabled) throw Object.assign(new Error('Start or arm the NIFTY live monitor for the selected contract before syncing SAHI orders.'), { status: 409, code: 'SAHI_PLAN_INACTIVE' });
   const plan = active.plan;
-  if(syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409});
+  if(syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409,code:'SAHI_SYNC_BUSY'});
   syncing.add(plan);
   try { return await syncPlan(plan,market); } finally {syncing.delete(plan);}
 }
@@ -966,6 +966,18 @@ function missingPositionError(plan, snapshot) {
     details: { symbols, open, activeOrderIds: pending.map(row => String(row.order_id)) } });
 }
 
+function noPositionSyncResult(plan, snapshot) {
+  const error = missingPositionError(plan, snapshot);
+  if (error.code !== 'SAHI_NO_OPEN_POSITION') throw error;
+  const idle = ['ARMED','MONITORING','STRIKE_WAIT','POSITION_CLOSED'].includes(plan.state);
+  const tracking = plan.entryOrderId || plan.stopOrderId || plan.targetOrderId || plan.exitOrderId ||
+    plan.pendingStopPaise || plan.syncConflictOrders?.length || (plan.entrySide && plan.state !== 'POSITION_CLOSED');
+  if (!idle || tracking) throw Object.assign(error, { code: 'SAHI_TRACKED_POSITION_MISSING' });
+  return { market: plan.market, state: plan.state, synced: false, code: error.code,
+    message: 'No open position or active order reported for ' + error.details.symbols.join(' / ') +
+      '. Nothing to sync. No orders changed or trailing started.' };
+}
+
 async function syncPlan(plan,market) {
   const now = Date.now();
   const from = Date.parse(`${plan.date}T00:00:00+05:30`);
@@ -984,8 +996,8 @@ async function syncPlan(plan,market) {
     plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   }
   const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true);
-  if (result === 'none') throw missingPositionError(plan, snapshot);
-  if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409, details: { conflictOrders: plan.syncConflictOrders || [] } });
+  if (result === 'none') return noPositionSyncResult(plan, snapshot);
+  if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409, code: plan.syncConflictOrders?.length ? 'SAHI_EXIT_CONFLICT' : 'SAHI_RECONCILIATION_REQUIRED', details: { conflictOrders: plan.syncConflictOrders || [] } });
   return { market, state: plan.state, message: plan.message, entryOrderIds: plan.brokerEntryOrderIds || [], stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, activeStopPaise: plan.activeStopPaise || null, filledQty: plan.filledQty || null };
 }
 
@@ -1071,3 +1083,4 @@ async function disarm() {
 module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders, extractOrders, confirmedBracket, missingPositionError };
 
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
+module.exports.noPositionSyncResult = noPositionSyncResult;
