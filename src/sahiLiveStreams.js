@@ -39,7 +39,13 @@ function encodeSubscribe(instrumentIds) {
 function skipField(buffer, cursor, wireType, field) {
   if (wireType === 0) { readVarint(buffer, cursor); return; }
   if (wireType === 1) { cursor.offset += 8; if (cursor.offset > buffer.length) throw new Error('Truncated protobuf fixed64 field.'); return; }
-  if (wireType === 2) { cursor.offset += readVarint(buffer, cursor); if (cursor.offset > buffer.length) throw new Error('Truncated protobuf length-delimited field.'); return; }
+  if (wireType === 2) {
+    // readVarint itself advances the offset past the length prefix.
+    const length = readVarint(buffer, cursor);
+    if (length > buffer.length - cursor.offset) throw new Error('Truncated protobuf length-delimited field.');
+    cursor.offset += length;
+    return;
+  }
   if (wireType === 3) {
     while (cursor.offset < buffer.length) {
       const key = readVarint(buffer, cursor);
@@ -82,6 +88,7 @@ function decodeServerFrame(data) {
     const wireType = key & 7;
     if ([2, 3, 4].includes(field) && wireType === 2) {
       const length = readVarint(buffer, cursor);
+      if (length > buffer.length - cursor.offset) throw new Error('Truncated protobuf tick payload.');
       const payload = buffer.subarray(cursor.offset, cursor.offset + length);
       cursor.offset += length;
       return decodeTickPayload(payload);
@@ -224,4 +231,4 @@ function status() {
   };
 }
 
-module.exports = { subscribeTicks, subscribeOrderUpdates, tickSnapshot, orderOverlay, status };
+module.exports = { subscribeTicks, subscribeOrderUpdates, tickSnapshot, orderOverlay, status, decodeServerFrame };

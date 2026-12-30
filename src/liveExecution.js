@@ -276,6 +276,11 @@ function intrabarReentryReady(runtime, bars) {
   const before = candidateSession.events.length;
   const context = { history: runtime.history || { CE: [], PE: [] } };
   strategyEngine.advance(candidateSession, bars, context);
+  // A ready V1 setup can stage a pending stop-limit before the level is
+  // touched. Never treat a retest wait or an earlier wick as a new trigger.
+  const ready = candidateSession.events.slice(before).find(event =>
+    event.type === 'REENTRY_SIGNAL' && event.isReentry && event.orderReady === true);
+  if (ready && bars[ready.entrySide].high < ready.triggerPaise) return ready;
   // A re-entry break and its opposite-leg confirmation may both already be
   // present in the forming candle. Re-evaluate that candle once after creating
   // the pending setup so the tick path need not wait for close.
@@ -324,7 +329,15 @@ async function tryFastReentry(plan, tick = null) {
   const entrySide = signal.entrySide;
   const entryQuote = quoteFor(quotes, plan.contract[entrySide].id);
   if (!Number.isSafeInteger(quoteLtpPaise(entryQuote)) || quoteLtpPaise(entryQuote) <= 0) return false;
-  const candidate = { ...signal, type: 'ENTRY_ORDER_READY', isReentry: true };
+  if (signal.type === 'REENTRY_SIGNAL') {
+    const now = Date.now();
+    const fresh = [signal.entrySide,signal.breakSide].every(side => {
+      const stamp = quoteFor(quotes,plan.contract[side].id)?.last_trade_time;
+      return Number.isSafeInteger(stamp) && stamp <= now && now-stamp <= 10000;
+    });
+    if (!fresh || !(breakLtp > 0) || breakLtp >= breakLowPaise - context.runtime.session.minimumBreakBelowLowPaise) return false;
+  }
+  const candidate = signal;
   const key = keyFor(candidate);
   if (key === plan.lastSignalKey) return false;
   return sendEntry(plan, candidate, quotes);
@@ -1171,4 +1184,4 @@ module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
 module.exports.noPositionSyncResult = noPositionSyncResult;
 module.exports.reentryCheck = reentryCheck;
-if (process.env.NODE_TEST_CONTEXT) module.exports.submitEntry = submitEntry;
+if (process.env.NODE_TEST_CONTEXT) Object.assign(module.exports, {submitEntry, intrabarReentryReady});

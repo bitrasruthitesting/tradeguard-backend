@@ -108,3 +108,31 @@ test('poll diagnostics distinguish replay gates from actual broker orders withou
   assert.match(read({},{entryOrderId:'123'}),/Broker entry ID 123/);
   assert.match(read({},{state:'STRIKE_WAIT',message:'Missing Greeks'}),/Missing Greeks/);
 });
+test('ready PE re-entry stages at the next V1 level without waiting for a touch',()=>{
+  const strategy=require('../src/strategyEngine');
+  const {intrabarReentryReady}=require('../src/liveExecution');
+  const session=strategy.createSession({market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,
+    highPaise:18293,lowPaise:12542,targetsPaise:[21100,24000,26900,29700,32600,36000],
+    estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0});
+  session.reentryEligible=true;
+  const timestamp=Date.parse('2026-12-30T11:50:00+05:30');
+  const CE={timestamp,open:11200,high:11400,low:11000,close:11370,volume:100};
+  const PE={timestamp,open:18600,high:19600,low:18500,close:19470,volume:100};
+  const run=(ce,pe)=>intrabarReentryReady({session},{CE:ce,PE:pe});
+  const signal=run(CE,PE);
+  assert.equal(signal.entrySide,'PE');
+  assert.equal(signal.triggerPaise,21100);
+  assert.equal(signal.limitPaise,21150);
+  assert.equal(run(CE,{...PE,open:18000,high:18100,low:17500,close:17900}).triggerPaise,18295);
+  assert.equal(run({...CE,high:12175},PE),null);
+  assert.equal(run(CE,{...PE,open:20100,high:20200}),null);
+  assert.equal(session.pending,null);
+});
+
+test('SAHI frame decoder skips length prefixes and rejects truncated tick data',()=>{
+  const {decodeServerFrame}=require('../src/sahiLiveStreams');
+  assert.equal(decodeServerFrame([10,1,9]),null);
+  assert.deepEqual(decodeServerFrame([18,7,8,7,18,1,9,32,55]),{instrument_id:7,last_trade_price:55});
+  assert.deepEqual(decodeServerFrame([10,128,1,...Array(128).fill(9),18,4,8,7,32,55]),{instrument_id:7,last_trade_price:55});
+  assert.throws(()=>decodeServerFrame([18,5,8,7,32,55]),/Truncated/);
+});
