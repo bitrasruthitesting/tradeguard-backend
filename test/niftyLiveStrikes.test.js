@@ -113,3 +113,10 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
   } finally {await live.disarm();}
 });
 }
+test('live history and sync recognize the same order book shapes',()=>{
+  const {extractOrders}=require('../src/liveExecution');
+  const orders=[{order_id:'26123006703132439473',status:'Open'}];
+  for(const body of [orders,{orders},{data:{orders}}]) assert.deepEqual(extractOrders(body),orders);
+  assert.equal(extractOrders({data:{}}),null);
+  assert.deepEqual(extractOrders({orders:[]}),[]);
+});

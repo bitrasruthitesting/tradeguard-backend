@@ -16,7 +16,7 @@ const keyFor = event => `${event.type}:${event.timestamp}:${event.breakSide}:${e
 const rupeesToPaise = value => Math.round(Number(value) * 100);
 const paiseToRupees = value => Number(value) / 100;
 const normStatus = order => String(order?.status || order?.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
-const isActive = order => ['OPEN', 'OPENPARTIAL', 'PARTIAL', 'PARTIALLYFILLED', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING', 'CANCELPENDING', 'MODIFYPENDING'].includes(normStatus(order));
+const isActive = order => ['OPEN', 'OPENPARTIAL', 'PARTIAL', 'PARTIALFILLED', 'PARTIALLYFILLED', 'TRIGGERPENDING', 'TRIGGERWAIT', 'TRIGGERWAITING', 'PENDING', 'CANCELPENDING', 'MODIFYPENDING'].includes(normStatus(order));
 const isFilled = order => ['COMPLETE', 'COMPLETED', 'FILLED', 'TRADED'].includes(normStatus(order)) || Number(order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0) >= Number(order?.qty ?? order?.quantity ?? Infinity);
 const extractOrders = result => Array.isArray(result) ? result : Array.isArray(result?.orders) ? result.orders : Array.isArray(result?.data?.orders) ? result.data.orders : null;
 const extractPositions = result => Array.isArray(result) ? result : Array.isArray(result?.positions) ? result.positions : Array.isArray(result?.data?.positions) ? result.data.positions : null;
@@ -291,7 +291,7 @@ async function tryFastReentry(plan, tick = null) {
   const context = plan.fastReentryContext;
   if (!context || Date.now() - context.refreshedAt > 20000 || context.slot !== Math.floor(Date.now() / 300000) * 300000) return false;
   if (tick && Math.floor(Number(tick.receivedAt || 0) / 300000) * 300000 !== context.slot) return false;
-  if (plan.entryOrderId || ['ENTRY_SUBMISSION_PENDING', 'ENTRY_ORDER_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'POSITION_PROTECTED', 'EXIT_PENDING', 'RECONCILE_REQUIRED', 'TARGET_RECONCILE_REQUIRED'].includes(plan.state)) return false;
+  if (plan.entryOrderId || ['ENTRY_SUBMISSION_PENDING', 'ENTRY_ORDER_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'POSITION_PROTECTED', 'EXIT_PENDING', 'RECONCILE_REQUIRED', 'TARGET_RECONCILE_REQUIRED', 'BROKER_RECONCILIATION_REQUIRED'].includes(plan.state)) return false;
   const bars = structuredClone(context.bars);
   let quotes = context.quotes;
   if (tick) {
@@ -468,7 +468,7 @@ async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, for
     const reason = 'There are multiple active stops, targets or unclassified sell orders.';
     await persist(plan, {
       state: 'BROKER_RECONCILIATION_REQUIRED',
-      message: `SAHI sync paused: ${reason} No broker orders were changed. Active sells: ${activeSells.map(describe).join('; ') || 'none'}. Cancel or resolve the unintended broker order(s), then click Sync SAHI orders again.`,
+      message: `SAHI sync paused: ${reason} No broker orders were changed. Active sells: ${activeSells.map(describe).join('; ') || 'none'}. Verify the open quantity and linked exits in SAHI before retrying sync.`,
       syncConflictOrders: conflictOrders
     });
     return 'blocked';
@@ -700,6 +700,7 @@ async function pollPlan(plan) {
     return;
   }
 
+  if(plan.state==='BROKER_RECONCILIATION_REQUIRED' && plan.syncConflictOrders?.length)return;
   if (['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED'].includes(plan.state)) return;
 
   if (plan.state === 'POSITION_PROTECTED' || plan.state === 'EXIT_PENDING' || plan.state === 'BRACKET_FILL_RECONCILING') {
@@ -1036,4 +1037,4 @@ async function disarm() {
   return { stopped: true };
 }
 
-module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders };
+module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders, extractOrders };

@@ -186,7 +186,9 @@ app.post('/api/market/quotes', appAuth.requireOwnerSession, async (req, res) => 
 app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
   try {
     const result = await sahiOrders.orders();
-    res.json({ orders: Array.isArray(result.orders) ? result.orders : [], fetchedAt: Date.now(), liveExecutionEnabled: false, orderWriteApiEnabled: sahiOrders.status().writeEnabled });
+    const orders = liveExecution.extractOrders(result);
+    if (!orders) throw Error('Unrecognized SAHI order book response. Check orders directly in SAHI.');
+    res.json({ orders, fetchedAt: Date.now(), liveExecutionEnabled: false, orderWriteApiEnabled: sahiOrders.status().writeEnabled });
   } catch (error) {
     res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_BOOK_UNAVAILABLE' });
   }
