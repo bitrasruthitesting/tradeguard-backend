@@ -338,3 +338,24 @@ test('buildLiveTracking reports live LTP, next target, trail stop and next move'
   assert.equal(watchSnap.mode,'REENTRY_WATCH');
   assert.match(watchSnap.nextMove,/PE re-entry staged at T3 ₹269\.00/);
 });
+
+test('pauseForMarketExits ignores filled MKT sells, reports details and auto-clears once resolved',async t=>{
+  const {pauseForMarketExits}=require('../src/liveExecution');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  const symbol='NIFTY05JAN27P25400';
+  const plan={market:'NIFTY',state:'POSITION_PROTECTED',stopOrderId:'s1',
+    contract:{CE:{symbol:'NIFTY05JAN27C25400'},PE:{symbol}}};
+  // Filled market sell with non-standard status must not pause trailing.
+  const filledSnapshot={orders:[{order_id:'999',symbol,txn_type:'S',order_type:'MKT',status:'EXECUTED',qty:65,filled_qty:65}]};
+  assert.equal(await pauseForMarketExits(plan,filledSnapshot),false);
+  assert.equal(plan.state,'POSITION_PROTECTED');
+  // Open market sell pauses and includes status + qty details.
+  const openSnapshot={orders:[{order_id:'1001',symbol,txn_type:'S',order_type:'MKT',status:'PENDING',qty:65,filled_qty:0}]};
+  assert.equal(await pauseForMarketExits(plan,openSnapshot),true);
+  assert.equal(plan.state,'BROKER_RECONCILIATION_REQUIRED');
+  assert.match(plan.message,/1001 \(NIFTY05JAN27P25400, PENDING, 0\/65 filled\)/);
+  // Once resolved/gone, pendingMarketExitIds clears and resumes POSITION_PROTECTED.
+  assert.equal(await pauseForMarketExits(plan,{orders:[]}),false);
+  assert.deepEqual(plan.pendingMarketExitIds,[]);
+  assert.equal(plan.state,'POSITION_PROTECTED');
+});

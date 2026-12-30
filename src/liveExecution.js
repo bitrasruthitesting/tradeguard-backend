@@ -1097,18 +1097,21 @@ function pendingMarketExits(plan, snapshot) {
       .filter(Boolean)
       .map((s) => String(s).toUpperCase()),
   );
-  return snapshot.orders.filter(
-    (row) =>
-      symbols.has(
+  return snapshot.orders.filter((row) => {
+    if (
+      !symbols.has(
         String(row.symbol || row.trading_symbol || "").toUpperCase(),
-      ) &&
-      ["S", "SELL"].includes(
+      ) ||
+      !["S", "SELL"].includes(
         String(row.txn_type || row.transaction_type || "").toUpperCase(),
-      ) &&
-      ["MKT", "MARKET"].includes(
+      ) ||
+      !["MKT", "MARKET"].includes(
         String(row.order_type || row.type || "").toUpperCase(),
-      ) &&
-      ![
+      )
+    )
+      return false;
+    if (
+      [
         "CANCELLED",
         "CANCELED",
         "REJECTED",
@@ -1117,17 +1120,52 @@ function pendingMarketExits(plan, snapshot) {
         "COMPLETED",
         "FILLED",
         "TRADED",
-      ].includes(normStatus(row)),
-  );
+      ].includes(normStatus(row))
+    )
+      return false;
+    const qty = Number(row.qty ?? row.quantity ?? 0);
+    const filled = Number(
+      row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0,
+    );
+    if (qty > 0 && filled >= qty) return false;
+    return true;
+  });
 }
 async function pauseForMarketExits(plan, snapshot) {
   const exits = pendingMarketExits(plan, snapshot);
-  if (!exits.length) return false;
+  if (!exits.length) {
+    if (plan.pendingMarketExitIds?.length) {
+      const nextState =
+        plan.state === "BROKER_RECONCILIATION_REQUIRED" &&
+        !plan.syncConflictOrders?.length
+          ? plan.stopOrderId
+            ? "POSITION_PROTECTED"
+            : "MONITORING"
+          : plan.state;
+      await persist(plan, {
+        pendingMarketExitIds: [],
+        state: nextState,
+        message:
+          "Previously flagged market SELL order(s) are no longer unresolved in SAHI. Monitoring resumed.",
+      });
+    }
+    return false;
+  }
   const ids = exits.map((row) => String(row.order_id ?? row.id ?? "unknown"));
+  const details = exits.map((row) => {
+    const id = String(row.order_id ?? row.id ?? "unknown");
+    const status = String(row.status || row.order_status || "UNKNOWN");
+    const qty = Number(row.qty ?? row.quantity ?? 0);
+    const filled = Number(
+      row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0,
+    );
+    const sym = String(row.symbol || row.trading_symbol || "?");
+    return `${id} (${sym}, ${status}, ${filled}/${qty} filled)`;
+  });
   await persist(plan, {
     state: "BROKER_RECONCILIATION_REQUIRED",
     pendingMarketExitIds: ids,
-    message: `SAHI reports ${ids.length} unresolved market SELL order(s): ${ids.join(", ")}. New entries, exits and trailing paused. Existing broker orders left unchanged. Verify actual position and orders in SAHI.`,
+    message: `SAHI reports ${ids.length} unresolved market SELL order(s): ${details.join("; ")}. New entries, exits and trailing paused. Existing broker orders left unchanged. Verify actual position and orders in SAHI.`,
   });
   return true;
 }
@@ -3605,4 +3643,5 @@ if (process.env.NODE_TEST_CONTEXT)
     partialCandle,
     syncPlan,
     buildLiveTracking,
+    pauseForMarketExits,
   });
