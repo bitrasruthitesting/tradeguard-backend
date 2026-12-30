@@ -62,7 +62,8 @@ async function cancelAndVerify(orderId) {
   const orders = extractOrders(await sahiOrders.orders());
   if (!orders) throw new Error('SAHI order-book response could not confirm cancellation.');
   const remaining = orders.find(row => String(row.order_id) === String(orderId));
-  if (remaining && isActive(remaining)) throw new Error(`SAHI order ${orderId} is still ${normStatus(remaining)} after cancellation request.`);
+  if (!remaining || !['CANCELLED','CANCELED','REJECTED','EXPIRED'].includes(normStatus(remaining))) throw new Error(`SAHI order ${orderId} cancellation is not confirmed (${normStatus(remaining) || 'missing'}).`);
+  return remaining;
 }
 
 function positionFor(positions, symbol) {
@@ -444,10 +445,7 @@ async function protectFilled(plan, order, existingBracket = {}, confirmedPositio
 
 async function syncSelectedBrokerPosition(plan, snapshot, quotes, timestamp, force = false) {
   if (plan.entryOrderId) {
-    if (force) {
-      await persist(plan, { state: 'BROKER_RECONCILIATION_REQUIRED', message: 'A SAHI entry order is still pending. Sync will not adopt or modify a position until that entry is reconciled.' });
-      return 'blocked';
-    }
+    if (force) return 'tracked';
     return 'none';
   }
   if (plan.entrySide && !force) return 'none';
@@ -735,7 +733,7 @@ async function pollPlan(plan, check) {
   plan.fastReentryContext = result.runtime && partialCe && partialPe ? { runtime: result.runtime, bars: { CE: partialCe, PE: partialPe }, quotes, slot: currentSlot, refreshedAt: Date.now() } : null;
 
   if (plan.entryOrderId) {
-    if (['PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED'].includes(plan.state)) return;
+    if (['PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'BROKER_RECONCILIATION_REQUIRED'].includes(plan.state)) return;
     const order = snapshot.orders.find(row => String(row.order_id) === String(plan.entryOrderId));
     const signalIndex = events.findIndex(event => keyFor(event) === plan.signalKey);
     const cancellation = signalIndex >= 0 && events.slice(signalIndex + 1).find(event => ['SIGNAL_INVALIDATED', 'ENTRY_SKIPPED', 'ENTRY_BLOCKED', 'REENTRY_LEVEL_WAIT'].includes(event.type));
@@ -755,7 +753,10 @@ async function pollPlan(plan, check) {
       return;
     }
     if ((cancellation || quoteInvalidated || entryLegAtOrBelowLow || reentryCutoff) && order && isActive(order)) {
-      await cancelAndVerify(plan.entryOrderId);
+      const cancelled = await cancelAndVerify(plan.entryOrderId);
+      const fresh = await getBrokerSnapshot();
+      await trackedEntryStatus(plan, fresh);
+      if (plan.entryOrderId) return;
       const reason = entryLegAtOrBelowLow
         ? 'Entry contract touched or fell below its configured Low; pending SAHI entry cancellation submitted immediately.'
         : reentryCutoff
@@ -770,7 +771,7 @@ async function pollPlan(plan, check) {
       if (partialFill > 0 && isActive(order)) await cancelAndVerify(plan.entryOrderId);
       await protectFilled(plan, order, {}, positionFor(snapshot.positions, plan.entryOrderSymbol)); return;
     }
-    if (order && !isActive(order)) { await persist(plan, { state: 'ENTRY_ORDER_CLOSED', entryOrderId: null, message: `SAHI entry order is ${normStatus(order)}; scanning for a fresh shared-engine signal.` }); return; }
+    if (order && !isActive(order)) { await trackedEntryStatus(plan, snapshot); return; }
     if (!order) throw new Error('Submitted entry order is missing from SAHI order book; automatic retries are disabled until reconciliation.');
     await persist(plan, { state: 'ENTRY_ORDER_PENDING', message: `SAHI entry order ${plan.entryOrderId} is ${normStatus(order) || 'pending'}.` });
     return;
@@ -974,7 +975,7 @@ function launch(plan) {
   const queuedTicks = new Map();
   let run;
   const drain = () => {
-    if (busy) return;
+    if (busy || syncing.has(plan)) return;
     // Alternate under sustained load so neither quotes nor polls starve.
     if (pollRequested && (!lastWasPoll || !queuedTicks.size)) { pollRequested = false; run(); return; }
     const next = queuedTicks.entries().next();
@@ -995,7 +996,7 @@ function launch(plan) {
     }
   };
   run = async () => {
-    if (busy) { pollRequested = true; return; }
+    if (busy || syncing.has(plan)) { pollRequested = true; return; }
     lastWasPoll = true;
     busy = true;
     const check = {};
@@ -1041,7 +1042,7 @@ function launch(plan) {
     }
     run();
   });
-  activeLoops.set(plan.market, { timer, run, plan, bindTicks, unsubscribeTicks, unsubscribeOrders });
+  activeLoops.set(plan.market, { timer, run, plan, bindTicks, unsubscribeTicks, unsubscribeOrders, isBusy: () => busy, drain });
   run();
 }
 
@@ -1053,7 +1054,7 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   const active = activeLoops.get(market);
   if (!active?.plan?.enabled) throw Object.assign(new Error('Start or arm the NIFTY live monitor for the selected contract before syncing SAHI orders.'), { status: 409, code: 'SAHI_PLAN_INACTIVE' });
   const plan = active.plan;
-  if(syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409,code:'SAHI_SYNC_BUSY'});
+  if(active.isBusy()||syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409,code:'SAHI_SYNC_BUSY'});
   syncing.add(plan);
   try {
     const result = await syncPlan(plan,market);
@@ -1062,7 +1063,7 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   } catch (error) {
     recordCheck(plan,'Sync failed',error.code || 'Check broker status');
     throw error;
-  } finally {syncing.delete(plan);}
+  } finally {syncing.delete(plan); active.drain();}
 }
 
 function missingPositionError(plan, snapshot) {
@@ -1098,7 +1099,44 @@ function noPositionSyncResult(plan, snapshot) {
       '. Nothing to sync. No orders changed or trailing started.' };
 }
 
+async function trackedEntryStatus(plan, snapshot) {
+  const id = String(plan.entryOrderId);
+  const order = snapshot.orders.find(row => String(row.order_id) === id);
+  const block = async message => {
+    await persist(plan, {state:'BROKER_RECONCILIATION_REQUIRED', message});
+    throw Object.assign(new Error(message), {status:409,code:'SAHI_RECONCILIATION_REQUIRED'});
+  };
+  if (!order) return block(`Entry ${id} is missing from SAHI. No order was resent.`);
+  const symbol = String(plan.entryOrderSymbol || '').toUpperCase();
+  const symbolOf = row => String(row.symbol || row.trading_symbol || '').toUpperCase();
+  const sideOf = row => String(row.txn_type || row.transaction_type || '').toUpperCase();
+  if (!symbol || symbolOf(order) !== symbol || sideOf(order) !== 'B') return block('Tracked entry identity does not match the broker order.');
+  const filled = Number(order.filled_qty ?? order.filled_quantity ?? order.filledQty ?? NaN);
+  const qty = Number(order.qty ?? order.quantity ?? NaN);
+  if (!Number.isSafeInteger(filled) || !Number.isSafeInteger(qty) || qty <= 0 || filled < 0 || filled > qty) return block('Broker entry quantities are not confirmed.');
+  const rows = snapshot.positions.filter(row => symbolOf(row) === symbol);
+  const net = rows.length === 1 ? Number(rows[0].net_qty ?? rows[0].quantity ?? rows[0].qty) : rows.length ? NaN : 0;
+  if (!Number.isSafeInteger(net) || net < 0) return block('Broker position quantity is ambiguous or short.');
+  const otherOrders = snapshot.orders.filter(row => symbolOf(row) === symbol && String(row.order_id) !== id && isActive(row));
+  const result = (code, synced) => ({market:plan.market,state:plan.state,code,synced,entryOrderId:plan.entryOrderId,message:plan.message});
+  if (isActive(order)) {
+    if (filled || net) return block('Entry has a partial fill or open position while still active. Verify remaining buy quantity and protection in SAHI.');
+    if (otherOrders.length) return block('Other active orders exist for the pending entry contract.');
+    await persist(plan,{state:'ENTRY_ORDER_PENDING',message:`SAHI entry ${id} is ${normStatus(order)}; zero fill confirmed. Monitoring continues.`});
+    return result('SAHI_ENTRY_PENDING',false);
+  }
+  if (['CANCELLED','CANCELED','REJECTED','EXPIRED'].includes(normStatus(order)) && filled === 0 && net === 0 && !otherOrders.length && !plan.stopOrderId && !plan.targetOrderId && !plan.exitOrderId) {
+    await persist(plan,{state:'ENTRY_ORDER_CLOSED',entryOrderId:null,entrySide:null,breakSide:null,entryOrderSymbol:null,entryIsReentry:false,message:`SAHI entry ${id} closed without fill. Original signal remains reserved.`});
+    return result('SAHI_ENTRY_CLOSED',true);
+  }
+  if (isFilled(order) || (['CANCELLED','CANCELED','EXPIRED'].includes(normStatus(order)) && filled > 0)) {
+    return block(`Entry ${id} reports ${filled}/${qty} filled; broker net quantity ${net}. Verify existing stop and target in SAHI before resuming. No duplicate protection was sent.`);
+  }
+  return block(`Entry ${id} has an unconfirmed terminal state: ${normStatus(order)}.`);
+}
+
 async function syncPlan(plan,market) {
+  if (plan.entryOrderId) return trackedEntryStatus(plan, await getBrokerSnapshot());
   const now = Date.now();
   const from = Date.parse(`${plan.date}T00:00:00+05:30`);
   const ids = [plan.contract.CE.id, plan.contract.PE.id];
@@ -1116,6 +1154,7 @@ async function syncPlan(plan,market) {
     plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   }
   const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true);
+  if (result === 'tracked') return trackedEntryStatus(plan,snapshot);
   if (result === 'none') return noPositionSyncResult(plan, snapshot);
   if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409, code: plan.syncConflictOrders?.length ? 'SAHI_EXIT_CONFLICT' : 'SAHI_RECONCILIATION_REQUIRED', details: { conflictOrders: plan.syncConflictOrders || [] } });
   return { market, state: plan.state, message: plan.message, entryOrderIds: plan.brokerEntryOrderIds || [], stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, activeStopPaise: plan.activeStopPaise || null, filledQty: plan.filledQty || null };
@@ -1206,4 +1245,4 @@ module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
 module.exports.noPositionSyncResult = noPositionSyncResult;
 module.exports.reentryCheck = reentryCheck;
-if (process.env.NODE_TEST_CONTEXT) Object.assign(module.exports, {submitEntry, intrabarReentryReady, partialCandle});
+if (process.env.NODE_TEST_CONTEXT) Object.assign(module.exports, {submitEntry, intrabarReentryReady, partialCandle, syncPlan});

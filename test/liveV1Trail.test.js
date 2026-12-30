@@ -158,3 +158,14 @@ test('missing current candles use continuous per-contract ticks without inventin
   tick(1,17000,11000);
   assert.equal(formingCandle(1,slot,slot+17000),null);
 });
+test('manual sync reads the tracked entry without overwriting executor state',async t=>{
+  const {syncPlan}=require('../src/liveExecution');
+  const plan=Object.freeze({market:'NIFTY',entryOrderId:'123',state:'ENTRY_ORDER_PENDING'});
+  const book=[{order_id:'123',status:'Open',filled_qty:0,qty:65}];
+  t.mock.method(orders,'orders',async()=>({orders:book}));
+  const result=await syncPlan(plan,'NIFTY');
+  assert.equal(result.state,'ENTRY_ORDER_PENDING');
+  assert.match(result.message,/OPEN .*0\/65 filled/);
+  book.length=0;
+  await assert.rejects(syncPlan(plan,'NIFTY'),{code:'SAHI_TRACKED_ENTRY_MISSING'});
+});
