@@ -218,6 +218,71 @@ function firstSignal(plan, pair, quotes, history, now) {
   };
 }
 
+// Broker-flat live re-entry pre-arms at the next configured rung strictly above
+// live LTP (High or T1-T7) without waiting for candle close or a phantom replay
+// trade to hit its stop.
+function liveReentrySignal(plan, pair, quotes, history, now) {
+  if (strategyEngine.isReentryCutoffReached(plan.market, now)) return null;
+  const session = strategyEngine.createSession(plan.config);
+  const prices = {};
+  for (const side of ["CE", "PE"]) {
+    const q = quoteFor(quotes, pair[side].id);
+    const age = now - Number(q?.last_trade_time);
+    prices[side] = quoteLtpPaise(q);
+    if (
+      !(age >= 0 && age <= 10000) ||
+      !Number.isSafeInteger(prices[side]) ||
+      prices[side] <= 0
+    )
+      return null;
+  }
+  const breaks = ["CE", "PE"].filter(
+    (k) =>
+      prices[k] <
+      session.levels[k].lowPaise - session.minimumBreakBelowLowPaise,
+  );
+  if (
+    breaks.length !== 1 ||
+    session.executedOrders + 1 >= session.maxDailyOrderCount
+  )
+    return null;
+  const breakSide = breaks[0],
+    entrySide = breakSide === "CE" ? "PE" : "CE";
+  const level = session.levels[entrySide],
+    ltp = prices[entrySide];
+  if (ltp <= level.lowPaise) return null;
+  const targetsAboveHigh = level.targetsPaise.filter(
+    (value) => value > level.highPaise,
+  );
+  const rawTrigger =
+    ltp < level.highPaise
+      ? level.highPaise
+      : (targetsAboveHigh.find((value) => value > ltp) ?? null);
+  if (!rawTrigger) return null;
+  const tickPaise = Number(plan.config.tickSizePaise || 5);
+  const triggerPaise = Math.ceil(rawTrigger / tickPaise) * tickPaise;
+  const stopPaise = strategyEngine.structureStop(
+    session,
+    history || { CE: [], PE: [] },
+    entrySide,
+    triggerPaise,
+  );
+  if (!(stopPaise > 0 && stopPaise < triggerPaise)) return null;
+  return {
+    type: "REENTRY_SIGNAL",
+    intrabarLiveReentry: true,
+    timestamp: Math.floor(now / 300000) * 300000,
+    entrySide,
+    breakSide,
+    quantity: session.risk.quantity,
+    triggerPaise,
+    stopPaise,
+    isReentry: true,
+    orderReady: true,
+    entryReason: "Broker-flat live breakout re-entry pre-armed at next configured rung",
+  };
+}
+
 async function tryFirstEntry(plan, tick) {
   let quotes = firstEntryQuotes.get(plan);
   if (
@@ -325,21 +390,23 @@ async function selectLiveEntry(plan, source) {
       peCandles = completed(pe);
     if (
       !source.intrabarFirst &&
+      !source.intrabarLiveReentry &&
       [ceCandles, peCandles].some((rows) => rows.at(-1)?.[0] !== slot - 300000)
     )
       continue;
     // Rerun the unchanged V1 strategy on this pair, including cooldown, wick
     // and re-entry rules. Never copy a trigger or stop from another strike.
-    const replay = source.intrabarFirst
-      ? {
-          runtime: {
-            history: {
-              CE: ceCandles.map(strategyEngine.normalizeCandle),
-              PE: peCandles.map(strategyEngine.normalizeCandle),
+    const replay =
+      source.intrabarFirst || source.intrabarLiveReentry
+        ? {
+            runtime: {
+              history: {
+                CE: ceCandles.map(strategyEngine.normalizeCandle),
+                PE: peCandles.map(strategyEngine.normalizeCandle),
+              },
             },
-          },
-        }
-      : runBacktest({
+          }
+        : runBacktest({
           date: plan.date,
           config: plan.config,
           ceCandles,
@@ -365,8 +432,10 @@ async function selectLiveEntry(plan, source) {
     };
     let signal = source.intrabarFirst
       ? firstSignal(plan, pair, quotes, replay.runtime.history, now)
-      : latestUnresolvedSignal(replay.events, now);
-    if (source.isReentry && source.timestamp === slot) {
+      : source.intrabarLiveReentry
+        ? liveReentrySignal(plan, pair, quotes, replay.runtime.history, now)
+        : latestUnresolvedSignal(replay.events, now);
+    if (source.isReentry && !source.intrabarLiveReentry && source.timestamp === slot) {
       const bars = {
         CE: partialCandle(ce, quoteFor(quotes, pair.CE.id), slot, pair.CE.id),
         PE: partialCandle(pe, quoteFor(quotes, pair.PE.id), slot, pair.PE.id),
@@ -557,7 +626,7 @@ async function submitEntry(plan, signal, quotes) {
     message: entryMessage,
   });
   if (
-    (plan.dynamicExpiry || signal.intrabarFirst) &&
+    (plan.dynamicExpiry || signal.intrabarFirst || signal.intrabarLiveReentry) &&
     (!canRoute(plan, signal) ||
       (plan.dynamicExpiry &&
         Date.now() - Number(plan.strikeSelection?.at || 0) > 3000) ||
@@ -780,7 +849,21 @@ async function tryFastReentry(plan, tick = null) {
       quotes = quotesWithTick(plan, quotes, tick.instrument_id, tick);
     }
   }
-  const signal = intrabarReentryReady(context.runtime, bars);
+  let signal = intrabarReentryReady(context.runtime, bars);
+  if (
+    !signal &&
+    (context.runtime?.session?.position ||
+      context.runtime?.session?.reentryEligible ||
+      plan.lastClosedAtSlot)
+  ) {
+    signal = liveReentrySignal(
+      plan,
+      plan.contract,
+      quotes,
+      context.runtime?.history || plan.latestStrategyHistory || { CE: [], PE: [] },
+      Date.now(),
+    );
+  }
   if (!signal) return false;
   const breakQuote = quoteFor(quotes, plan.contract[signal.breakSide].id);
   const breakLtp = quoteLtpPaise(breakQuote);
@@ -1766,7 +1849,12 @@ function computeNextMove(plan, snap, session, now) {
   }
   const ceLtp = snap.ce.ltpPaise;
   const peLtp = snap.pe.ltpPaise;
-  if (session?.reentryEligible || session?.pending?.isReentry || plan.lastClosedAtSlot) {
+  if (
+    session?.reentryEligible ||
+    session?.pending?.isReentry ||
+    session?.position ||
+    plan.lastClosedAtSlot
+  ) {
     if (session?.cooldownUntilTimestamp && now < session.cooldownUntilTimestamp) {
       const until = new Date(session.cooldownUntilTimestamp).toLocaleTimeString(
         "en-IN",
@@ -1803,10 +1891,40 @@ function computeNextMove(plan, snap, session, now) {
       };
     }
     if (session?.position) {
+      const ghostQuotes = {
+        data: {
+          [plan.contract.CE.id]: {
+            last_trade_price: snap.ce.ltpPaise,
+            last_trade_time: snap.ce.lastTradeTime,
+          },
+          [plan.contract.PE.id]: {
+            last_trade_price: snap.pe.ltpPaise,
+            last_trade_time: snap.pe.lastTradeTime,
+          },
+        },
+      };
+      const nextLive = liveReentrySignal(
+        plan,
+        plan.contract,
+        ghostQuotes,
+        plan.latestStrategyHistory || { CE: [], PE: [] },
+        now,
+      );
+      if (nextLive) {
+        const label =
+          nextLive.triggerPaise <= legLevelsFor(plan, nextLive.entrySide).highPaise
+            ? "High"
+            : targetLabelFor(plan, nextLive.entrySide, nextLive.triggerPaise);
+        const otherRec = legLevelsFor(plan, nextLive.breakSide).recoveryPaise;
+        return {
+          mode: "REENTRY_WATCH",
+          nextMove: `SAHI is flat (replay still tracks an older trade). Live re-entry watch (T1–T7): pre-arming ${nextLive.entrySide} at ${label} ${fmtRs(nextLive.triggerPaise)} (limit ${fmtRs(nextLive.triggerPaise + Number(plan.config?.stopLimitOffsetPaise || 50))}) while ${nextLive.breakSide} stays below ${fmtRs(otherRec)}.`,
+        };
+      }
       return {
         mode: "REENTRY_WATCH",
         nextMove:
-          "V1 replay still shows an open trade; live re-entry watch resumes once it exits. Verify SAHI positions separately.",
+          "SAHI is flat (replay still tracks an older trade). Live re-entry watch active (T1–T7); waiting for fresh quotes and a configured rung above current LTP.",
       };
     }
     return {
@@ -3644,4 +3762,5 @@ if (process.env.NODE_TEST_CONTEXT)
     syncPlan,
     buildLiveTracking,
     pauseForMarketExits,
+    liveReentrySignal,
   });

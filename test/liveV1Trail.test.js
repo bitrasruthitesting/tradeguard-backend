@@ -359,3 +359,26 @@ test('pauseForMarketExits ignores filled MKT sells, reports details and auto-cle
   assert.deepEqual(plan.pendingMarketExitIds,[]);
   assert.equal(plan.state,'POSITION_PROTECTED');
 });
+
+test('broker-flat live re-entry bypasses phantom replay trade and pre-arms T5 immediately',()=>{
+  const {liveReentrySignal,buildLiveTracking}=require('../src/liveExecution');
+  const now=Date.parse('2026-12-30T13:23:00+05:30');
+  const plan={market:'NIFTY',state:'MONITORING',
+    contract:{CE:{id:1,symbol:'NIFTY05JAN27C25400'},PE:{id:2,symbol:'NIFTY05JAN27P25400'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,
+      highPaise:18293,lowPaise:12542,targetsPaise:[21100,24000,26900,29700,32600,36000,39000],
+      estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0}};
+  const quotes={data:{1:{last_trade_price:6400,last_trade_time:now},2:{last_trade_price:32390,last_trade_time:now}}};
+  const sig=liveReentrySignal(plan,plan.contract,quotes,{CE:[],PE:[]},now);
+  assert.equal(sig.isReentry,true);
+  assert.equal(sig.intrabarLiveReentry,true);
+  assert.equal(sig.entrySide,'PE');
+  assert.equal(sig.breakSide,'CE');
+  assert.equal(sig.triggerPaise,32600);
+  const snap=buildLiveTracking(plan,quotes,{reentryEligible:false,position:{side:'PE'}},now);
+  assert.equal(snap.mode,'REENTRY_WATCH');
+  assert.match(snap.nextMove,/SAHI is flat/);
+  assert.match(snap.nextMove,/pre-arming PE at T5 ₹326\.00/);
+  // Past 3:15 pm cutoff must block live re-entry.
+  assert.equal(liveReentrySignal(plan,plan.contract,quotes,{CE:[],PE:[]},Date.parse('2026-12-30T15:15:00+05:30')),null);
+});
