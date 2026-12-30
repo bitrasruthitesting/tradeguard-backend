@@ -599,7 +599,13 @@ function confirmedBracket(plan, snapshot) {
     Number(target.price) === targetLimitPaise(final, plan.config.tickSizePaise);
 }
 
-async function pollPlan(plan) {
+const activity = new WeakMap();
+function recordCheck(plan, kind, message) {
+  const rows = activity.get(plan) || [];
+  rows.unshift({at: Date.now(), kind, message});
+  activity.set(plan, rows.slice(0, 60));
+}
+async function pollPlan(plan, check) {
   if (!liveArm.status(mongoStore.todayIST()).armed || plan.date !== mongoStore.todayIST() || !plan.enabled) return;
   if (!sahiOrders.status().writeEnabled) { await persist(plan, { state: 'WRITE_DISABLED', message: 'SAHI_LIVE_ORDERS_ENABLED is false; monitoring remains read-only.' }); return; }
   const now = Date.now();
@@ -615,6 +621,16 @@ async function pollPlan(plan) {
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce); const peRows = complete(pe);
   const paired=ceRows.length&&peRows.length;
+  const closes = new Set(peRows.map(row=>Number(row[0])));
+  const last = ceRows.filter(row=>closes.has(Number(row[0]))).at(-1);
+  const prices = ids.map(id=>{
+    const q = quoteFor(quotes,id);
+    const price = quoteLtpPaise(q);
+    const age = Date.now()-Number(q?.last_trade_time);
+    return price>0 ? '₹'+(price/100).toFixed(2)+(age>=0 && age<=10000?'':' (freshness unverified)') : 'unavailable';
+  });
+  check.message = plan.contract.CE.symbol+' '+prices[0]+' · '+plan.contract.PE.symbol+' '+prices[1]+
+    (last ? ' · Last paired close '+new Date(Number(last[0])+300000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})+' IST' : ' · No paired closed candle');
   const result = paired ? runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true })
     : {events:[],runtime:null};
   if(!paired&&!plan.latestStrategyHistory)plan.latestStrategyHistory={CE:[],PE:[]};
@@ -866,14 +882,18 @@ function launch(plan) {
   if (activeLoops.has(plan.market)) return;
   let busy = false;
   let pollRequested = false;
+  let lastWasPoll = false;
   const queuedTicks = new Map();
   let run;
   const drain = () => {
     if (busy) return;
+    // Alternate under sustained load so neither quotes nor polls starve.
+    if (pollRequested && (!lastWasPoll || !queuedTicks.size)) { pollRequested = false; run(); return; }
     const next = queuedTicks.entries().next();
     if (!next.done) {
       const [instrumentId, tick] = next.value;
       queuedTicks.delete(instrumentId);
+      lastWasPoll = false;
       busy = true;
       trailStopOnLiveTick(plan, tick).then(async() => {
         if(!await tryFirstEntry(plan,tick))await tryFastReentry(plan,tick);
@@ -885,13 +905,18 @@ function launch(plan) {
       }).finally(() => { busy = false; drain(); });
       return;
     }
-    if (pollRequested) { pollRequested = false; run(); }
   };
   run = async () => {
     if (busy) { pollRequested = true; return; }
+    lastWasPoll = true;
     busy = true;
-    try { await pollPlan(plan); }
+    const check = {};
+    try {
+      await pollPlan(plan, check);
+      recordCheck(plan, check.message ? 'Poll' : 'Skipped', check.message ? check.message+' · '+plan.state : 'Check daily arm and order access.');
+    }
     catch (error) {
+      recordCheck(plan,'Poll failed', 'Check market data and broker status. See backend logs.');
       const uncertain = ['ENTRY_SUBMISSION_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'TARGET_RECONCILE_REQUIRED', 'EXIT_SUBMISSION_PENDING', 'RECONCILE_REQUIRED', 'STOP_MODIFICATION_PENDING'].includes(plan.state);
       if (!uncertain && !['BROKER_RECONCILIATION_REQUIRED','POSITION_PROTECTED'].includes(plan.state)) await persist(plan, { state: 'EXECUTION_ERROR', message: `${error.message} No broker write is pending; monitoring will retry the data check.` }).catch(() => {});
       console.error(`${plan.market} live executor ${uncertain ? 'requires broker reconciliation' : 'poll error'}: ${error.message}`);
@@ -942,7 +967,14 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   const plan = active.plan;
   if(syncing.has(plan)||selecting.get(plan)===Infinity)throw Object.assign(Error('Live selection or sync in progress. Retry shortly.'),{status:409,code:'SAHI_SYNC_BUSY'});
   syncing.add(plan);
-  try { return await syncPlan(plan,market); } finally {syncing.delete(plan);}
+  try {
+    const result = await syncPlan(plan,market);
+    recordCheck(plan,'Sync',result.message);
+    return result;
+  } catch (error) {
+    recordCheck(plan,'Sync failed',error.code || 'Check broker status');
+    throw error;
+  } finally {syncing.delete(plan);}
 }
 
 function missingPositionError(plan, snapshot) {
@@ -1041,6 +1073,7 @@ function resumeArmedPlans() {
   mongoStore.activeLivePlans(mongoStore.todayIST()).then(plans => plans.filter(plan => plan.market === 'NIFTY').forEach(launch)).catch(error => console.error(`Could not restore armed live plans: ${error.message}`));
 }
 function status() { return [...activeLoops.values()].map(({ plan }) => ({ market: plan.market, date: plan.date, enabled: plan.enabled, state: plan.state, message: plan.message, updatedAt: plan.updatedAt || null, entryOrderId: plan.entryOrderId || null, stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, nextTargetPaise: plan.nextTargetPaise || null, activeStopPaise: plan.activeStopPaise || null,
+  checks:activity.get(plan)||[], pollIntervalMs:TICK_MS,
   dynamicStrikes:Boolean(plan.dynamicExpiry), strikeSelection:plan.strikeSelection, monitoredPair:plan.dynamicExpiry?plan.contract:undefined })); }
 async function disarm() {
   const activePlans = [...activeLoops.values()].map(({ plan }) => plan);
