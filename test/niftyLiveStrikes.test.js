@@ -136,3 +136,17 @@ test('resume trailing only for the exact broker-confirmed bracket',()=>{
   assert.equal(check([stop,{...target,price:26795}]),false);
   assert.equal(check([stop,target]),true);
 });
+test('sync distinguishes flat positions, other strikes and outstanding orders',()=>{
+  const {missingPositionError}=require('../src/liveExecution');
+  const symbol='NIFTY05JAN27C25400';
+  const plan={contract:{CE:{symbol},PE:{symbol:'NIFTY05JAN27P25400'}}};
+  const snapshot={positions:[{symbol,net_qty:0}],orders:[]};
+  const error=()=>missingPositionError(plan,snapshot);
+  assert.match(error().message,/zero net quantity/);
+  assert.equal(error().code,'SAHI_NO_OPEN_POSITION');
+  snapshot.positions.push({symbol:'NIFTY05JAN27C25500',net_qty:65});
+  assert.equal(error().code,'SAHI_POSITION_MISMATCH');
+  snapshot.orders.push({symbol,order_id:'123',status:'Open'});
+  assert.equal(error().code,'SAHI_POSITION_MISSING_WITH_ORDERS');
+  assert.deepEqual(error().details.activeOrderIds,['123']);
+});

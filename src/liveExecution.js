@@ -966,6 +966,27 @@ async function syncBrokerOrders(marketInput = 'NIFTY') {
   try { return await syncPlan(plan,market); } finally {syncing.delete(plan);}
 }
 
+function missingPositionError(plan, snapshot) {
+  const legs = [plan.contract.CE, plan.contract.PE];
+  const symbols = legs.map(leg => leg.symbol.toUpperCase());
+  const symbolOf = row => String(row.symbol || row.trading_symbol || '').trim().toUpperCase();
+  const qty = row => Number(row.net_qty ?? row.quantity ?? row.qty);
+  const relevant = snapshot.positions.filter(row => symbolOf(row).startsWith('NIFTY') ||
+    legs.some(leg => leg.id != null && String(row.instrument_id) === String(leg.id)));
+  const open = relevant.filter(row => qty(row) !== 0)
+    .map(row => `${symbolOf(row) || row.instrument_id} (${row.product || '?'}, net ${Number.isFinite(qty(row)) ? qty(row) : 'unknown'})`);
+  const pending = snapshot.orders.filter(row => symbols.includes(symbolOf(row)) && isActive(row));
+  const flat = relevant.filter(row => symbols.includes(symbolOf(row)) && qty(row) === 0);
+  const reason = flat.length ? `SAHI reports zero net quantity for ${flat.map(symbolOf).join(', ')}.` : 'No matching open position returned by SAHI.';
+  const message = [reason, `Monitoring ${symbols.join(' / ')}.`,
+    open.length ? `Other or unmatched NIFTY rows: ${open.join(', ')}.` : '',
+    pending.length ? `Check ${pending.length} active order(s) on this pair in SAHI immediately.` : '',
+    'No orders changed. Trailing not confirmed.'].filter(Boolean).join(' ');
+  return Object.assign(new Error(message), { status: 409,
+    code: pending.length ? 'SAHI_POSITION_MISSING_WITH_ORDERS' : open.length ? 'SAHI_POSITION_MISMATCH' : 'SAHI_NO_OPEN_POSITION',
+    details: { symbols, open, activeOrderIds: pending.map(row => String(row.order_id)) } });
+}
+
 async function syncPlan(plan,market) {
   const now = Date.now();
   const from = Date.parse(`${plan.date}T00:00:00+05:30`);
@@ -984,7 +1005,7 @@ async function syncPlan(plan,market) {
     plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   }
   const result = await syncSelectedBrokerPosition(plan, snapshot, quotes, now, true, { CE: ceRows, PE: peRows });
-  if (result === 'none') throw Object.assign(new Error('SAHI returned no open position for the selected NIFTY CE/PE contracts. Nothing was changed.'), { status: 404 });
+  if (result === 'none') throw missingPositionError(plan, snapshot);
   if (result === 'blocked') throw Object.assign(new Error(plan.message || 'SAHI orders need reconciliation before sync.'), { status: 409, details: { conflictOrders: plan.syncConflictOrders || [] } });
   return { market, state: plan.state, message: plan.message, entryOrderIds: plan.brokerEntryOrderIds || [], stopOrderId: plan.stopOrderId || null, targetOrderId: plan.targetOrderId || null, activeStopPaise: plan.activeStopPaise || null, filledQty: plan.filledQty || null };
 }
@@ -1068,4 +1089,4 @@ async function disarm() {
   return { stopped: true };
 }
 
-module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders, extractOrders, confirmedBracket };
+module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders, extractOrders, confirmedBracket, missingPositionError };
