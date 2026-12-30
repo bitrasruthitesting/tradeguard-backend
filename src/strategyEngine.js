@@ -414,3 +414,4 @@ function targetTrailStop(stop, entry, targets, hits, pct, tick) {
   return Math.max(stop, riskManager.floorTick(level, tick));
 }
 module.exports.targetTrailStop = targetTrailStop;
+module.exports.canStartNewEntry = canStartNewEntry;

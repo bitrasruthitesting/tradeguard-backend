@@ -623,6 +623,27 @@ function recordCheck(plan, kind, message) {
   rows.unshift({at: Date.now(), kind, message});
   activity.set(plan, rows.slice(0, 60));
 }
+function reentryCheck(plan, session, signal, now, hasBars) {
+  if (plan.entryOrderId) return 'Broker entry ID '+plan.entryOrderId+' · check SAHI order status';
+  if (/RECONCIL|PENDING|PROTECTION_FAILED|POSITION_PROTECTED|STRIKE_WAIT|WRITE_DISABLED|SIGNAL_CANCELLED/.test(plan.state))
+    return plan.message || plan.state;
+  if (plan.stopOrderId || plan.targetOrderId || plan.exitOrderId) return 'Broker exit order still tracked';
+  if (strategyEngine.isReentryCutoffReached('NIFTY',now)) return '3:15 pm IST re-entry cutoff reached';
+  if (!session) return 'Waiting for paired completed candles';
+  if (signal && keyFor(signal) === plan.lastSignalKey) return 'Signal already reserved or submitted. Check broker history';
+  if (session.position) return 'V1 replay has an open trade. Re-entry waits for its exit. Verify the actual SAHI position separately';
+  if (!session.reentryEligible && !session.pending?.isReentry) return 'No V1 re-entry watch active · '+session.state;
+  if (!session.pending) {
+    const gate = strategyEngine.canStartNewEntry(session,Math.floor(now/300000)*300000);
+    if (!gate.ok) return 'V1 guard · '+gate.reason;
+  }
+  if (signal?.isReentry) return 'V1 signal available · broker submission unconfirmed';
+  if (!hasBars) return 'Current CE/PE candle pair unavailable for intrabar checks';
+  if (session.pending?.waitingForHighRetest) return 'Waiting for High retest or strong green continuation';
+  if (session.pending) return 'Waiting for entry confirmation · '+session.pending.entrySide+' ₹'+(session.pending.triggerPaise/100).toFixed(2);
+  return 'Scanning both legs · no ready V1 re-entry on the last completed candle';
+}
+
 async function pollPlan(plan, check) {
   if (!liveArm.status(mongoStore.todayIST()).armed || plan.date !== mongoStore.todayIST() || !plan.enabled) return;
   if (!sahiOrders.status().writeEnabled) { await persist(plan, { state: 'WRITE_DISABLED', message: 'SAHI_LIVE_ORDERS_ENABLED is false; monitoring remains read-only.' }); return; }
@@ -668,6 +689,7 @@ async function pollPlan(plan, check) {
   plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
+  check.reentry = () => reentryCheck(plan, session, recentSignal, now, plan.fastReentryContext?.slot === Math.floor(now/300000)*300000);
   firstEntryQuotes.delete(plan);
   const syncResult = await syncSelectedBrokerPosition(plan, snapshot, quotes, now);
   if (syncResult === 'blocked') return;
@@ -944,7 +966,7 @@ function launch(plan) {
     const check = {};
     try {
       await pollPlan(plan, check);
-      recordCheck(plan, check.message ? 'Poll' : 'Skipped', check.message ? check.message+' · '+plan.state : 'Check daily arm and order access.');
+      recordCheck(plan, check.message ? 'Poll' : 'Skipped', check.message ? check.message+' · '+plan.state+' · Re-entry: '+check.reentry() : 'Check daily arm and order access.');
     }
     catch (error) {
       recordCheck(plan,'Poll failed', 'Check market data and broker status. See backend logs.');
@@ -1148,4 +1170,5 @@ module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders
 
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
 module.exports.noPositionSyncResult = noPositionSyncResult;
+module.exports.reentryCheck = reentryCheck;
 if (process.env.NODE_TEST_CONTEXT) module.exports.submitEntry = submitEntry;

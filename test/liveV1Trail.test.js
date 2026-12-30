@@ -94,3 +94,17 @@ test('a deferred re-entry releases only the unsent reservation, never an uncerta
   assert.equal(plan.state,'ENTRY_SUBMISSION_PENDING');
   assert.equal(plan.lastSignalKey,'ENTRY_ORDER_READY:1:CE:PE');
 });
+test('poll diagnostics distinguish replay gates from actual broker orders without changing state',()=>{
+  const {reentryCheck}=require('../src/liveExecution');
+  const now=Date.parse('2026-12-30T11:18:00+05:30');
+  const plan=Object.freeze({state:'MONITORING'});
+  const session=Object.freeze({reentryEligible:true,executedOrders:2,maxDailyOrderCount:30,tradesStarted:1,maxTradesPerDay:10,cooldownUntilTimestamp:0});
+  const read=(changes={},state={})=>reentryCheck({...plan,...state},{...session,...changes},null,now,true);
+  assert.match(read(),/Scanning/);
+  assert.match(read({cooldownUntilTimestamp:now+60000}),/LOSS_COOLDOWN/);
+  assert.match(read({maxTradesPerDay:1}),/ENTRY_LIMIT/);
+  assert.match(read({position:{}}),/replay has an open trade/);
+  assert.match(read({pending:{waitingForHighRetest:true}}),/retest/);
+  assert.match(read({},{entryOrderId:'123'}),/Broker entry ID 123/);
+  assert.match(read({},{state:'STRIKE_WAIT',message:'Missing Greeks'}),/Missing Greeks/);
+});
