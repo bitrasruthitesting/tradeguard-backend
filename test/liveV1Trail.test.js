@@ -260,3 +260,45 @@ test('sellStopLimitPrice floors penny triggers and trail accepts higher broker c
   await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:14100});
   assert.equal(plan.activeStopPaise,10510);
 });
+
+test('re-entry stages at T3 through T7 when rules pass and preserves earliest touched on span',()=>{
+  const strategy=require('../src/strategyEngine');
+  const {intrabarReentryReady}=require('../src/liveExecution');
+  const config={market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,
+    highPaise:18293,lowPaise:12542,targetsPaise:[21100,24000,26900,29700,32600,36000,39000],
+    estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0};
+  const start=Date.parse('2026-12-30T11:50:00+05:30');
+  const history={
+    CE:[1,2,3].map(i=>({timestamp:start-i*300000,open:11000,high:11400,low:10600,close:10800,volume:100})),
+    PE:[1,2,3].map(i=>({timestamp:start-i*300000,open:23000,high:23500,low:22800,close:23200,volume:100}))
+  };
+  const run=(open,high,low,close,volume=200)=>{
+    const session=strategy.createSession(config);
+    session.reentryEligible=true;
+    const CE={timestamp:start,open:11200,high:11400,low:11000,close:11370,volume:100};
+    const PE={timestamp:start,open,high,low,close,volume};
+    return intrabarReentryReady({session,history},{CE,PE});
+  };
+  // Between T2 (24000) and T3 (26900) with strong green + volume -> stages at T3.
+  assert.equal(run(24500,26000,24400,25800).triggerPaise,26900);
+  // Between T6 (36000) and T7 (39000) with strong green + volume -> stages at T7.
+  assert.equal(run(36500,38500,36400,38200).triggerPaise,39000);
+  // Spanning T1 and T2 -> keeps earliest touched target (T1).
+  const spanSession=strategy.createSession(config);
+  spanSession.reentryEligible=true;
+  strategy.advance(spanSession,{
+    CE:{timestamp:start,open:11200,high:11400,low:11000,close:11370,volume:100},
+    PE:{timestamp:start,open:20500,high:25000,low:20400,close:24600,volume:200}
+  },{history});
+  assert.equal(spanSession.pending.triggerPaise,21100);
+  // Above T7 (39000) -> no target left, waits for High retest instead of staging below market.
+  const pastT7=strategy.createSession(config);
+  pastT7.reentryEligible=true;
+  strategy.advance(pastT7,{
+    CE:{timestamp:start,open:11200,high:11400,low:11000,close:11370,volume:100},
+    PE:{timestamp:start,open:39500,high:40500,low:39400,close:40300,volume:200}
+  },{history});
+  assert.equal(pastT7.pending.waitingForHighRetest,true);
+  // Between T2 and T3 without volume expansion -> blocked (does not stage).
+  assert.equal(run(24500,26000,24400,25800,100),null);
+});

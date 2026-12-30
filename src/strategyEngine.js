@@ -136,7 +136,10 @@ function reentryLevelForCandle(levels, candle) {
 const targetsAboveHigh = levels.targetsPaise.filter(value => value > levels.highPaise);
 // Use the earliest configured target touched by this candle. A candle that
 // spans T1 and T2 must not skip T1 and move the re-entry trigger to T2.
-return targetsAboveHigh.find(value => candle.high >= value) ?? targetsAboveHigh[0] ?? null;
+if (!targetsAboveHigh.length) return null;
+const touched = targetsAboveHigh.find(value => candle.low <= value && candle.high >= value);
+if (touched != null) return touched;
+return targetsAboveHigh.find(value => value > candle.high) ?? null;
 }
 function rewardRisk(session, side, entryPaise, stopPaise, quantity, effectiveTargetsPaise) {
 if (!effectiveTargetsPaise.length) return { ratio: 0, netRewardInr: 0, netRiskInr: 0 };
@@ -305,6 +308,8 @@ const strongContinuation = isStrongGreen(entryBar);
 if (!strongContinuation) return session;
 const nextLevel = reentryLevelForCandle(session.levels[setup.entrySide], entryBar);
 if (!nextLevel) return session;
+const needsVolumeAtNext = nextLevel >= session.levels[setup.entrySide].targetsPaise[0];
+if (needsVolumeAtNext && !hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide)) return session;
 setup.waitingForHighRetest = false;
 setup.triggerPaise = nextLevel;
 setup.limitPaise = riskManager.ceilTick(setup.triggerPaise + session.stopLimitOffsetPaise, session.risk.tickSizePaise);
@@ -397,7 +402,7 @@ const entryReason = waitForHighRetest
 : alreadyAboveHigh && continuationConfirmed
 ? (isReentry ? `Strong green re-entry continuation; wait for configured level ${priceText(nextReentryLevel)}` : `Already above High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`)
 : `${entrySide} configured High retest/continuation`;
-session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, entryReferencePaise: reference, entryReason, isReentry, waitingForHighRetest: waitForHighRetest, highRetestObserved: false, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
+session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, stopPaise, entryReferencePaise: reference, entryReason, isReentry, waitingForHighRetest: waitForHighRetest, highRetestObserved: false, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
 session.state = 'WAITING_FOR_TRIGGER';
 const breakDistancePaise = session.levels[breakSide].lowPaise - bars[breakSide].high;
 const eventType = isReentry ? 'REENTRY_SIGNAL' : 'SIGNAL';
