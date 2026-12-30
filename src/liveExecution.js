@@ -158,7 +158,7 @@ async function selectLiveEntry(plan, source) {
     const quotes={data:{[pair[source.entrySide].id]:current.leg,[pair[source.breakSide].id]:current.opposite}};
     let signal=source.intrabarFirst?firstSignal(plan,pair,quotes,replay.runtime.history,now):latestUnresolvedSignal(replay.events,now);
     if(source.isReentry && source.timestamp===slot){
-      const bars={CE:partialCandle(ce,quoteFor(quotes,pair.CE.id),slot),PE:partialCandle(pe,quoteFor(quotes,pair.PE.id),slot)};
+      const bars={CE:partialCandle(ce,quoteFor(quotes,pair.CE.id),slot,pair.CE.id),PE:partialCandle(pe,quoteFor(quotes,pair.PE.id),slot,pair.PE.id)};
       signal=bars.CE&&bars.PE&&intrabarReentryReady(replay.runtime,bars);
     }
     if(!signal || signal.entrySide!==source.entrySide || signal.breakSide!==source.breakSide ||
@@ -255,16 +255,22 @@ async function submitEntry(plan, signal, quotes) {
   await persist(plan, { state: 'ENTRY_ORDER_PENDING', entryOrderId: ids[0], entryOrderSymbol: instrument.symbol, signalKey: keyFor(signal), entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, lastEventTimestamp: signal.timestamp, message: `SAHI SL-LMT entry submitted for ${side}; trigger ₹${paiseToRupees(prices.trigger).toFixed(2)}, limit ₹${paiseToRupees(prices.limit).toFixed(2)}.` });
 }
 
-function partialCandle(response, quote, timestamp) {
+function partialCandle(response, quote, timestamp, id) {
   const rows = response?.candles || [];
   const raw = rows.find(row => Number(Array.isArray(row) ? row[0] : row?.timestamp) === timestamp);
-  if (!raw) return null;
-  const candle = strategyEngine.normalizeCandle(raw);
+  const observed = liveStreams.formingCandle(id,timestamp);
+  if (!raw && !observed) return null;
+  const candle = raw ? strategyEngine.normalizeCandle(raw) : observed;
+  if (raw && observed) {
+    candle.high = Math.max(candle.high, observed.high);
+    candle.low = Math.min(candle.low, observed.low);
+    candle.close = observed.close;
+  }
   const ltp = quoteLtpPaise(quote);
-  if (ltp > 0) {
+  if (ltp > 0 && quote.last_trade_time >= timestamp && quote.last_trade_time < timestamp+300000) {
     candle.high = Math.max(candle.high, ltp);
     candle.low = Math.min(candle.low, ltp);
-    candle.close = ltp;
+    if (!observed || quote.last_trade_time >= observed.observedAt) candle.close = ltp;
   }
   return candle;
 }
@@ -310,6 +316,18 @@ async function tryFastReentry(plan, tick = null) {
   if (plan.entryOrderId || ['ENTRY_SUBMISSION_PENDING', 'ENTRY_ORDER_PENDING', 'PROTECTION_SUBMISSION_PENDING', 'PROTECTION_FAILED', 'POSITION_PROTECTED', 'EXIT_PENDING', 'RECONCILE_REQUIRED', 'TARGET_RECONCILE_REQUIRED', 'BROKER_RECONCILIATION_REQUIRED'].includes(plan.state)) return false;
   const bars = structuredClone(context.bars);
   let quotes = context.quotes;
+  for (const leg of ['CE','PE']) {
+    const id = plan.contract[leg].id;
+    const observed = liveStreams.formingCandle(id,context.slot);
+    if (bars[leg].observedAt && !observed) return false;
+    if (!observed) continue;
+    bars[leg].high = Math.max(bars[leg].high,observed.high);
+    bars[leg].low = Math.min(bars[leg].low,observed.low);
+    if (observed.observedAt >= (quoteFor(quotes,id)?.last_trade_time || 0)) {
+      bars[leg].close = observed.close;
+      quotes = quotesWithTick(plan,quotes,id,{last_trade_price:observed.close,last_trade_time:observed.observedAt});
+    }
+  }
   if (tick) {
     const side = String(tick.instrument_id) === String(plan.contract.CE.id) ? 'CE' : String(tick.instrument_id) === String(plan.contract.PE.id) ? 'PE' : null;
     if (!side || !bars[side]) return false;
@@ -317,8 +335,10 @@ async function tryFastReentry(plan, tick = null) {
     if (!(price > 0)) return false;
     bars[side].high = Math.max(bars[side].high, price);
     bars[side].low = Math.min(bars[side].low, price);
-    bars[side].close = price;
-    quotes = quotesWithTick(plan, quotes, tick.instrument_id, tick);
+    if (tick.last_trade_time >= (quoteFor(quotes,tick.instrument_id)?.last_trade_time || context.slot)) {
+      bars[side].close = price;
+      quotes = quotesWithTick(plan, quotes, tick.instrument_id, tick);
+    }
   }
   const signal = intrabarReentryReady(context.runtime, bars);
   if (!signal) return false;
@@ -708,8 +728,10 @@ async function pollPlan(plan, check) {
   if (syncResult === 'blocked') return;
   const currentPosition = positionFor(snapshot.positions, plan.entryOrderSymbol || (plan.entrySide ? plan.contract[plan.entrySide].symbol : ''));
   const currentSlot = Math.floor(now / 300000) * 300000;
-  const partialCe = partialCandle(ce, quoteFor(quotes, ids[0]), currentSlot);
-  const partialPe = partialCandle(pe, quoteFor(quotes, ids[1]), currentSlot);
+  const partialCe = partialCandle(ce, quoteFor(quotes, ids[0]), currentSlot, ids[0]);
+  const partialPe = partialCandle(pe, quoteFor(quotes, ids[1]), currentSlot, ids[1]);
+  const source = bar => !bar ? 'waiting for candle or continuous ticks' : bar.observedAt ? 'live ticks (no volume)' : 'SAHI candle';
+  check.message += ' · Forming CE: '+source(partialCe)+' · PE: '+source(partialPe);
   plan.fastReentryContext = result.runtime && partialCe && partialPe ? { runtime: result.runtime, bars: { CE: partialCe, PE: partialPe }, quotes, slot: currentSlot, refreshedAt: Date.now() } : null;
 
   if (plan.entryOrderId) {
@@ -1184,4 +1206,4 @@ module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
 module.exports.noPositionSyncResult = noPositionSyncResult;
 module.exports.reentryCheck = reentryCheck;
-if (process.env.NODE_TEST_CONTEXT) Object.assign(module.exports, {submitEntry, intrabarReentryReady});
+if (process.env.NODE_TEST_CONTEXT) Object.assign(module.exports, {submitEntry, intrabarReentryReady, partialCandle});

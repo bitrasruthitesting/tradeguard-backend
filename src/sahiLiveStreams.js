@@ -7,6 +7,35 @@ const sahiOrders = require('./sahiOrders');
 const tickListeners = new Map();
 const orderListeners = new Set();
 const latestTicks = new Map();
+const forming = new Map();
+// Keep extrema before the executor coalesces queued ticks. Require a live
+// observation across the slot boundary; a mid-bar snapshot cannot prove OHLC.
+function observeTick(tick) {
+  const key = String(tick.instrument_id);
+  const time = tick.last_trade_time;
+  const price = tick.last_trade_price;
+  if (!Number.isSafeInteger(time) || time > tick.receivedAt || tick.receivedAt-time > 10000) {
+    forming.delete(key);
+    return;
+  }
+  const slot = Math.floor(time/300000)*300000;
+  const previous = forming.get(key);
+  const continuous = previous && time >= previous.time && time-previous.time <= 10000;
+  if (!continuous || previous.bar.timestamp !== slot) {
+    forming.set(key, {time, covered:Boolean(continuous && previous.time < slot),
+      bar:{timestamp:slot,open:price,high:price,low:price,close:price,volume:0}});
+    return;
+  }
+  previous.time = time;
+  previous.bar.high = Math.max(previous.bar.high,price);
+  previous.bar.low = Math.min(previous.bar.low,price);
+  previous.bar.close = price;
+}
+function formingCandle(id,slot,now=Date.now()) {
+  const item=forming.get(String(id));
+  if (!item?.covered || item.bar.timestamp!==slot || now<item.time || now-item.time>10000) return null;
+  return {...item.bar, observedAt:item.time};
+}
 const latestOrders = new Map();
 const tickState = { socket: null, timer: null, delay: 1000, connecting: false, stopped: true, forceToken: false };
 const orderState = { socket: null, timer: null, delay: 1000, connecting: false, stopped: true, forceToken: false };
@@ -127,11 +156,13 @@ async function connectTicks() {
         const tick = decodeServerFrame(data);
         if (!tick || !Number.isSafeInteger(tick.instrument_id) || !Number.isSafeInteger(tick.last_trade_price) || tick.last_trade_price <= 0) return;
         tick.receivedAt = Date.now();
+        if (tickListeners.has(String(tick.instrument_id))) observeTick(tick);
         latestTicks.set(String(tick.instrument_id), tick);
         for (const listener of tickListeners.get(String(tick.instrument_id)) || []) listener(tick);
-      } catch (error) { console.error(`SAHI tick decode failed: ${error.message}`); }
+      } catch (error) { forming.clear(); console.error(`SAHI tick decode failed: ${error.message}`); }
     });
     socket.on('close', code => {
+      forming.clear();
       if (tickState.socket === socket) tickState.socket = null;
       if (code === 4401) tickState.forceToken = true;
       scheduleReconnect(tickState, connectTicks);
@@ -193,7 +224,7 @@ function subscribeTicks(instrumentIds, listener) {
       const key = String(id);
       const listeners = tickListeners.get(key);
       listeners?.delete(listener);
-      if (listeners?.size === 0) tickListeners.delete(key);
+      if (listeners?.size === 0) { tickListeners.delete(key); forming.delete(key); }
     }
     if (!tickListeners.size) {
       tickState.stopped = true;
@@ -231,4 +262,5 @@ function status() {
   };
 }
 
-module.exports = { subscribeTicks, subscribeOrderUpdates, tickSnapshot, orderOverlay, status, decodeServerFrame };
+module.exports = { subscribeTicks, subscribeOrderUpdates, tickSnapshot, orderOverlay, status, decodeServerFrame, formingCandle };
+if (process.env.NODE_TEST_CONTEXT) module.exports.observeTick = observeTick;

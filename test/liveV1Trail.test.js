@@ -136,3 +136,25 @@ test('SAHI frame decoder skips length prefixes and rejects truncated tick data',
   assert.deepEqual(decodeServerFrame([10,128,1,...Array(128).fill(9),18,4,8,7,32,55]),{instrument_id:7,last_trade_price:55});
   assert.throws(()=>decodeServerFrame([18,5,8,7,32,55]),/Truncated/);
 });
+test('missing current candles use continuous per-contract ticks without inventing a wick or volume',t=>{
+  const {observeTick,formingCandle}=require('../src/sahiLiveStreams');
+  const {partialCandle}=require('../src/liveExecution');
+  const slot=Date.parse('2026-12-30T12:05:00+05:30');
+  t.mock.method(Date,'now',()=>slot+4000);
+  const tick=(id,offset,price)=>observeTick({instrument_id:id,last_trade_time:slot+offset,receivedAt:slot+offset,last_trade_price:price});
+  tick(1,-1000,11700);
+  tick(1,100,11400);
+  tick(1,1000,11960);
+  tick(1,2000,11200);
+  tick(1,3000,11400);
+  tick(2,3000,19385);
+  const bar=partialCandle({},null,slot,1);
+  assert.deepEqual([bar.open,bar.high,bar.low,bar.close,bar.volume],[11400,11960,11200,11400,0]);
+  assert.equal(partialCandle({},null,slot,2),null);
+  assert.equal(formingCandle(1,slot,slot+14000),null);
+  const raw={candles:[[slot,11400,12000,11100,11300,90]]};
+  assert.equal(partialCandle(raw,null,slot,1).high,12000);
+  assert.equal(partialCandle(raw,null,slot,1).volume,90);
+  tick(1,17000,11000);
+  assert.equal(formingCandle(1,slot,slot+17000),null);
+});
