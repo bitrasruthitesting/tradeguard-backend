@@ -2,7 +2,7 @@
 
 const riskManager = require('./riskManager');
 const STRATEGY_VERSION = 'shared-engine-v2';
-const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, niftyAlreadyAboveHighOffsetPaise: 500, goldmAlreadyAboveHighOffsetPaise: 2000, minimumBreakBelowLowPaise: 1000, oppositeRecoveryPaise: 200, preTargetReversalBufferPaise: 1000, firstTargetProtectPct: 25, minNetRewardRisk: 1.5, cooldownBarsAfterLoss: 2, maxExecutedOrdersPerDay: 30, orderWarningThreshold: 15 });
+const DEFAULTS = Object.freeze({ candleSize: '5m', stopLimitOffsetPaise: 50, niftyAlreadyAboveHighOffsetPaise: 500, goldmAlreadyAboveHighOffsetPaise: 2000, minimumBreakBelowLowPaise: 1000, oppositeRecoveryPaise: 200, preTargetReversalBufferPaise: 1000, firstTargetProtectPct: 25, minNetRewardRisk: 1.5, cooldownBarsAfterLoss: 2, maxExecutedOrdersPerDay: 30, orderWarningThreshold: 15, reentryCandleFilter: false });
 
 function normalizeCandle(candle) {
 if (candle && !Array.isArray(candle) && typeof candle === 'object') candle = [candle.timestamp, candle.openPaise ?? candle.open, candle.highPaise ?? candle.high, candle.lowPaise ?? candle.low, candle.closePaise ?? candle.close, candle.volume, candle.openInterest];
@@ -53,7 +53,7 @@ alreadyAboveHighOffsetPaise: Number(config.alreadyAboveHighOffsetPaise ?? (risk.
 minimumBreakBelowLowPaise: DEFAULTS.minimumBreakBelowLowPaise,
 oppositeRecoveryPaise: Number(config.oppositeRecoveryPaise ?? DEFAULTS.oppositeRecoveryPaise),
 preTargetReversalBufferPaise: Number(config.preTargetReversalBufferPaise ?? DEFAULTS.preTargetReversalBufferPaise),
-consumedBreaks: { CE: false, PE: false }, maxDailyOrderCount: risk.maxExecutedOrdersPerDay };
+consumedBreaks: { CE: false, PE: false }, reentryCandleFilter: Boolean(config.reentryCandleFilter ?? DEFAULTS.reentryCandleFilter), maxDailyOrderCount: risk.maxExecutedOrdersPerDay };
 }
 
 function addEvent(session, timestamp, type, message, extra = {}) { session.events.push({ timestamp, type, message, ...extra }); }
@@ -132,11 +132,12 @@ const originals = session.levels[side].targetsPaise;
 const remaining = originals.filter(value => value > entryPaise);
 return { originalTargetsPaise: originals.slice(), effectiveTargetsPaise: remaining, skippedTargetsPaise: originals.filter(value => value <= entryPaise) };
 }
-function reentryLevelForCandle(levels, candle) {
+function reentryLevelForCandle(levels, candle, candleFilter = DEFAULTS.reentryCandleFilter) {
 const targetsAboveHigh = levels.targetsPaise.filter(value => value > levels.highPaise);
 // Use the earliest configured target touched by this candle. A candle that
 // spans T1 and T2 must not skip T1 and move the re-entry trigger to T2.
 if (!targetsAboveHigh.length) return null;
+if (!candleFilter) return targetsAboveHigh.find(value => value > Math.max(candle.high, candle.close)) ?? null;
 const touched = targetsAboveHigh.find(value => candle.low <= value && candle.high >= value);
 if (touched != null) return touched;
 return targetsAboveHigh.find(value => value > candle.high) ?? null;
@@ -304,11 +305,12 @@ addEvent(session, ts, 'REENTRY_RETEST_CONFIRMED', `${setup.entrySide} completed 
 addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} completed the High retest while ${setup.breakSide} remains below Low. A new ₹0.50 stop-limit trigger is ready at High.`, { breakSide: setup.breakSide, entrySide: setup.entrySide, triggerPaise: setup.triggerPaise, limitPaise: setup.limitPaise, stopPaise: setup.stopPaise, quantity: session.risk.quantity, lots: session.risk.requestedLots, isReentry: true, entryReason: 'Fresh High reclaim after completed close below High' });
 return session;
 }
-const strongContinuation = isStrongGreen(entryBar);
+const requireCandleFilter = Boolean(session.reentryCandleFilter);
+const strongContinuation = !requireCandleFilter || isStrongGreen(entryBar);
 if (!strongContinuation) return session;
-const nextLevel = reentryLevelForCandle(session.levels[setup.entrySide], entryBar);
+const nextLevel = reentryLevelForCandle(session.levels[setup.entrySide], entryBar, requireCandleFilter);
 if (!nextLevel) return session;
-const needsVolumeAtNext = nextLevel >= session.levels[setup.entrySide].targetsPaise[0];
+const needsVolumeAtNext = requireCandleFilter && nextLevel >= session.levels[setup.entrySide].targetsPaise[0];
 if (needsVolumeAtNext && !hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide)) return session;
 setup.waitingForHighRetest = false;
 setup.triggerPaise = nextLevel;
@@ -319,8 +321,8 @@ addEvent(session, ts, 'ENTRY_ORDER_READY', `${setup.entrySide} passed the shared
 }
 if (setup.isReentry && entryBar.high >= setup.triggerPaise) {
 const isTargetLevel = setup.triggerPaise > session.levels[setup.entrySide].highPaise;
-const needsVolume = setup.triggerPaise >= session.levels[setup.entrySide].targetsPaise[0];
-const confirmsTouch = isStrongGreen(entryBar) && (!needsVolume || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide));
+const needsVolume = Boolean(session.reentryCandleFilter) && setup.triggerPaise >= session.levels[setup.entrySide].targetsPaise[0];
+const confirmsTouch = !session.reentryCandleFilter || (isStrongGreen(entryBar) && (!needsVolume || hasVolumeExpansion(entryBar, context.history || setup.history, setup.entrySide)));
 if (isTargetLevel && !confirmsTouch) {
 addEvent(session, ts, 'REENTRY_LEVEL_WAIT', `Price touched configured level ${priceText(setup.triggerPaise)}, but the completed candle did not confirm with strong green momentum${needsVolume ? ' and volume expansion' : ''}. Continue watching; no entry between levels.`);
 return session;
@@ -386,8 +388,8 @@ const offset = session.market === 'GOLDM' ? DEFAULTS.goldmAlreadyAboveHighOffset
 const strongGreen = isStrongGreen(bars[entrySide]);
 const isLateReentry = isReentry && reference >= entryLevels.targetsPaise[0];
 const volumeExpansion = hasVolumeExpansion(bars[entrySide], context.history || {}, entrySide);
-const continuationConfirmed = !isReentry || (strongGreen && (!isLateReentry || volumeExpansion));
-const nextReentryLevel = alreadyAboveHigh ? reentryLevelForCandle(entryLevels, bars[entrySide]) : entryLevels.highPaise;
+const continuationConfirmed = !isReentry || !session.reentryCandleFilter || (strongGreen && (!isLateReentry || volumeExpansion));
+const nextReentryLevel = alreadyAboveHigh ? reentryLevelForCandle(entryLevels, bars[entrySide], Boolean(session.reentryCandleFilter)) : entryLevels.highPaise;
 const waitForHighRetest = isReentry && alreadyAboveHigh && (!continuationConfirmed || !nextReentryLevel);
 const rawTrigger = isReentry ? (alreadyAboveHigh && nextReentryLevel ? nextReentryLevel : entryLevels.highPaise) : (alreadyAboveHigh ? reference + offset : entryLevels.highPaise);
 const triggerPaise = riskManager.ceilTick(rawTrigger, session.risk.tickSizePaise);
@@ -400,7 +402,7 @@ const rr = rewardRisk(session, entrySide, triggerPaise, stopPaise, session.risk.
 const entryReason = waitForHighRetest
 ? `Re-entry is above ${entrySide} High without ${isLateReentry ? 'strong-candle and volume' : 'strong-green-candle'} confirmation; wait for a completed close below High, then a fresh High reclaim`
 : alreadyAboveHigh && continuationConfirmed
-? (isReentry ? `Strong green re-entry continuation; wait for configured level ${priceText(nextReentryLevel)}` : `Already above High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`)
+? (isReentry ? `${session.reentryCandleFilter ? 'Strong green re-entry continuation' : 'Breakout re-entry pre-armed'}; wait for configured level ${priceText(nextReentryLevel)}` : `Already above High; wait for current premium + ${session.market === 'GOLDM' ? '₹20.00' : '₹5.00'}`)
 : `${entrySide} configured High retest/continuation`;
 session.pending = { timestamp: ts, breakSide, entrySide, triggerPaise, limitPaise, stopPaise, entryReferencePaise: reference, entryReason, isReentry, waitingForHighRetest: waitForHighRetest, highRetestObserved: false, history: { CE: [...(history.CE || [])], PE: [...(history.PE || [])] } };
 session.state = 'WAITING_FOR_TRIGGER';

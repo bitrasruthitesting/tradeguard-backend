@@ -1742,9 +1742,12 @@ function computeNextMove(plan, snap, session, now) {
     if (session?.pending?.waitingForHighRetest) {
       const side = session.pending.entrySide;
       const high = legLevelsFor(plan, side).highPaise;
+      const filterText = plan.config?.reentryCandleFilter
+        ? " or strong green + volume candle"
+        : "";
       return {
         mode: "REENTRY_WATCH",
-        nextMove: `${side} re-entry awaiting High retest (${fmtRs(high)}) or strong green + volume candle to stage at the next target rung (through T7).`,
+        nextMove: `${side} re-entry awaiting High retest (${fmtRs(high)})${filterText} to stage at the next target rung (through T7).`,
       };
     }
     if (session?.pending) {
