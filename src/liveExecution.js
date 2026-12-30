@@ -621,7 +621,7 @@ async function pollPlan(plan, check) {
   const complete = rows => (rows.candles || []).filter(row => Array.isArray(row) && Number(row[0]) + 300000 <= now);
   const ceRows = complete(ce); const peRows = complete(pe);
   const paired=ceRows.length&&peRows.length;
-  const closes = new Set(peRows.map(row=>Number(row[0])));
+  const closes = new Map(peRows.map(row=>[Number(row[0]),row]));
   const last = ceRows.filter(row=>closes.has(Number(row[0]))).at(-1);
   const prices = ids.map(id=>{
     const q = quoteFor(quotes,id);
@@ -633,6 +633,19 @@ async function pollPlan(plan, check) {
     (last ? ' · Last paired close '+new Date(Number(last[0])+300000).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'})+' IST' : ' · No paired closed candle');
   const result = paired ? runBacktest({ date: plan.date, config: plan.config, ceCandles: ceRows, peCandles: peRows, source: 'SAHI_LIVE', includeRuntime: true })
     : {events:[],runtime:null};
+  const session = result.runtime?.session;
+  if (last && session?.reentryEligible) {
+    const pairedBars = {CE:last, PE:closes.get(Number(last[0]))};
+    for (const side of ['CE','PE']) {
+      const high = Number(pairedBars[side][2]);
+      const threshold = session.levels[side].lowPaise - session.minimumBreakBelowLowPaise;
+      check.message += ' · '+side+' wick high ₹'+(high/100).toFixed(2)+
+        (high < threshold ? ' below ' : ' must be below ')+'₹'+(threshold/100).toFixed(2);
+    }
+    if (session.pending) check.message += ' · '+session.pending.entrySide+
+      (session.pending.waitingForHighRetest ? ' awaiting High retest or strong green continuation' :
+        ' re-entry level ₹'+(session.pending.triggerPaise/100).toFixed(2));
+  }
   if(!paired&&!plan.latestStrategyHistory)plan.latestStrategyHistory={CE:[],PE:[]};
   plan.latestStrategyHistory = result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];

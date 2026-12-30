@@ -251,6 +251,17 @@ if (nextStop > pos.stopPaise) { pos.stopPaise = nextStop; addEvent(session, ts, 
 return session;
 }
 
+// A recovered leg can invalidate the pending setup on the same bar that
+// qualifies the other direction. Re-scan without advancing the clock twice.
+if (session.market === 'NIFTY' && session.pending?.isReentry && ts > session.pending.timestamp) {
+  const side = session.pending.breakSide;
+  if (bars[side].high >= session.levels[side].lowPaise + session.oppositeRecoveryPaise) {
+    addEvent(session, ts, 'SIGNAL_INVALIDATED', `${side} recovered to its Low + ₹2.00 before entry. Setup cancelled. Checking both legs again.`);
+    session.consumedBreaks[side] = false;
+    session.pending = null;
+    session.state = 'WAITING_FOR_BREAK';
+  }
+}
 if (session.pending) {
 const setup = session.pending;
 const signalBar = bars[setup.breakSide];

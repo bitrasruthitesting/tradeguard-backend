@@ -47,3 +47,28 @@ test('only an idle plan can report nothing to sync without a conflict', () => {
   assert.throws(()=>check({},[{symbol,status:'Open',order_id:'123'}]),{status:409,code:'SAHI_POSITION_MISSING_WITH_ORDERS'});
   assert.throws(()=>check({},[],[{symbol:'NIFTY05JAN27C25500',net_qty:65}]),{status:409,code:'SAHI_POSITION_MISMATCH'});
 });
+test('NIFTY re-entry scans a leg reversal on the invalidation bar and rearms both sides', () => {
+  const engine = require('../src/strategyEngine');
+  const session = engine.createSession({market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,
+    highPaise:18293,lowPaise:12542,targetsPaise:[21100,24000,26900,29700,32600,36000],
+    estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0});
+  session.reentryEligible=true;
+  const start = Date.parse('2026-12-30T09:40:00+05:30');
+  const step = (slot,side,high=11400) => {
+    const ts=start+slot*300000;
+    const broken=[ts,11000,high,10600,10860,100];
+    const other=[ts,20900,21000,20500,20735,100];
+    engine.advance(session,side==='CE'?{CE:broken,PE:other}:{CE:other,PE:broken});
+  };
+  step(0,'PE');
+  assert.equal(session.pending.entrySide,'CE');
+  step(12,'CE');
+  assert.equal(session.pending.entrySide,'PE');
+  assert.equal(session.pending.waitingForHighRetest,true);
+  assert.deepEqual(session.events.slice(-2).map(e=>e.type),['SIGNAL_INVALIDATED','REENTRY_SIGNAL']);
+  assert.equal(session.events.at(-1).timestamp,start+3600000);
+  step(13,'PE',11542);
+  assert.equal(session.pending,null);
+  step(14,'PE');
+  assert.equal(session.pending.entrySide,'CE');
+});
