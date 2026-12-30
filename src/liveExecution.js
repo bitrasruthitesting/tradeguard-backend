@@ -1640,6 +1640,298 @@ function confirmedBracket(plan, snapshot) {
 }
 
 const activity = new WeakMap();
+const tracking = new WeakMap();
+const fmtRs = (paise) =>
+  Number.isFinite(Number(paise)) && Number(paise) > 0
+    ? `₹${(Number(paise) / 100).toFixed(2)}`
+    : "—";
+function legLevelsFor(plan, side) {
+  const leg = plan.config?.legs?.[side] || plan.config || {};
+  const lowPaise = Number(leg.lowPaise ?? plan.config?.lowPaise ?? 0);
+  const highPaise = Number(leg.highPaise ?? plan.config?.highPaise ?? 0);
+  const targetsPaise = (leg.targetsPaise || plan.config?.targetsPaise || [])
+    .filter((value) => value != null && Number.isFinite(Number(value)))
+    .map(Number);
+  const minBreak = Number(strategyEngine.DEFAULTS.minimumBreakBelowLowPaise);
+  const recovery = Number(
+    plan.config?.oppositeRecoveryPaise ??
+      strategyEngine.DEFAULTS.oppositeRecoveryPaise,
+  );
+  return {
+    lowPaise,
+    highPaise,
+    breakTriggerPaise: lowPaise - minBreak,
+    recoveryPaise: lowPaise + recovery,
+    targetsPaise,
+  };
+}
+function targetLabelFor(plan, side, pricePaise) {
+  const configured = legLevelsFor(plan, side).targetsPaise;
+  const idx = configured.findIndex((value) => value === Number(pricePaise));
+  return idx >= 0 ? `T${idx + 1}` : "Target";
+}
+function computeNextMove(plan, snap, session, now) {
+  if (
+    /RECONCIL|PROTECTION_FAILED|WRITE_DISABLED|EXECUTION_ERROR|STOP_MODIFICATION_PENDING|EXIT_SUBMISSION_PENDING/.test(
+      plan.state || "",
+    ) ||
+    plan.pendingMarketExitIds?.length
+  ) {
+    return {
+      mode: "PAUSED",
+      nextMove: plan.message || `Paused in ${plan.state}. Check SAHI orders.`,
+    };
+  }
+  if (strategyEngine.isReentryCutoffReached(plan.market, now)) {
+    return {
+      mode: "CUTOFF",
+      nextMove:
+        "3:15 pm IST re-entry cutoff reached. No new entries will be sent; existing positions remain protected.",
+    };
+  }
+  if (plan.entryOrderId) {
+    const side = plan.entrySide || "CE";
+    const other = side === "CE" ? "PE" : "CE";
+    const otherRec = legLevelsFor(plan, other).recoveryPaise;
+    const entryLow = legLevelsFor(plan, side).lowPaise;
+    return {
+      mode: "ENTRY_PENDING",
+      nextMove: `Pending BUY SL-LMT (${plan.entryOrderId}) for ${side} at trigger ${fmtRs(plan.triggerPaise)} (limit ${fmtRs(plan.limitPaise)}). Cancels if ${other} reaches ${fmtRs(otherRec)} or ${side} drops to ${fmtRs(entryLow)}.`,
+    };
+  }
+  if (plan.state === "POSITION_PROTECTED" && plan.entrySide) {
+    const side = plan.entrySide;
+    const other = side === "CE" ? "PE" : "CE";
+    const otherRec = legLevelsFor(plan, other).recoveryPaise;
+    const activeLtp = snap[side.toLowerCase()].ltpPaise;
+    const base = `Holding ${side} (${plan.filledQty || 0} @ ${fmtRs(plan.fillPricePaise)}, SL ${fmtRs(plan.activeStopPaise)}).`;
+    if (snap.nextTargetPaise) {
+      const label = targetLabelFor(plan, side, snap.nextTargetPaise);
+      const dist =
+        activeLtp > 0
+          ? `${fmtRs(Math.max(0, snap.nextTargetPaise - activeLtp))} away`
+          : "waiting for LTP";
+      const trailPart =
+        snap.nextTrailStopPaise &&
+        snap.nextTrailStopPaise > Number(plan.activeStopPaise || 0)
+          ? ` → trail SL up to ${fmtRs(snap.nextTrailStopPaise)}`
+          : " (final take-profit)";
+      return {
+        mode: "IN_POSITION",
+        nextMove: `${base} Next: ${label} ${fmtRs(snap.nextTargetPaise)} (${dist})${trailPart}. Exits if ${other} ≥ ${fmtRs(otherRec)}.`,
+      };
+    }
+    return {
+      mode: "IN_POSITION",
+      nextMove: `${base} No targets left above fill; holding under protective stop. Exits if ${other} ≥ ${fmtRs(otherRec)}.`,
+    };
+  }
+  const ceLtp = snap.ce.ltpPaise;
+  const peLtp = snap.pe.ltpPaise;
+  if (session?.reentryEligible || session?.pending?.isReentry || plan.lastClosedAtSlot) {
+    if (session?.cooldownUntilTimestamp && now < session.cooldownUntilTimestamp) {
+      const until = new Date(session.cooldownUntilTimestamp).toLocaleTimeString(
+        "en-IN",
+        { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" },
+      );
+      return {
+        mode: "REENTRY_WATCH",
+        nextMove: `Loss cooldown active until ${until} IST. Re-entry scan resumes automatically after cooldown.`,
+      };
+    }
+    if (session?.pending?.waitingForHighRetest) {
+      const side = session.pending.entrySide;
+      const high = legLevelsFor(plan, side).highPaise;
+      return {
+        mode: "REENTRY_WATCH",
+        nextMove: `${side} re-entry awaiting High retest (${fmtRs(high)}) or strong green + volume candle to stage at the next target rung (through T7).`,
+      };
+    }
+    if (session?.pending) {
+      const side = session.pending.entrySide;
+      const other = session.pending.breakSide;
+      const trigger = session.pending.triggerPaise;
+      const label =
+        trigger <= legLevelsFor(plan, side).highPaise
+          ? "High"
+          : targetLabelFor(plan, side, trigger);
+      const otherRec = legLevelsFor(plan, other).recoveryPaise;
+      return {
+        mode: "REENTRY_WATCH",
+        nextMove: `${side} re-entry staged at ${label} ${fmtRs(trigger)} (limit ${fmtRs(session.pending.limitPaise)}). Waiting for ${side} to reach ${fmtRs(trigger)} while ${other} stays below ${fmtRs(otherRec)}.`,
+      };
+    }
+    if (session?.position) {
+      return {
+        mode: "REENTRY_WATCH",
+        nextMove:
+          "V1 replay still shows an open trade; live re-entry watch resumes once it exits. Verify SAHI positions separately.",
+      };
+    }
+    return {
+      mode: "REENTRY_WATCH",
+      nextMove: `Re-entry scan active (T1–T7). Waiting for CE < ${fmtRs(snap.ce.breakTriggerPaise)} (now ${fmtRs(ceLtp)}) or PE < ${fmtRs(snap.pe.breakTriggerPaise)} (now ${fmtRs(peLtp)}) and opposite-leg confirmation.`,
+    };
+  }
+  return {
+    mode: "FIRST_ENTRY_WATCH",
+    nextMove: `First-entry live scan: waiting for CE < ${fmtRs(snap.ce.breakTriggerPaise)} (now ${fmtRs(ceLtp)}) or PE < ${fmtRs(snap.pe.breakTriggerPaise)} (now ${fmtRs(peLtp)}) with fresh quotes. Enters opposite leg at High (or LTP + ₹5 if above High).`,
+  };
+}
+function buildLiveTracking(plan, quotes, session = null, now = Date.now()) {
+  const prev = tracking.get(plan);
+  const legSnap = (side) => {
+    const id = plan.contract[side].id;
+    const q = quoteFor(quotes, id);
+    const ltpPaise = quoteLtpPaise(q);
+    const lastTradeTime = Number(q?.last_trade_time || 0) || null;
+    const age = lastTradeTime ? now - lastTradeTime : Infinity;
+    const fresh = ltpPaise > 0 && age >= 0 && age <= 10000;
+    return {
+      symbol: plan.contract[side].symbol,
+      ltpPaise: ltpPaise > 0 ? ltpPaise : 0,
+      lastTradeTime,
+      fresh,
+      ...legLevelsFor(plan, side),
+    };
+  };
+  const activeSide = plan.entrySide || session?.pending?.entrySide || null;
+  const breakSide = plan.breakSide || session?.pending?.breakSide || null;
+  const targets =
+    Array.isArray(plan.effectiveTargetsPaise) && plan.effectiveTargetsPaise.length
+      ? plan.effectiveTargetsPaise
+      : activeSide
+        ? legLevelsFor(plan, activeSide).targetsPaise.filter(
+            (value) =>
+              value > Number(plan.fillPricePaise || plan.triggerPaise || 0),
+          )
+        : [];
+  const targetHits = Number(plan.targetHits || 0);
+  const nextTargetPaise =
+    plan.nextTargetPaise || targets[targetHits] || targets.at(-1) || null;
+  const nextTrailStopPaise =
+    plan.state === "POSITION_PROTECTED" &&
+    plan.fillPricePaise &&
+    targetHits < targets.length - 1
+      ? strategyEngine.targetTrailStop(
+          Number(plan.activeStopPaise || 0),
+          Number(plan.fillPricePaise),
+          targets,
+          targetHits + 1,
+          plan.config?.firstTargetProtectPct,
+          plan.config?.tickSizePaise || 5,
+        )
+      : null;
+  const snap = {
+    updatedAt: now,
+    ce: legSnap("CE"),
+    pe: legSnap("PE"),
+    activeSide,
+    breakSide,
+    pendingTriggerPaise:
+      plan.entryOrderId && plan.triggerPaise
+        ? Number(plan.triggerPaise)
+        : session?.pending?.triggerPaise || null,
+    pendingLimitPaise:
+      plan.entryOrderId && plan.limitPaise
+        ? Number(plan.limitPaise)
+        : session?.pending?.limitPaise || null,
+    pendingWaitingForRetest: Boolean(session?.pending?.waitingForHighRetest),
+    fillPricePaise: plan.fillPricePaise ? Number(plan.fillPricePaise) : null,
+    filledQty: plan.filledQty ? Number(plan.filledQty) : null,
+    activeStopPaise: plan.activeStopPaise ? Number(plan.activeStopPaise) : null,
+    highWatermarkPaise: plan.highWatermarkPaise
+      ? Number(plan.highWatermarkPaise)
+      : null,
+    targetHits,
+    effectiveTargetsPaise: targets,
+    nextTargetPaise,
+    nextTrailStopPaise,
+    sessionReentryEligible: Boolean(session?.reentryEligible),
+    sessionCooldownUntil: Number(session?.cooldownUntilTimestamp || 0) || null,
+    sessionPending: session?.pending
+      ? {
+          entrySide: session.pending.entrySide,
+          breakSide: session.pending.breakSide,
+          triggerPaise: session.pending.triggerPaise,
+          limitPaise: session.pending.limitPaise,
+          waitingForHighRetest: Boolean(session.pending.waitingForHighRetest),
+          isReentry: Boolean(session.pending.isReentry),
+        }
+      : null,
+    sessionPosition: Boolean(session?.position),
+    mode: prev?.mode || "FIRST_ENTRY_WATCH",
+    nextMove: "",
+  };
+  const move = computeNextMove(plan, snap, session, now);
+  snap.mode = move.mode;
+  snap.nextMove = move.nextMove;
+  tracking.set(plan, snap);
+  return snap;
+}
+function updateTickTracking(plan, tick) {
+  const prev = tracking.get(plan);
+  if (!prev) return;
+  const side =
+    String(tick.instrument_id) === String(plan.contract?.CE?.id)
+      ? "ce"
+      : String(tick.instrument_id) === String(plan.contract?.PE?.id)
+        ? "pe"
+        : null;
+  if (!side) return;
+  const price = quoteLtpPaise(tick);
+  if (!(price > 0)) return;
+  const now = Date.now();
+  const stamp = Number(tick.last_trade_time || now);
+  prev[side] = {
+    ...prev[side],
+    ltpPaise: price,
+    lastTradeTime: stamp,
+    fresh: now >= stamp && now - stamp <= 10000,
+  };
+  prev.updatedAt = now;
+  prev.activeSide = plan.entrySide || prev.sessionPending?.entrySide || null;
+  prev.breakSide = plan.breakSide || prev.sessionPending?.breakSide || null;
+  prev.activeStopPaise = plan.activeStopPaise
+    ? Number(plan.activeStopPaise)
+    : prev.activeStopPaise;
+  prev.highWatermarkPaise = plan.highWatermarkPaise
+    ? Number(plan.highWatermarkPaise)
+    : prev.highWatermarkPaise;
+  prev.targetHits = Number(plan.targetHits || 0);
+  if (
+    plan.state === "POSITION_PROTECTED" &&
+    Array.isArray(plan.effectiveTargetsPaise)
+  ) {
+    prev.effectiveTargetsPaise = plan.effectiveTargetsPaise;
+    prev.nextTargetPaise =
+      plan.nextTargetPaise ||
+      plan.effectiveTargetsPaise[prev.targetHits] ||
+      plan.effectiveTargetsPaise.at(-1) ||
+      null;
+    prev.nextTrailStopPaise =
+      plan.fillPricePaise &&
+      prev.targetHits < plan.effectiveTargetsPaise.length - 1
+        ? strategyEngine.targetTrailStop(
+            Number(plan.activeStopPaise || 0),
+            Number(plan.fillPricePaise),
+            plan.effectiveTargetsPaise,
+            prev.targetHits + 1,
+            plan.config?.firstTargetProtectPct,
+            plan.config?.tickSizePaise || 5,
+          )
+        : null;
+  }
+  const fakeSession = {
+    reentryEligible: prev.sessionReentryEligible,
+    cooldownUntilTimestamp: prev.sessionCooldownUntil,
+    pending: prev.sessionPending,
+    position: prev.sessionPosition ? {} : null,
+  };
+  const move = computeNextMove(plan, prev, fakeSession, now);
+  prev.mode = move.mode;
+  prev.nextMove = move.nextMove;
+}
 function recordCheck(plan, kind, message) {
   const rows = activity.get(plan) || [];
   rows.unshift({ at: Date.now(), kind, message });
@@ -1792,6 +2084,7 @@ async function pollPlan(plan, check) {
     result.runtime?.history || plan.latestStrategyHistory;
   const events = result.events || [];
   const recentSignal = latestUnresolvedSignal(events, now);
+  buildLiveTracking(plan, quotes, session, now);
   check.reentry = () =>
     reentryCheck(
       plan,
@@ -2588,6 +2881,7 @@ function launch(plan) {
         sahiOrders.status().writeEnabled;
       (tickAllowed ? trailStopOnLiveTick(plan, tick) : Promise.resolve())
         .then(async () => {
+          updateTickTracking(plan, tick);
           if (!tickAllowed) return;
           if (!(await tryFirstEntry(plan, tick)))
             await tryFastReentry(plan, tick);
@@ -2630,6 +2924,22 @@ function launch(plan) {
     const check = {};
     try {
       await pollPlan(plan, check);
+      const currentTrack = tracking.get(plan);
+      if (currentTrack) {
+        const refreshed = computeNextMove(
+          plan,
+          currentTrack,
+          {
+            reentryEligible: currentTrack.sessionReentryEligible,
+            cooldownUntilTimestamp: currentTrack.sessionCooldownUntil,
+            pending: currentTrack.sessionPending,
+            position: currentTrack.sessionPosition ? {} : null,
+          },
+          Date.now(),
+        );
+        currentTrack.mode = refreshed.mode;
+        currentTrack.nextMove = refreshed.nextMove;
+      }
       recordCheck(
         plan,
         check.message ? "Poll" : "Skipped",
@@ -3176,6 +3486,7 @@ function status() {
     dynamicStrikes: Boolean(plan.dynamicExpiry),
     strikeSelection: plan.strikeSelection,
     monitoredPair: plan.dynamicExpiry ? plan.contract : undefined,
+    liveTracking: tracking.get(plan) || null,
   }));
 }
 async function disarm() {
@@ -3290,4 +3601,5 @@ if (process.env.NODE_TEST_CONTEXT)
     intrabarReentryReady,
     partialCandle,
     syncPlan,
+    buildLiveTracking,
   });

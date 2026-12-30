@@ -302,3 +302,32 @@ test('re-entry stages at T3 through T7 when rules pass and preserves earliest to
   // Between T2 and T3 without volume expansion -> blocked (does not stage).
   assert.equal(run(24500,26000,24400,25800,100),null);
 });
+
+test('buildLiveTracking reports live LTP, next target, trail stop and next move',()=>{
+  const {buildLiveTracking}=require('../src/liveExecution');
+  const now=Date.parse('2026-12-30T11:30:00+05:30');
+  const plan={market:'NIFTY',state:'POSITION_PROTECTED',entrySide:'PE',breakSide:'CE',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    fillPricePaise:20000,filledQty:65,activeStopPaise:18000,targetHits:1,highWatermarkPaise:22000,
+    effectiveTargetsPaise:[21100,24000,26900,29700,32600,36000,39000],
+    config:{tickSizePaise:5,highPaise:18293,lowPaise:12542,
+      targetsPaise:[21100,24000,26900,29700,32600,36000,39000]}};
+  const quotes={data:{1:{last_trade_price:11000,last_trade_time:now},2:{last_trade_price:22500,last_trade_time:now}}};
+  const snap=buildLiveTracking(plan,quotes,null,now);
+  assert.equal(snap.mode,'IN_POSITION');
+  assert.equal(snap.ce.ltpPaise,11000);
+  assert.equal(snap.pe.ltpPaise,22500);
+  assert.equal(snap.nextTargetPaise,24000);
+  assert.equal(snap.nextTrailStopPaise,21100);
+  assert.match(snap.nextMove,/T2 ₹240\.00/);
+  assert.match(snap.nextMove,/trail SL up to ₹211\.00/);
+  // Re-entry staged at T3 reports exact trigger and break threshold.
+  const watchPlan={...plan,state:'POSITION_CLOSED',entrySide:null,breakSide:null,
+    fillPricePaise:null,filledQty:null,activeStopPaise:null,effectiveTargetsPaise:null,
+    targetHits:0,lastClosedAtSlot:now};
+  const watchSnap=buildLiveTracking(watchPlan,quotes,{reentryEligible:true,pending:{
+    entrySide:'PE',breakSide:'CE',triggerPaise:26900,limitPaise:26950,isReentry:true,waitingForHighRetest:false
+  }},now);
+  assert.equal(watchSnap.mode,'REENTRY_WATCH');
+  assert.match(watchSnap.nextMove,/PE re-entry staged at T3 ₹269\.00/);
+});
