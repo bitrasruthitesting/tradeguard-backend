@@ -72,3 +72,25 @@ test('NIFTY re-entry scans a leg reversal on the invalidation bar and rearms bot
   step(14,'PE');
   assert.equal(session.pending.entrySide,'CE');
 });
+test('a deferred re-entry releases only the unsent reservation, never an uncertain broker write', async t => {
+  const {submitEntry} = require('../src/liveExecution');
+  const plan = {enabled:false, market:'NIFTY', date:'2026-12-30',dynamicExpiry:'2027-01-05',
+    contract:{PE:{id:2,symbol:'PE'},CE:{id:1,symbol:'CE'}}, config:{tickSizePaise:5,highPaise:18293},
+    lastSignalKey:'previous',entrySide:'CE',breakSide:'PE'};
+  const signal={timestamp:1,type:'ENTRY_ORDER_READY',entrySide:'PE',breakSide:'CE',
+    isReentry:true,quantity:65,triggerPaise:21100,stopPaise:12500};
+  const quotes={data:{2:{last_trade_price:20735},1:{last_trade_price:10860}}};
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  const broker=t.mock.method(orders,'placeOrder',async()=>{throw Error('timeout');});
+  await submitEntry(plan,signal,quotes);
+  assert.equal(broker.mock.callCount(),0);
+  assert.equal(plan.lastSignalKey,'previous');
+  assert.equal(plan.entrySide,'CE');
+  assert.equal(plan.state,'MONITORING');
+  // Simulate the fixed-strike submission branch with an unknown broker outcome.
+  plan.dynamicExpiry=null;
+  await assert.rejects(submitEntry(plan,signal,quotes),/timeout/);
+  assert.equal(broker.mock.callCount(),1);
+  assert.equal(plan.state,'ENTRY_SUBMISSION_PENDING');
+  assert.equal(plan.lastSignalKey,'ENTRY_ORDER_READY:1:CE:PE');
+});

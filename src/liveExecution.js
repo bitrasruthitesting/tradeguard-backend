@@ -169,7 +169,7 @@ async function selectLiveEntry(plan, source) {
     if(snapshot.positions.some(row=>related(row)&&Number(row.net_qty??row.quantity??row.qty)!==0) ||
        snapshot.orders.some(row=>related(row)&&isActive(row))){
       await persist(plan,{state:'BROKER_RECONCILIATION_REQUIRED',message:'Existing NIFTY position or pending order for this expiry. No additional entry sent.'});
-      return false;
+      return true;
     }
     const loop=activeLoops.get(plan.market);
     loop.bindTicks(pair);
@@ -185,12 +185,22 @@ async function selectLiveEntry(plan, source) {
     source.intrabarFirst?'Waiting for a ranked pair to confirm a live break more than ₹10 below Low.':
     'Waiting for a ranked strike to confirm the same V1 setup on its own candles.':
     'No eligible ATM or ITM pair. Checking fresh quotes, Greeks, lot size, liquidity and V1 levels.'});
-  return false;
+  // The selection attempt already supplied the reason. Do not overwrite
+  // STRIKE_WAIT with a generic MONITORING message in the polling fallback.
+  return true;
 }
 
 async function sendEntry(plan,signal,quotes) {
   if(!plan.dynamicExpiry){await submitEntry(plan,signal,quotes);return true;}
-  if(syncing.has(plan)||Date.now()<(selecting.get(plan)||0)||!canRoute(plan,signal))return false;
+  if(syncing.has(plan)||Date.now()<(selecting.get(plan)||0))return false;
+  if(!canRoute(plan,signal)){
+    const reason = plan.entryOrderId || plan.stopOrderId || plan.targetOrderId || plan.exitOrderId
+      ? 'A tracked broker order still needs reconciliation.'
+      : plan.lastClosedAtSlot && !signal.isReentry ? 'Waiting for a V1 re-entry after the previous exit.'
+      : 'Check market hours, re-entry cutoff, arm and order-write status.';
+    if (activity.get(plan)?.[0]?.message !== reason) recordCheck(plan,'Entry paused',reason);
+    return false;
+  }
   selecting.set(plan,Infinity);
   try {return await selectLiveEntry(plan,signal);}
   finally {selecting.set(plan,Date.now()+5000);}
@@ -225,10 +235,18 @@ async function submitEntry(plan, signal, quotes) {
     ? `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}The live premium had already passed its configured trigger; submitting a continuation trigger at current + ₹${(continuationOffsetPaise / 100).toFixed(2)} (₹${paiseToRupees(prices.trigger).toFixed(2)} trigger, ₹${paiseToRupees(prices.limit).toFixed(2)} limit).`
     : `${signal.isReentry ? `Intrabar re-entry qualified (${signal.entryReason || 'shared re-entry filters'}). ` : ''}Submitting the SAHI entry. If the response is ambiguous, this signal will not be submitted a second time automatically.`;
   const entryHistory = plan.latestStrategyHistory ? { CE: plan.latestStrategyHistory.CE.slice(-15), PE: plan.latestStrategyHistory.PE.slice(-15) } : { CE: [], PE: [] };
+  const previous = Object.fromEntries(['signalKey','lastSignalKey','entryOrderSymbol','entrySide','breakSide','entryIsReentry','signalTimestamp','triggerPaise','limitPaise','plannedStopPaise','entryHistory'].map(k=>[k,plan[k] ?? null]));
   await persist(plan, { state: 'ENTRY_SUBMISSION_PENDING', signalKey: keyFor(signal), lastSignalKey: keyFor(signal), entryOrderSymbol: instrument.symbol, entrySide: side, breakSide: signal.breakSide, entryIsReentry: Boolean(signal.isReentry), signalTimestamp: signal.timestamp, triggerPaise: prices.trigger, limitPaise: prices.limit, plannedStopPaise: Number(signal.stopPaise), entryHistory, message: entryMessage });
   if((plan.dynamicExpiry||signal.intrabarFirst) && (!canRoute(plan,signal) || (plan.dynamicExpiry&&Date.now()-plan.strikeSelection.at>3000) ||
-    [signal.entrySide,signal.breakSide].some(k=>Date.now()-quoteFor(quotes,plan.contract[k].id).last_trade_time>10000))){
-    await persist(plan,{state:'SIGNAL_CANCELLED',message:'Arming or quote freshness changed before submission. No order sent.'});
+    [signal.entrySide,signal.breakSide].some(k=>{
+      const stamp = quoteFor(quotes,plan.contract[k].id)?.last_trade_time;
+      return !Number.isSafeInteger(stamp) || stamp>Date.now() || Date.now()-stamp>10000;
+    }))){
+    // Only undo the reservation before the first broker write. A timeout
+    // after placeOrder must retain the key until broker reconciliation.
+    const message = 'Arm or quote freshness changed before submission. No order sent. Rechecking V1 eligibility with fresh data.';
+    await persist(plan,{...previous,state:'MONITORING',message});
+    recordCheck(plan,'Entry deferred',message);
     return;
   }
   const response = await sahiOrders.placeOrder({ exchange_segment: plan.market === 'NIFTY' ? 'NFO' : 'MCX', symbol: instrument.symbol, txn_type: 'B', qty: Number(signal.quantity), order_type: 'SL-LMT', product: String(process.env.SAHI_ORDER_PRODUCT || 'I').toUpperCase(), validity: 'DAY', price: prices.limit, trigger_price: prices.trigger });
@@ -1130,3 +1148,4 @@ module.exports = { armMarket, resumeArmedPlans, status, disarm, syncBrokerOrders
 
 module.exports.trailStopOnLiveTick = trailStopOnLiveTick;
 module.exports.noPositionSyncResult = noPositionSyncResult;
+if (process.env.NODE_TEST_CONTEXT) module.exports.submitEntry = submitEntry;
