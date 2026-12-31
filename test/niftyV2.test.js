@@ -171,3 +171,71 @@ test('a new setup can select another strike after the previous position closes',
   assert.deepEqual(r.trades.slice(0,2).map(t=>t.strike),[24950,24900]);
   assert.equal(r.trades[1].entryTime,x.spotCandles[40][0]);
 });
+
+test('V2 riskPlan splits lots properly for 1, 2, 3 and 4+ lots',()=>{
+  const {planPartialSplits}=require('../src/niftyV2/riskPlan');
+  assert.deepEqual(planPartialSplits(1),{t1:0,t2:0,runner:1});
+  assert.deepEqual(planPartialSplits(2),{t1:1,t2:0,runner:1});
+  assert.deepEqual(planPartialSplits(3),{t1:1,t2:1,runner:1});
+  assert.deepEqual(planPartialSplits(12,35,35),{t1:4,t2:4,runner:4});
+  for(const n of [1,2,3,4,5,8,10,12,15]){
+    const s=planPartialSplits(n,35,35);
+    assert.equal(s.t1+s.t2+s.runner,n);
+  }
+});
+
+test('V2 riskPlan enforces weekday caps, risk budget, pyramiding, loss step-down and locks',()=>{
+  const {normalizeRiskPlan,computeLotSize,detectChop}=require('../src/niftyV2/riskPlan');
+  const plan=normalizeRiskPlan({enabled:true,capitalInr:500000,maxRiskPerTradePct:2,maxDailyLossPct:4,maxLots:15});
+  const base={plan,entryPaise:20000,stopPaise:19000,lotSize:65,multiplier:1,estCostPerLotInr:50,grade:'A'};
+  // Wed (2026-12-30) caps to 1 lot even with large risk budget.
+  assert.equal(computeLotSize({...base,date:'2026-12-30'}).lots,1);
+  // Tue (2026-12-29) allows up to riskLots / 15.
+  const tue=computeLotSize({...base,date:'2026-12-29'});
+  assert.equal(tue.lots,14);
+  // Late re-entry (T4) pyramids down to 40%.
+  assert.ok(computeLotSize({...base,date:'2026-12-29',reentryTargetIndex:4}).lots<tue.lots);
+  // 1 loss steps down by 50%.
+  assert.equal(computeLotSize({...base,date:'2026-12-29',consecutiveLosses:1}).lots,7);
+  // Daily loss lock blocks completely.
+  assert.equal(computeLotSize({...base,date:'2026-12-29',realizedNet:-20000}).reason,'DAILY_LOSS_LOCK');
+  // Profit floor lock blocks when realized drops to 70% of peak (>= 1R).
+  assert.equal(computeLotSize({...base,date:'2026-12-29',peakRealizedNet:20000,realizedNet:13000}).reason,'PROFIT_FLOOR_LOCK');
+  // Chop detection triggers on >=5% straddle decay over 30 bars.
+  const ce=Array.from({length:35},(_,i)=>({close:i<5?10000:9000}));
+  const pe=Array.from({length:35},(_,i)=>({close:i<5?10000:9000}));
+  assert.equal(detectChop({ceRows:ce,peRows:pe,index:34,chopDecayPct:5}).isChop,true);
+});
+
+test('V2 replay executes partial booking tranches, Wednesday single-lot mode and comparison',()=>{
+  const x=fixture();
+  // Test Tuesday (2025-11-25) with enough budget for multi-lot partial booking.
+  const tue=new Date(Date.parse('2025-11-25T09:15:00+05:30'));
+  const tx={...x,date:'2025-11-25',lots:10,
+    ceCandles:x.ceCandles.map((r,i)=>[tue.getTime()+i*60000,...r.slice(1)]),
+    peCandles:x.peCandles.map((r,i)=>[tue.getTime()+i*60000,...r.slice(1)]),
+    compareBaseline:true,
+    riskPlan:{enabled:true,autoSize:false,capitalInr:1000000,maxRiskPerTradePct:5,maxDailyLossPct:10,
+      maxLots:15,partialBooking:true,t1BookPct:35,t2BookPct:35,breakevenAfterT1:true,
+      profitFloorEnabled:true,chopFilter:false,lossStepDown:false,pyramidLateReentry:false}};
+  const res=replay(tx);
+  assert.ok(res.comparison);
+  assert.ok(res.riskSummary);
+  assert.equal(res.trades[0].lots,10);
+  assert.equal(res.trades[0].tranches.length,3);
+  assert.deepEqual(res.trades[0].tranches.map(t=>t.label),['T1','T2','Runner']);
+  assert.equal(res.trades[0].tranches.reduce((s,t)=>s+t.lots,0),10);
+  const sumTranches=Math.round(res.trades[0].tranches.reduce((s,t)=>s+t.net,0)*100)/100;
+  assert.equal(res.trades[0].net,sumTranches);
+  assert.equal(res.net,sumTranches);
+  // Test Wednesday (2025-11-19) auto-size caps to 1 lot (no partial split, single Full tranche).
+  const wed=Date.parse('2025-11-19T09:15:00+05:30');
+  const wx={...x,date:'2025-11-19',lots:10,
+    ceCandles:x.ceCandles.map((r,i)=>[wed+i*60000,...r.slice(1)]),
+    peCandles:x.peCandles.map((r,i)=>[wed+i*60000,...r.slice(1)]),
+    riskPlan:{enabled:true,autoSize:true,capitalInr:500000,maxRiskPerTradePct:5,maxDailyLossPct:10,maxLots:15,chopFilter:false}};
+  const wr=replay(wx);
+  assert.equal(wr.trades[0].lots,1);
+  assert.equal(wr.trades[0].tranches.length,1);
+  assert.equal(wr.trades[0].tranches[0].label,'Full');
+});
