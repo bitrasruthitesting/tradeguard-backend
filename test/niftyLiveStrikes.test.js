@@ -1,7 +1,6 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {rank}=require('../src/niftyLiveStrikes');
 const date='2026-03-16', expiry='2026-03-17';
 const now=Date.parse(date+'T09:41:00+05:30');
 const config={market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,priceMultiplier:1,
@@ -23,22 +22,7 @@ function fixture(side='CE'){
   }
   return {chain,pairs};
 }
-const signal=side=>({entrySide:side,breakSide:side==='CE'?'PE':'CE',quantity:65});
-test('live ATM and ITM directions, stale data, Greeks, contract and V1 break checks',()=>{
-  for(const side of ['CE','PE']){
-    const f=fixture(side),pick=()=>rank(f,config,signal(side),now);
-    assert.deepEqual(pick().map(c=>c.pair.strike),side==='CE'?[24900,24950,25000]:[25100,25050,25000]);
-    pick()[0].leg.greeks=null;
-    assert.equal(pick()[0].depth,1);
-    pick()[0].opposite.last_trade_time=now-11000;
-    assert.equal(pick()[0].depth,0);
-    pick()[0].opposite.last_trade_price=10000;
-    assert.equal(pick().length,0);
-    assert.equal(rank(fixture(side),{...config,lotSize:75},signal(side),now).length,0);
-  }
-});
-for(const scenario of ['entry','reentry','missing Greeks','broker conflict','disarmed during selection',
-  'opening','tick','exact threshold','stale','recovered','fixed']){
+for(const scenario of ['entry','reentry','missing Greeks','broker conflict','opening','tick','exact threshold','stale','fixed']){
 test('V1 live routing with mocked SAHI: '+scenario,async t=>{
   const data=require('../src/sahiMarketData'),orders=require('../src/sahiOrders'),store=require('../src/mongoStore');
   const arm=require('../src/liveArm'),streams=require('../src/sahiLiveStreams');
@@ -58,15 +42,10 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
   mock(arm,'status',()=>({armed}));
   mock(orders,'status',()=>({writeEnabled:true}));
   mock(orders,'positions',async()=>[]);
-  mock(orders,'orders',async()=>scenario==='broker conflict'?[{status:'OPEN',symbol:'NIFTY24950CE'}]:[]);
+  mock(orders,'orders',async()=>scenario==='broker conflict'?[{status:'OPEN',symbol:'NIFTY25000CE'}]:[]);
   mock(orders,'placeOrder',async body=>{sent.push(body);return {order_id:'mock-1'};});
   mock(streams,'subscribeTicks',(ids,cb)=>{subscriptions.push(ids);onTick=cb;return ()=>{};});
   mock(streams,'subscribeOrderUpdates',()=>()=>{});
-  mock(data,'niftyOptionChain',async()=>{
-    if(++reads===2&&scenario==='disarmed during selection')armed=false;
-    if(reads===2&&scenario==='recovered')for(const row of f.chain.strikes)row.pe.last_trade_price=9500;
-    return f;
-  });
   mock(data,'quotes',async()=>({data:{10:f.chain.strikes[2].ce,11:{...f.chain.strikes[2].pe,
     last_trade_price:scenario==='fixed'?9920:['tick','exact threshold'].includes(scenario)?9000:8000,
     last_trade_time:scenario==='stale'?now-20000:now}}}));
@@ -75,7 +54,7 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
       [[now-660000,12700,19000,12100,18700,250],[now-360000,18700,22000,18500,21500,250]]:
       [[now-660000,19000,19000,11500,11800,250],[now-360000,11800,11850,10300,10400,250]]};
     if(intrabar)return {candles:scenario==='opening'?[]:[[now-360000,11500,12000,10700,11000,100]]};
-    // Best-ranked 2 ITM has no V1 break. Only 1 ITM and ATM qualify.
+
     const p=instrumentId%2===0?13000:instrumentId===7?10500:8000;
     if(scenario==='reentry'){
       const prices=instrumentId%2===0?[13000,15000,16100,15200,13000]:Array(5).fill(p);
@@ -93,22 +72,21 @@ test('V1 live routing with mocked SAHI: '+scenario,async t=>{
       onTick({instrument_id:11,last_trade_price:8995,last_trade_time:now,receivedAt:now});
       await new Promise(resolve=>setImmediate(resolve));
     }
-    if(!['entry','reentry','tick','opening','fixed'].includes(scenario)){
+    if(!['entry','reentry','missing Greeks','tick','opening','fixed'].includes(scenario)){
       assert.equal(sent.length,0);
       assert.deepEqual(subscriptions,[[10,11]]);
-      if(scenario==='missing Greeks')assert.equal(saved.state,'STRIKE_WAIT');
       if(scenario==='broker conflict')assert.equal(saved.state,'BROKER_RECONCILIATION_REQUIRED');
       return;
     }
     assert.equal(sent.length,1,JSON.stringify(live.status()));
     assert.equal(saved.entryIsReentry,scenario==='reentry');
-    assert.equal(sent[0].symbol,scenario==='fixed'?'NIFTY25000CE':'NIFTY24950CE');
+    assert.equal(sent[0].symbol,'NIFTY25000CE');
     assert.equal(sent[0].trigger_price,scenario==='fixed'?23570:15000);
     assert.equal(sent[0].price,scenario==='fixed'?23620:15050);
     assert.equal(sent[0].qty,65);
     if(scenario==='fixed')return;
-    assert.deepEqual(subscriptions,[[10,11],[8,9]]);
-    assert.equal(live.status()[0].strikeSelection.label,'1 ITM');
+    assert.deepEqual(subscriptions,[[10,11]]);
+    assert.equal(live.status()[0].monitoredPair.CE.symbol,'NIFTY25000CE');
     assert.equal(live.status()[0].state,'ENTRY_ORDER_PENDING');
   } finally {await live.disarm();}
 });

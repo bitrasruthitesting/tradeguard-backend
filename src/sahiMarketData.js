@@ -245,17 +245,6 @@ async function contracts(market, date = null, includeNiftyIndex = false) {
   };
 }
 
-async function niftyOptionChain(expiry) {
-  const master = await getInstrumentMaster();
-  const index = findUnderlyingInstrument(master, 'NIFTY');
-  if (!index || !/^\d{4}-\d{2}-\d{2}$/.test(expiry)) throw Error('Missing NIFTY index or expiry.');
-  const response = await api('/marketdata/optionchain', { underlying_id: index.id, expiry });
-  const chain = response?.data ?? response;
-  if (Number(chain?.underlying_id) !== index.id || chain?.expiry !== expiry || !Array.isArray(chain.strikes))
-    throw Error('SAHI option chain did not match the requested NIFTY expiry.');
-  return { chain, pairs: marketOptions(master, 'NIFTY').contracts.filter(pair => pair.expiry === expiry) };
-}
-
 async function candles({ instrumentId, size, from, to, oi = false }) {
   const id = Number(instrumentId);
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('instrumentId must be a positive Sahi instrument ID.');
@@ -287,4 +276,4 @@ function websocketUrl(path) {
   return url.toString();
 }
 
-module.exports = { contracts, niftyOptionChain, candles, quotes, status, parseCsv, marketOptions, currentTotp, findUnderlyingInstrument, istSessionStart, atmReference, accessToken, websocketUrl };
+module.exports = { contracts, candles, quotes, status, parseCsv, marketOptions, currentTotp, findUnderlyingInstrument, istSessionStart, atmReference, accessToken, websocketUrl };

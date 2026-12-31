@@ -1,6 +1,5 @@
 'use strict';
 const strategy=require('../strategyEngine');
-const {select}=require('./strikes');
 const {profiles,initialProtection,decide}=require('./engines');
 const {indicators}=require('./evidence');
 const {structure,analyze}=require('./context');
@@ -97,25 +96,17 @@ function replay(x) {
     return {contract,CE,PE};
   }
   const reference=parsePair(x);
-  let chain=null,spot=null;
-  if(x.dynamic){
-    if(!Array.isArray(x.alternatives)||x.alternatives.length>32)throw Error('Invalid V2 strike window.');
-    spot=candles(x.spotCandles,start);
-    chain=[reference,...x.alternatives.map(parsePair)].sort((a,b)=>a.contract.strike-b.contract.strike);
-    if(chain.length<5||new Set(chain.map(p=>p.contract.strike)).size!==chain.length||
-      chain.some(p=>p.CE.length!==spot.length))throw Error('Use distinct strikes and matching index and option minutes.');
-  }
-  const managed=run(x,reference,chain,spot);
+  const managed=run(x,reference);
   if(rp.enabled&&x.compareBaseline===true){
     const baseInput={...x,riskPlan:{enabled:false},compareBaseline:false,
       tradeCap:auto?3000:Math.min(x.tradeCap,3000),dailyCap:auto?5000:Math.min(x.dailyCap,5000)};
-    const baseline=run(baseInput,reference,chain,spot);
+    const baseline=run(baseInput,reference);
     managed.comparison={baseline:summarize(baseline),managed:summarize(managed)};
   }
   return managed;
 }
 
-function run(x,reference,chain,spot){
+function run(x,reference){
   const {tick,lots,lotSize,quantity,multiplier,riskPlan:rp}=validate(x);
   const tradeCap=rp.enabled?rp.tradeRiskBudgetInr:x.tradeCap;
   const dailyCap=rp.enabled?rp.dailyLossCapInr:x.dailyCap;
@@ -123,16 +114,15 @@ function run(x,reference,chain,spot){
   const auto=x.automaticCosts===true;
   const weekday=weekdayNameIST(x.date);
   const isExpiryDay=weekday==='Tue'||x.contract?.expiry===x.date;
-  let data=reference,selection=null;
+  const data=reference;
   if(!(lowPaise>0)) throw Error('Low must be positive.');
   const session=strategy.createSession({market:'NIFTY',lots,candleSize:'1m',tickSizePaise:tick,
     highPaise,lowPaise,targetsPaise,maxTradesPerDay:20});
   // Historical lot sizes can differ from the shared live defaults.
   Object.assign(session.risk,{lotSize,quantity,priceMultiplier:multiplier});
-  const baseLevels=session.levels;
   let history;
   const events=[],trades=[];
-  const result={dynamic:Boolean(chain),date:x.date,weekday,isExpiryDay,lots,lotSize,quantity,tick,bars:data.CE.length,events,trades,
+  const result={date:x.date,weekday,isExpiryDay,lots,lotSize,quantity,tick,bars:data.CE.length,events,trades,
     gross:0,costs:0,net:0,drawdown:0,orders:0,
     ...(rp.enabled?{riskPlan:rp,riskSummary:{weekday,weekdayCap:rp.weekdayCaps[weekday]??rp.maxLots,isExpiryDay,peakRealizedNet:0,profitFloorInr:null,dailyLossLocked:false,profitFloorLocked:false,blockedSetups:0,chopSkips:0,partialBookings:0}}:{})};
   let pos=null,peakEquity=0,peakRealizedNet=0,consecutiveLosses=0;
@@ -200,16 +190,6 @@ function run(x,reference,chain,spot){
       events.push({timestamp,type:'ENTRY_CUTOFF'});
       break;
     }
-    if(chain&&!pos&&!session.pending){
-      const pick=select(chain,reference,baseLevels,spot,i,session);
-      if(pick?.unavailable){
-        if(events.at(-1)?.type!=='STRIKE_WAIT')events.push({timestamp,type:'STRIKE_WAIT',message:'No candidate confirmed the reference break.'});
-        continue;
-      }
-      data=pick?.pair??reference;
-      selection=pick?.selection??null;
-      session.levels=pick?.legs??baseLevels;
-    }
     const bars={CE:data.CE[i],PE:data.PE[i]};
     history={CE:data.CE.slice(0,i),PE:data.PE.slice(0,i)};
     // Run the shared rules on a disposable copy. Only V2 commits fills and P&L.
@@ -222,12 +202,6 @@ function run(x,reference,chain,spot){
     }
     strategy.advance(trial,bars,{history});
     if(!pos){
-      if(selection&&!session.pending&&trial.pending){
-        const leg=selection.legs[selection.side];
-        events.push({timestamp,type:'STRIKE_SELECTED',selection,message:selection.label+' · '+selection.strike+' '+selection.side+
-          ' · score '+selection.score+'/100 · High '+price(leg.highPaise)+' · Low '+price(leg.lowPaise)+
-          ' · targets '+leg.targetsPaise.map(price).join(' / ')});
-      }
       const fill=trial.events.find(e=>e.type==='ENTRY');
       for(const e of trial.events){
         if(e===fill) break;
@@ -374,7 +348,7 @@ function run(x,reference,chain,spot){
     const totalCosts=money(pos.tranches.reduce((s,tr)=>s+tr.costs,0));
     const totalNet=money(pos.tranches.reduce((s,tr)=>s+tr.net,0));
     const totalFees=money(totalCosts-pos.friction);
-    trades.push({side,strike:data.contract.strike,selection,lots:pos.activeLots,entry,entryTime:shared.entryTimestamp,initial:pos.gate.stop,risk:pos.gate.risk,targets,
+    trades.push({side,strike:data.contract.strike,lots:pos.activeLots,entry,entryTime:shared.entryTimestamp,initial:pos.gate.stop,risk:pos.gate.risk,targets,
       later:targets[stage]==null?null:data[side].slice(i+1,i+16).some(row=>row.high>=targets[stage])?true:i+15<data.CE.length?false:null,
       stage,stop:shared.stopPaise,exitTime:timestamp,reason,price:q,gross:totalGross,costs:totalCosts,fees:totalFees,net:totalNet,
       ...(rp.enabled?{tranches:pos.tranches,sizing:pos.sizing,grade:pos.grade,chop:pos.chop}:{}),

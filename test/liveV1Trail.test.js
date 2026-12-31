@@ -74,11 +74,11 @@ test('NIFTY re-entry scans a leg reversal on the invalidation bar and rearms bot
 });
 test('a deferred re-entry releases only the unsent reservation, never an uncertain broker write', async t => {
   const {submitEntry} = require('../src/liveExecution');
-  const plan = {enabled:false, market:'NIFTY', date:'2026-12-30',dynamicExpiry:'2027-01-05',
+  const plan = {enabled:false, market:'NIFTY', date:'2026-12-30',
     contract:{PE:{id:2,symbol:'PE'},CE:{id:1,symbol:'CE'}}, config:{tickSizePaise:5,highPaise:18293},
     lastSignalKey:'previous',entrySide:'CE',breakSide:'PE'};
   const signal={timestamp:1,type:'ENTRY_ORDER_READY',entrySide:'PE',breakSide:'CE',
-    isReentry:true,quantity:65,triggerPaise:21100,stopPaise:12500};
+    isReentry:true,intrabarLiveReentry:true,quantity:65,triggerPaise:21100,stopPaise:12500};
   const quotes={data:{2:{last_trade_price:20735},1:{last_trade_price:10860}}};
   t.mock.method(store,'saveLivePlan',async()=>{});
   const broker=t.mock.method(orders,'placeOrder',async()=>{throw Error('timeout');});
@@ -88,7 +88,7 @@ test('a deferred re-entry releases only the unsent reservation, never an uncerta
   assert.equal(plan.entrySide,'CE');
   assert.equal(plan.state,'MONITORING');
   // Simulate the fixed-strike submission branch with an unknown broker outcome.
-  plan.dynamicExpiry=null;
+  signal.intrabarLiveReentry=false;
   await assert.rejects(submitEntry(plan,signal,quotes),/timeout/);
   assert.equal(broker.mock.callCount(),1);
   assert.equal(plan.state,'ENTRY_SUBMISSION_PENDING');
@@ -106,7 +106,6 @@ test('poll diagnostics distinguish replay gates from actual broker orders withou
   assert.match(read({position:{}}),/replay has an open trade/);
   assert.match(read({pending:{waitingForHighRetest:true}}),/retest/);
   assert.match(read({},{entryOrderId:'123'}),/Broker entry ID 123/);
-  assert.match(read({},{state:'STRIKE_WAIT',message:'Missing Greeks'}),/Missing Greeks/);
 });
 test('ready PE re-entry stages at the next V1 level without waiting for a touch',()=>{
   const strategy=require('../src/strategyEngine');
@@ -233,7 +232,7 @@ test('re-entry defers when LTP already crossed trigger and fixed sendEntry enfor
   t.mock.method(store,'saveLivePlan',async()=>{});
   t.mock.method(arm,'status',()=>({armed:false}));
   const broker=t.mock.method(orders,'placeOrder',async()=>({order_id:'1'}));
-  const plan={enabled:true,market:'NIFTY',date:'2026-12-30',dynamicExpiry:null,
+  const plan={enabled:true,market:'NIFTY',date:'2026-12-30',
     contract:{CE:{id:1,symbol:'CE'},PE:{id:2,symbol:'PE'}},config:{tickSizePaise:5,highPaise:18293},
     state:'MONITORING',lastSignalKey:null};
   const signal={timestamp:1,type:'ENTRY_ORDER_READY',entrySide:'PE',breakSide:'CE',

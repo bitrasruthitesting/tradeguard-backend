@@ -5,7 +5,6 @@ const sahiOrders = require("./sahiOrders");
 const mongoStore = require("./mongoStore");
 const liveArm = require("./liveArm");
 const liveStreams = require("./sahiLiveStreams");
-const liveStrikes = require("./niftyLiveStrikes");
 const { runBacktest } = require("./backtestEngine");
 const strategyEngine = require("./strategyEngine");
 const {
@@ -160,7 +159,6 @@ function positionFor(positions, symbol) {
     : null;
 }
 
-const selecting = new WeakMap();
 const syncing = new WeakSet();
 const firstEntryQuotes = new WeakMap();
 
@@ -290,7 +288,7 @@ async function tryFirstEntry(plan, tick) {
     plan.entrySide ||
     plan.lastSignalKey ||
     syncing.has(plan) ||
-    !["ARMED", "MONITORING", "STRIKE_WAIT", "EXECUTION_ERROR"].includes(
+    !["ARMED", "MONITORING", "EXECUTION_ERROR"].includes(
       plan.state,
     )
   )
@@ -314,7 +312,7 @@ async function tryFirstEntry(plan, tick) {
     Date.now(),
   );
   if (!signal || !canRoute(plan, signal)) return false;
-  if (!plan.dynamicExpiry) {
+  {
     const snapshot = await getBrokerSnapshot();
     const symbols = [plan.contract.CE.symbol, plan.contract.PE.symbol];
     if (
@@ -365,157 +363,6 @@ function canRoute(plan, signal) {
   );
 }
 
-async function selectLiveEntry(plan, source) {
-  const expiry = plan.dynamicExpiry;
-  const chain = await marketData.niftyOptionChain(expiry);
-  const ranked = liveStrikes.rank(chain, plan.config, source, Date.now());
-  const slot = Math.floor(Date.now() / 300000) * 300000;
-  const from = Date.parse(plan.date + "T00:00:00+05:30");
-  for (const candidate of ranked) {
-    if (!canRoute(plan, source)) return false;
-    const pair = candidate.pair;
-    const [ce, pe] = await Promise.all(
-      [pair.CE, pair.PE].map((leg) =>
-        marketData.candles({
-          instrumentId: leg.id,
-          size: "5m",
-          from,
-          to: Date.now(),
-        }),
-      ),
-    );
-    const completed = (response) =>
-      (response.candles || []).filter((row) => row[0] < slot);
-    const ceCandles = completed(ce),
-      peCandles = completed(pe);
-    if (
-      !source.intrabarFirst &&
-      !source.intrabarLiveReentry &&
-      [ceCandles, peCandles].some((rows) => rows.at(-1)?.[0] !== slot - 300000)
-    )
-      continue;
-    // Rerun the unchanged V1 strategy on this pair, including cooldown, wick
-    // and re-entry rules. Never copy a trigger or stop from another strike.
-    const replay =
-      source.intrabarFirst || source.intrabarLiveReentry
-        ? {
-            runtime: {
-              history: {
-                CE: ceCandles.map(strategyEngine.normalizeCandle),
-                PE: peCandles.map(strategyEngine.normalizeCandle),
-              },
-            },
-          }
-        : runBacktest({
-          date: plan.date,
-          config: plan.config,
-          ceCandles,
-          peCandles,
-          source: "SAHI_LIVE",
-          includeRuntime: true,
-        });
-    const [latest, snapshot] = await Promise.all([
-      marketData.niftyOptionChain(expiry),
-      getBrokerSnapshot(),
-    ]);
-    const now = Date.now();
-    if (now >= slot + 300000 || !canRoute(plan, source)) return false;
-    const current = liveStrikes
-      .rank(latest, plan.config, source, now)
-      .find((c) => c.pair.CE.id === pair.CE.id && c.pair.PE.id === pair.PE.id);
-    if (!current) continue;
-    const quotes = {
-      data: {
-        [pair[source.entrySide].id]: current.leg,
-        [pair[source.breakSide].id]: current.opposite,
-      },
-    };
-    let signal = source.intrabarFirst
-      ? firstSignal(plan, pair, quotes, replay.runtime.history, now)
-      : source.intrabarLiveReentry
-        ? liveReentrySignal(plan, pair, quotes, replay.runtime.history, now)
-        : latestUnresolvedSignal(replay.events, now);
-    if (source.isReentry && !source.intrabarLiveReentry && source.timestamp === slot) {
-      const bars = {
-        CE: partialCandle(ce, quoteFor(quotes, pair.CE.id), slot, pair.CE.id),
-        PE: partialCandle(pe, quoteFor(quotes, pair.PE.id), slot, pair.PE.id),
-      };
-      signal = bars.CE && bars.PE && intrabarReentryReady(replay.runtime, bars);
-    }
-    if (
-      !signal ||
-      signal.entrySide !== source.entrySide ||
-      signal.breakSide !== source.breakSide ||
-      Boolean(signal.isReentry) !== Boolean(source.isReentry) ||
-      signal.quantity !== source.quantity ||
-      keyFor(signal) === plan.lastSignalKey ||
-      signal.timestamp < (plan.lastClosedAtSlot || 0)
-    )
-      continue;
-    const symbols = new Set(
-      latest.pairs
-        .flatMap((p) => [p.CE.symbol, p.PE.symbol])
-        .map((s) => s.toUpperCase()),
-    );
-    const related = (row) =>
-      symbols.has(String(row.symbol || row.trading_symbol || "").toUpperCase());
-    if (
-      snapshot.positions.some(
-        (row) =>
-          related(row) && Number(row.net_qty ?? row.quantity ?? row.qty) !== 0,
-      ) ||
-      snapshot.orders.some((row) => related(row) && isActive(row))
-    ) {
-      await persist(plan, {
-        state: "BROKER_RECONCILIATION_REQUIRED",
-        message:
-          "Existing NIFTY position or pending order for this expiry. No additional entry sent.",
-      });
-      return true;
-    }
-    const loop = activeLoops.get(plan.market);
-    const previousState = {
-      contract: plan.contract,
-      fastReentryContext: plan.fastReentryContext,
-      latestStrategyHistory: plan.latestStrategyHistory,
-      strikeSelection: plan.strikeSelection,
-    };
-    loop.bindTicks(pair);
-    plan.contract = pair;
-    plan.fastReentryContext = null;
-    plan.latestStrategyHistory = replay.runtime.history;
-    plan.strikeSelection = {
-      strike: pair.strike,
-      side: signal.entrySide,
-      expiry,
-      spot: latest.chain.last_price / 100,
-      label: current.depth ? current.depth + " ITM" : "ATM",
-      score: Math.round(current.score),
-      greeks: current.leg.greeks,
-      at: now,
-    };
-    const submitted = await submitEntry(plan, signal, quotes);
-    if (!submitted) {
-      loop.bindTicks(previousState.contract);
-      Object.assign(plan, previousState);
-      return false;
-    }
-    return true;
-  }
-  if (canRoute(plan, source))
-    await persist(plan, {
-      state: "STRIKE_WAIT",
-      message: ranked.length
-        ? source.intrabarFirst
-          ? "Waiting for a ranked pair to confirm a live break more than ₹10 below Low."
-          : "Waiting for a ranked strike to confirm the same V1 setup on its own candles."
-        : "No eligible ATM or ITM pair. Checking fresh quotes, Greeks, lot size, liquidity and V1 levels.",
-    });
-  // The selection attempt already supplied the reason. Do not overwrite
-  // STRIKE_WAIT with a generic MONITORING message in the polling fallback.
-  return true;
-}
-
 async function sendEntry(plan, signal, quotes) {
   if (!canRoute(plan, signal)) {
     const reason =
@@ -531,17 +378,7 @@ async function sendEntry(plan, signal, quotes) {
       recordCheck(plan, "Entry paused", reason);
     return false;
   }
-  if (!plan.dynamicExpiry) {
-    return submitEntry(plan, signal, quotes);
-  }
-  if (syncing.has(plan) || Date.now() < (selecting.get(plan) || 0))
-    return false;
-  selecting.set(plan, Infinity);
-  try {
-    return await selectLiveEntry(plan, signal);
-  } finally {
-    selecting.set(plan, Date.now() + 5000);
-  }
+  return submitEntry(plan, signal, quotes);
 }
 
 async function submitEntry(plan, signal, quotes) {
@@ -626,10 +463,8 @@ async function submitEntry(plan, signal, quotes) {
     message: entryMessage,
   });
   if (
-    (plan.dynamicExpiry || signal.intrabarFirst || signal.intrabarLiveReentry) &&
+    (signal.intrabarFirst || signal.intrabarLiveReentry) &&
     (!canRoute(plan, signal) ||
-      (plan.dynamicExpiry &&
-        Date.now() - Number(plan.strikeSelection?.at || 0) > 3000) ||
       [signal.entrySide, signal.breakSide].some((k) => {
         const stamp = quoteFor(quotes, plan.contract[k].id)?.last_trade_time;
         return (
@@ -2102,7 +1937,7 @@ function reentryCheck(plan, session, signal, now, hasBars) {
       "Broker entry ID " + plan.entryOrderId + " · check SAHI order status"
     );
   if (
-    /RECONCIL|PENDING|PROTECTION_FAILED|POSITION_PROTECTED|STRIKE_WAIT|WRITE_DISABLED|SIGNAL_CANCELLED/.test(
+    /RECONCIL|PENDING|PROTECTION_FAILED|POSITION_PROTECTED|WRITE_DISABLED|SIGNAL_CANCELLED/.test(
       plan.state,
     )
   )
@@ -3241,9 +3076,9 @@ async function syncBrokerOrders(marketInput = "NIFTY") {
       { status: 409, code: "SAHI_PLAN_INACTIVE" },
     );
   const plan = active.plan;
-  if (active.isBusy() || syncing.has(plan) || selecting.get(plan) === Infinity)
+  if (active.isBusy() || syncing.has(plan))
     throw Object.assign(
-      Error("Live selection or sync in progress. Retry shortly."),
+      Error("Live monitoring or sync in progress. Retry shortly."),
       { status: 409, code: "SAHI_SYNC_BUSY" },
     );
   syncing.add(plan);
@@ -3322,7 +3157,6 @@ function noPositionSyncResult(plan, snapshot) {
   const idle = [
     "ARMED",
     "MONITORING",
-    "STRIKE_WAIT",
     "POSITION_CLOSED",
   ].includes(plan.state);
   const tracking =
@@ -3584,26 +3418,7 @@ async function armMarket(input) {
     createdAt: Date.now(),
     message: "Live plan armed; monitoring the shared strategy.",
   };
-  plan.dynamicExpiry = null;
-  plan.strikeSelection = null;
   plan.lastClosedAtSlot = 0;
-  if (input.dynamicStrikes === true) {
-    if (
-      !contract.expiry ||
-      contract.expiry < date ||
-      contract.CE.expiry !== contract.expiry ||
-      contract.PE.expiry !== contract.expiry ||
-      contract.CE.underlying !== "NIFTY" ||
-      contract.PE.underlying !== "NIFTY"
-    )
-      throw Error(
-        "Choose a valid NIFTY pair and expiry for dynamic selection.",
-      );
-    strategyEngine.createSession(config);
-    plan.dynamicExpiry = contract.expiry;
-    plan.message =
-      "NIFTY V1 armed. Dynamic strike selection uses live Greeks and the configured V1 levels.";
-  }
   await mongoStore.saveLivePlan(plan);
   launch(plan);
   return {
@@ -3642,9 +3457,7 @@ function status() {
     activeStopPaise: plan.activeStopPaise || null,
     checks: activity.get(plan) || [],
     pollIntervalMs: TICK_MS,
-    dynamicStrikes: Boolean(plan.dynamicExpiry),
-    strikeSelection: plan.strikeSelection,
-    monitoredPair: plan.dynamicExpiry ? plan.contract : undefined,
+    monitoredPair: plan.contract,
     liveTracking: tracking.get(plan) || null,
   }));
 }

@@ -194,7 +194,7 @@ app.get('/api/live/orders', appAuth.requireOwnerSession, async (_req, res) => {
   }
 });
 app.get('/api/live/arm', appAuth.requireOwnerSession, (_req, res) => res.json(liveArm.status(mongoStore.todayIST())));
-app.get('/api/live/status', appAuth.requireOwnerSession, (_req, res) => res.json({ supportsNiftyV1Strikes:true, arm: liveArm.status(mongoStore.todayIST()), plans: liveExecution.status(), orderWriteApiEnabled: sahiOrders.status().writeEnabled }));
+app.get('/api/live/status', appAuth.requireOwnerSession, (_req, res) => res.json({ arm: liveArm.status(mongoStore.todayIST()), plans: liveExecution.status(), orderWriteApiEnabled: sahiOrders.status().writeEnabled }));
 app.post('/api/live/sync', appAuth.requireOwnerSession, async (req, res) => {
   try { res.json(await liveExecution.syncBrokerOrders(req.body?.market || 'NIFTY')); }
   catch (error) { res.status(Number(error.status) || 503).json({ error: error.message, code: error.code || 'SAHI_ORDER_SYNC_FAILED', ...(error.details ? { details: error.details } : {}) }); }
