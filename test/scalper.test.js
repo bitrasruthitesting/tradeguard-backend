@@ -13,7 +13,7 @@ const {
   evaluateScalpExit,
   runScalperBacktest,
 } = require('../src/scalperEngine');
-const { hasV1Conflict, rankStrikesForScalp } = require('../src/scalperLive');
+const { hasV1Conflict, rankStrikesForScalp, recentWeekdaysIST, pickDayAtmStrike, aggregateExpiryDays } = require('../src/scalperLive');
 
 const ist = (hhmm, date = '2027-01-01') => Date.parse(`${date}T${hhmm}:00+05:30`);
 
@@ -214,4 +214,27 @@ test('weighted 70/100 score catches strong afternoon breakout below lagged sessi
   assert.ok(hit.score >= 70, `Expected score >= 70, got ${hit.score}`);
   assert.equal(hit.ce.checks.aboveVwap, false);
   assert.equal(hit.ce.checks.aboveEma20, true);
+});
+
+test('expiry multi-day helpers pick weekdays, daily ATM strike and aggregate P&L cleanly', () => {
+  // 2027-01-01 is Friday -> last 3 weekdays are Wed 30, Thu 31, Fri 01
+  assert.deepEqual(recentWeekdaysIST('2027-01-01', 3), ['2026-12-30', '2026-12-31', '2027-01-01']);
+  // Skips Saturday/Sunday on Monday
+  assert.deepEqual(recentWeekdaysIST('2027-01-04', 3), ['2026-12-31', '2027-01-01', '2027-01-04']);
+  const rows = [{ strike: 25100 }, { strike: 25150 }, { strike: 25200 }, { strike: 25250 }];
+  assert.equal(pickDayAtmStrike(rows, 25162).strike, 25150);
+  assert.equal(pickDayAtmStrike(rows, 25210).strike, 25200);
+  const agg = aggregateExpiryDays([
+    { date: '2026-12-30', selectedStrike: 25150, metrics: { trades: 3, wins: 2, losses: 1, grossPnlInr: 1225, chargesInr: 225, netPnlInr: 1000 }, trades: [{ netPnlInr: 700 }, { netPnlInr: 600 }, { netPnlInr: -300 }] },
+    { date: '2026-12-31', selectedStrike: 25200, metrics: { trades: 2, wins: 0, losses: 2, grossPnlInr: -350, chargesInr: 150, netPnlInr: -500 }, trades: [{ netPnlInr: -250 }, { netPnlInr: -250 }] },
+    { date: '2027-01-01', selectedStrike: 25200, metrics: { trades: 2, wins: 2, losses: 0, grossPnlInr: 1650, chargesInr: 150, netPnlInr: 1500 }, trades: [{ netPnlInr: 900 }, { netPnlInr: 600 }] },
+  ]);
+  assert.equal(agg.daysWithData, 3);
+  assert.equal(agg.greenDays, 2);
+  assert.equal(agg.redDays, 1);
+  assert.equal(agg.totalTrades, 7);
+  assert.equal(agg.totalNetPnlInr, 2000);
+  assert.equal(agg.bestDay.date, '2027-01-01');
+  assert.equal(agg.worstDay.date, '2026-12-31');
+  assert.equal(agg.profitFactor, 3.5);
 });

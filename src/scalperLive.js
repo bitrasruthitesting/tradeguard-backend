@@ -769,6 +769,182 @@ async function backtest({ contract, date, config = {} }) {
   return runScalperBacktest({ ceCandles: ce.candles || [], peCandles: pe.candles || [], indexCandles, config: normalized, date });
 }
 
+function recentWeekdaysIST(todayDate, count = 5) {
+  const out = [];
+  const d = new Date(`${todayDate}T12:00:00+05:30`);
+  for (let i = 0; i < 18 && out.length < count; i += 1) {
+    const day = d.getUTCDay(); // safe because +05:30 at 12:00 IST is 06:30 UTC same calendar date
+    if (day !== 0 && day !== 6) {
+      out.push(d.toISOString().slice(0, 10));
+    }
+    d.setUTCDate(d.getUTCDate() - 1);
+  }
+  return out.reverse();
+}
+
+function istDateOf(timestampMs) {
+  const d = new Date(Number(timestampMs) + 5.5 * 60 * 60 * 1000);
+  return d.toISOString().slice(0, 10);
+}
+
+function pickDayAtmStrike(rows, spotOpenRs) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  if (!(spotOpenRs > 0)) return rows[Math.floor(rows.length / 2)];
+  let best = rows[0];
+  let bestDist = Infinity;
+  for (const row of rows) {
+    const dist = Math.abs(Number(row.strike) - spotOpenRs);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = row;
+    }
+  }
+  return best;
+}
+
+function aggregateExpiryDays(dayResults = []) {
+  let totalTrades = 0;
+  let totalWins = 0;
+  let totalLosses = 0;
+  let totalGrossPnlInr = 0;
+  let totalChargesInr = 0;
+  let totalNetPnlInr = 0;
+  let greenDays = 0;
+  let redDays = 0;
+  let sumWin = 0;
+  let sumLoss = 0;
+  let bestDay = null;
+  let worstDay = null;
+
+  for (const d of dayResults) {
+    totalTrades += d.metrics.trades;
+    totalWins += d.metrics.wins;
+    totalLosses += d.metrics.losses;
+    totalGrossPnlInr += d.metrics.grossPnlInr;
+    totalChargesInr += d.metrics.chargesInr;
+    totalNetPnlInr += d.metrics.netPnlInr;
+    if (d.metrics.trades > 0) {
+      if (d.metrics.netPnlInr >= 0) greenDays += 1;
+      else redDays += 1;
+      if (!bestDay || d.metrics.netPnlInr > bestDay.netPnlInr) {
+        bestDay = { date: d.date, netPnlInr: d.metrics.netPnlInr, strike: d.selectedStrike };
+      }
+      if (!worstDay || d.metrics.netPnlInr < worstDay.netPnlInr) {
+        worstDay = { date: d.date, netPnlInr: d.metrics.netPnlInr, strike: d.selectedStrike };
+      }
+    }
+    for (const t of d.trades || []) {
+      if (t.netPnlInr > 0) sumWin += t.netPnlInr;
+      else if (t.netPnlInr < 0) sumLoss += Math.abs(t.netPnlInr);
+    }
+  }
+
+  return {
+    daysWithData: dayResults.length,
+    greenDays,
+    redDays,
+    totalTrades,
+    totalWins,
+    totalLosses,
+    winRatePct: totalTrades ? Number(((totalWins / totalTrades) * 100).toFixed(1)) : 0,
+    totalGrossPnlInr: Number(totalGrossPnlInr.toFixed(2)),
+    totalChargesInr: Number(totalChargesInr.toFixed(2)),
+    totalNetPnlInr: Number(totalNetPnlInr.toFixed(2)),
+    profitFactor: sumLoss > 0 ? Number((sumWin / sumLoss).toFixed(2)) : sumWin > 0 ? 99 : 0,
+    bestDay,
+    worstDay,
+  };
+}
+
+async function backtestExpiryDays({ expiry = null, days = 5, config = {} } = {}) {
+  const normalized = normalizeConfig(config);
+  const count = Math.max(1, Math.min(10, Math.round(Number(days) || 5)));
+  const meta = await marketData.contracts('NIFTY', null, true);
+  const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
+  if (!targetExpiry) {
+    throw Object.assign(new Error('No active NIFTY expiry available.'), { status: 400 });
+  }
+  const rows = (meta.contracts || [])
+    .filter((x) => x.expiry === targetExpiry && x.CE && x.PE)
+    .sort((a, b) => Number(a.strike) - Number(b.strike));
+  if (!rows.length) {
+    throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
+  }
+  const dates = recentWeekdaysIST(mongoStore.todayIST(), count);
+  const rangeFrom = Date.parse(`${dates[0]}T00:00:00+05:30`);
+  const rangeTo = Math.min(Date.now(), Date.parse(`${dates[dates.length - 1]}T16:00:00+05:30`));
+
+  // Group NIFTY Spot candles per IST date for dynamic daily ATM strike selection & parent filter
+  const idxByDate = new Map();
+  if (meta.indexId) {
+    try {
+      const idxRes = await marketData.candles({ instrumentId: meta.indexId, size: normalized.candleSize, from: rangeFrom, to: rangeTo });
+      for (const bar of idxRes.candles || []) {
+        const dKey = istDateOf(Array.isArray(bar) ? bar[0] : bar?.timestamp);
+        if (!idxByDate.has(dKey)) idxByDate.set(dKey, []);
+        idxByDate.get(dKey).push(bar);
+      }
+    } catch {
+      // Proceed gracefully with fallback atmReference if index candles are unavailable
+    }
+  }
+
+  const dayResults = [];
+  const skippedDates = [];
+  for (let i = 0; i < dates.length; i += 1) {
+    const d = dates[i];
+    const dayIdx = idxByDate.get(d) || [];
+    const firstBar = dayIdx[0];
+    const rawOpen = firstBar ? Number(Array.isArray(firstBar) ? firstBar[1] : firstBar?.open) : 0;
+    const spotOpenRs = rawOpen > 0 ? rawOpen / 100 : Number(meta.atmReference || 0);
+    const chosen = pickDayAtmStrike(rows, spotOpenRs);
+    if (!chosen) {
+      skippedDates.push({ date: d, reason: 'No strike found' });
+      continue;
+    }
+    const from = Date.parse(`${d}T00:00:00+05:30`);
+    const to = Math.min(Date.now(), Date.parse(`${d}T16:00:00+05:30`));
+    if (i > 0) await new Promise((r) => setTimeout(r, 150));
+    try {
+      const ce = await marketData.candles({ instrumentId: chosen.CE.id, size: normalized.candleSize, from, to, oi: true });
+      const pe = await marketData.candles({ instrumentId: chosen.PE.id, size: normalized.candleSize, from, to, oi: true });
+      if (!(ce.candles?.length) || !(pe.candles?.length)) {
+        skippedDates.push({ date: d, reason: 'No candles (holiday / no data)' });
+        continue;
+      }
+      const res = runScalperBacktest({
+        ceCandles: ce.candles,
+        peCandles: pe.candles,
+        indexCandles: dayIdx,
+        config: normalized,
+        date: d,
+      });
+      const weekday = new Date(`${d}T12:00:00+05:30`).toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' });
+      dayResults.push({
+        ...res,
+        weekday,
+        selectedStrike: chosen.strike,
+        symbolCE: chosen.CE.symbol,
+        symbolPE: chosen.PE.symbol,
+        dayOpenSpot: spotOpenRs > 0 ? Number(spotOpenRs.toFixed(1)) : null,
+      });
+    } catch (err) {
+      skippedDates.push({ date: d, reason: err.message });
+    }
+  }
+
+  return {
+    expiry: targetExpiry,
+    candleSize: normalized.candleSize,
+    requestedDays: count,
+    datesChecked: dates,
+    skippedDates,
+    config: normalized,
+    summary: aggregateExpiryDays(dayResults),
+    days: dayResults,
+  };
+}
+
 module.exports = {
   arm,
   disarm,
@@ -776,6 +952,10 @@ module.exports = {
   sync,
   status,
   backtest,
+  backtestExpiryDays,
+  recentWeekdaysIST,
+  pickDayAtmStrike,
+  aggregateExpiryDays,
   hasV1Conflict,
   scoreStrikeForScalp,
   rankStrikesForScalp,

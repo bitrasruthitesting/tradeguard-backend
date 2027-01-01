@@ -271,6 +271,10 @@ app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) 
   try { res.json(await scalperLive.backtest(req.body || {})); }
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
+app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req, res) => {
+  try { res.json(await scalperLive.backtestExpiryDays(req.body || {})); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
 
 app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {
   try {
