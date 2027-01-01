@@ -502,7 +502,7 @@ app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, r
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER_LAB',
       keyDate: toDate || keyDate,
-      label: `All 10 Lab ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · #1 ${result.winner?.id || '—'}`,
+      label: `All 20 Lab ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · #1 ${result.winner?.id || '—'}`,
       paramsHash,
       params: cacheParams,
       metrics: result.winner ? { totalNetPnlInr: result.winner.netPnlInr, totalTrades: result.winner.totalTrades, winRatePct: result.winner.winRatePct } : null,

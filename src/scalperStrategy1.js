@@ -48,10 +48,10 @@ function normalizeS1Config(input = {}) {
     lots,
     lotSize,
     quantity: lots * lotSize,
-    targetPts: num(input.targetPts, S1_DEFAULTS.targetPts, 10, 20),
-    minSlPts: num(input.minSlPts, S1_DEFAULTS.minSlPts, 15, 100),
-    largeCandlePts: num(input.largeCandlePts, S1_DEFAULTS.largeCandlePts, 20, 200),
-    maxTradesPerDay: Math.round(num(input.maxTradesPerDay, S1_DEFAULTS.maxTradesPerDay, 1, 3)),
+    targetPts: num(input.targetPts, S1_DEFAULTS.targetPts, 0, 200),
+    minSlPts: num(input.minSlPts, S1_DEFAULTS.minSlPts, 1, 200),
+    largeCandlePts: num(input.largeCandlePts, S1_DEFAULTS.largeCandlePts, 10, 300),
+    maxTradesPerDay: Math.round(num(input.maxTradesPerDay, S1_DEFAULTS.maxTradesPerDay, 1, 10)),
     minBodyRatio: num(input.minBodyRatio, S1_DEFAULTS.minBodyRatio, 0.2, 0.9),
     roundTripChargesPerTradeInr,
   };
@@ -216,7 +216,7 @@ function runStrategy1Day({ date, allSpot15m = [], ce15m = [], pe15m = [], config
       const stopPaise = Math.round(pos.stopSpotRs * 100);
       const spotSlHit = pos.side === 'CE' ? bar.low <= stopPaise : bar.high >= stopPaise;
       const optTargetPaise = pos.entryOptPaise + Math.round(cfg.targetPts * 100);
-      const targetHit = optBar && optBar.high >= optTargetPaise;
+      const targetHit = cfg.targetPts > 0 && optBar && optBar.high >= optTargetPaise;
 
       let exitReason = null;
       let exitOptPaise = optBar ? optBar.close : pos.lastOptClosePaise;

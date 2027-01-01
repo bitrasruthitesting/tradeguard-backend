@@ -609,7 +609,7 @@ test('runStrategyLab executes all 10 strategies side-by-side and ranks leaderboa
     config: { lots: 1, stopLossPts: 7, breakevenPts: 8, targetPts: 0, maxTradesPerDay: 4 },
   });
   assert.equal(res.leaderboard.length, LAB_STRATEGIES.length);
-  assert.equal(res.leaderboard.length, 10);
+  assert.equal(res.leaderboard.length, 20);
   assert.ok(res.leaderboard[0].rank === 1 && res.winner);
   for (let i = 1; i < res.leaderboard.length; i += 1) {
     assert.ok(res.leaderboard[i - 1].summary.totalNetPnlInr >= res.leaderboard[i].summary.totalNetPnlInr);
