@@ -87,7 +87,7 @@ function requireWritesEnabled() {
 }
 function validateOrder(input) {
   const order = input || {};
-  if (!['NSE', 'NFO', 'BSE', 'BFO'].includes(order.exchange_segment)) throw new Error('Invalid SAHI exchange_segment.');
+  if (!['NSE', 'NFO', 'BSE', 'BFO', 'MCX'].includes(order.exchange_segment)) throw new Error('Invalid SAHI exchange_segment.');
   if (typeof order.symbol !== 'string' || !order.symbol.trim()) throw new Error('Exact scrip-master symbol is required.');
   if (!['B', 'S'].includes(order.txn_type)) throw new Error('txn_type must be B or S.');
   if (!Number.isSafeInteger(order.qty) || order.qty <= 0) throw new Error('qty must be positive whole units.');

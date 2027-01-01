@@ -245,11 +245,12 @@ test('re-entry defers when LTP already crossed trigger and fixed sendEntry enfor
   assert.equal(broker.mock.callCount(),0);
 });
 
-test('sellStopLimitPrice floors penny triggers and trail accepts higher broker confirmation',async t=>{
+test('sellStopLimitPrice uses ₹2 default gap, floors penny triggers and trail accepts higher broker confirmation',async t=>{
   const {sellStopLimitPrice}=require('../src/liveOrderPricing');
-  assert.equal(sellStopLimitPrice({price:0.45},0.05),0.4);
+  assert.equal(sellStopLimitPrice({price:100},0.05),98);
+  assert.equal(sellStopLimitPrice({price:100},0.05,0.5),99.5);
+  assert.equal(sellStopLimitPrice({price:1.5},0.05),1.45);
   assert.equal(sellStopLimitPrice({price:0.05},0.05),0.05);
-  assert.equal(sellStopLimitPrice({price:100},0.05),99.5);
   t.mock.method(store,'saveLivePlan',async()=>{});
   t.mock.method(orders,'modifyOrder',async()=>{});
   t.mock.method(orders,'orders',async()=>({orders:[{order_id:'stop',status:'Open',trigger_price:10510}]}));
@@ -380,4 +381,51 @@ test('broker-flat live re-entry bypasses phantom replay trade and pre-arms T5 im
   assert.match(snap.nextMove,/pre-arming PE at T5 ₹326\.00/);
   // Past 3:15 pm cutoff must block live re-entry.
   assert.equal(liveReentrySignal(plan,plan.contract,quotes,{CE:[],PE:[]},Date.parse('2026-12-30T15:15:00+05:30')),null);
+});
+
+test('fixed-strike freeze limit, broker product matching, LTP pre-stop check and immediate IOC re-protect',async t=>{
+  const {submitEntry,protectFilled,closePosition,orderProduct}=require('../src/liveExecution');
+  const data=require('../src/sahiMarketData');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  // Freeze quantity & lot-size multiple guard on fixed-strike submitEntry.
+  const placed=[];
+  t.mock.method(orders,'placeOrder',async body=>{placed.push(body);return {order_id:String(100+placed.length)};});
+  const frozenPlan={enabled:true,market:'NIFTY',date:'2027-01-01',dynamicExpiry:null,
+    contract:{CE:{id:1,symbol:'NIFTYCE',freezeQuantity:1300,lotSize:65},PE:{id:2,symbol:'NIFTYPE',freezeQuantity:1300,lotSize:65}},
+    config:{tickSizePaise:5,highPaise:18293,lotSize:65}};
+  const bigSig={timestamp:1,type:'SIGNAL',entrySide:'CE',breakSide:'PE',isReentry:false,quantity:1365,triggerPaise:18300,stopPaise:16000};
+  assert.equal(await submitEntry(frozenPlan,bigSig,{data:{1:{last_trade_price:18000}}}),false);
+  assert.equal(placed.length,0);
+  assert.equal(orderProduct({product:'M'}),'M');
+  assert.equal(orderProduct({product:'INVALID'}),'I');
+  // protectFilled detects live LTP already <= stop.trigger and sends IOC exit with matched product 'M'.
+  t.mock.method(data,'quotes',async()=>({data:{1:{last_trade_price:12000,best_buys:[{price:11950}]}}}));
+  const pPlan={market:'NIFTY',state:'ENTRY_ORDER_PENDING',entryOrderSymbol:'NIFTYCE',entrySide:'CE',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,highPaise:18293,lowPaise:12542,
+      targetsPaise:[21100,24000,26900,29700,32600,36000,39000]},
+    entryHistory:{CE:[],PE:[]}};
+  await protectFilled(pPlan,{filled_qty:65,average_price:15000},{},{symbol:'NIFTYCE',qty:65,net_avg_price:15000,product:'M'});
+  assert.equal(pPlan.state,'EXIT_PENDING');
+  assert.equal(placed[0].validity,'IOC');
+  assert.equal(placed[0].product,'M');
+  // closePosition immediately verifies unfilled IOC and re-protects remaining qty with product 'M'.
+  placed.length=0;
+  let snapCalls=0;
+  t.mock.method(orders,'cancelOrder',async()=>{});
+  t.mock.method(orders,'orders',async()=>({orders:snapCalls++===0
+    ?[{order_id:'stop1',symbol:'NIFTYCE',status:'CANCELLED',qty:65,filled_qty:0}]
+    :[{order_id:'101',symbol:'NIFTYCE',status:'EXPIRED',qty:65,filled_qty:0}]}));
+  t.mock.method(orders,'positions',async()=>({positions:[{symbol:'NIFTYCE',net_qty:65,product:'M'}]}));
+  const cPlan={market:'NIFTY',state:'POSITION_PROTECTED',entryOrderSymbol:'NIFTYCE',entrySide:'CE',
+    stopOrderId:'stop1',activeStopPaise:12500,filledQty:65,positionProduct:'M',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},config:{tickSizePaise:5}};
+  await closePosition(cPlan,{qty:65},{last_trade_price:12600,best_buys:[{price:12550}]},'OPPOSITE_LEG_RECOVERY');
+  assert.equal(placed.length,2);
+  assert.equal(placed[0].validity,'IOC');
+  assert.equal(placed[0].product,'M');
+  assert.equal(placed[1].order_type,'SL-LMT');
+  assert.equal(placed[1].product,'M');
+  assert.equal(placed[1].qty,65);
+  assert.equal(cPlan.state,'POSITION_PROTECTED');
 });

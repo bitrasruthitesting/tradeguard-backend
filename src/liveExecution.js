@@ -82,6 +82,11 @@ function quoteLtpPaise(quote) {
   );
 }
 
+function orderProduct(position, fallback = process.env.SAHI_ORDER_PRODUCT || "I") {
+  const candidate = String(position?.product || fallback || "I").toUpperCase();
+  return ["C", "I", "M", "F"].includes(candidate) ? candidate : "I";
+}
+
 function stopPrices(stopPaise, tickPaise) {
   const trigger = Number(
     (
@@ -409,6 +414,21 @@ async function submitEntry(plan, signal, quotes) {
         Math.ceil((ltp + continuationOffsetPaise) / tickPaise) * tickPaise;
       adjustedForLiveMove = true;
     }
+  }
+  const freezeQty = Number(instrument.freezeQuantity || 0);
+  const orderQty = Number(signal.quantity);
+  if (freezeQty > 0 && orderQty > freezeQty) {
+    const message = `Entry quantity (${orderQty}) exceeds ${instrument.symbol} freeze limit (${freezeQty}). No oversized order sent; reduce lots to fit freeze quantity.`;
+    recordCheck(plan, "Entry paused", message);
+    await persist(plan, { state: "EXECUTION_ERROR", message });
+    return false;
+  }
+  const lotSize = Number(instrument.lotSize || plan.config?.lotSize || 0);
+  if (lotSize > 0 && orderQty % lotSize !== 0) {
+    const message = `Entry quantity (${orderQty}) is not a multiple of lot size (${lotSize}). No order sent.`;
+    recordCheck(plan, "Entry paused", message);
+    await persist(plan, { state: "EXECUTION_ERROR", message });
+    return false;
   }
   if (signal.isReentry && ltp >= triggerPaise) {
     const message = `Re-entry rung already crossed (LTP ₹${paiseToRupees(ltp).toFixed(2)} >= trigger ₹${paiseToRupees(triggerPaise).toFixed(2)}). Skipping below-market SL-LMT and waiting for the next configured rung or retest.`;
@@ -764,6 +784,7 @@ async function protectFilled(
     return false;
   }
   const filledQty = brokerQty;
+  const product = orderProduct(confirmedPosition, plan.positionProduct);
   const avgPaise = Number(
     confirmedPosition.net_avg_price ??
       confirmedPosition.average_price ??
@@ -802,10 +823,55 @@ async function protectFilled(
     existingBracket.stop?.order_id == null
       ? null
       : String(existingBracket.stop.order_id);
+  // Check live LTP before sending an SL-LMT stop; if market already snapped
+  // below stop.trigger right after fill, exit immediately via IOC limit instead
+  // of sending a doomed SL-LMT trigger above LTP.
+  if (!existingStopId && plan.contract?.[plan.entrySide]?.id) {
+    try {
+      const liveQuotes = await marketData.quotes([plan.contract[plan.entrySide].id]);
+      const liveQuote = quoteFor(liveQuotes, plan.contract[plan.entrySide].id);
+      const liveLtp = quoteLtpPaise(liveQuote);
+      if (Number.isSafeInteger(liveLtp) && liveLtp > 0 && liveLtp <= stop.trigger) {
+        const limit = rupeesToPaise(sellExitLimitPrice(liveQuote, Number(plan.config.tickSizePaise) / 100));
+        const exitRes = await sahiOrders.placeOrder({
+          exchange_segment: plan.market === "NIFTY" ? "NFO" : "MCX",
+          symbol: plan.entryOrderSymbol,
+          txn_type: "S",
+          qty: filledQty,
+          order_type: "LMT",
+          product,
+          validity: "IOC",
+          price: limit,
+        });
+        const exitIds = Array.isArray(exitRes?.order_ids)
+          ? exitRes.order_ids.map(String)
+          : exitRes?.order_id
+            ? [String(exitRes.order_id)]
+            : [];
+        if (exitIds.length !== 1) throw new Error("Protective IOC exit did not return a single order ID.");
+        await persist(plan, {
+          state: "EXIT_PENDING",
+          exitOrderId: exitIds[0],
+          exitReason: "STOP_BREACHED_AT_FILL",
+          filledQty,
+          fillPricePaise: avgPaise,
+          positionProduct: product,
+          activeStopPaise: stop.trigger,
+          entryOrderId: null,
+          message: `Live LTP (₹${paiseToRupees(liveLtp).toFixed(2)}) was already at/below protective stop (₹${paiseToRupees(stop.trigger).toFixed(2)}) after fill; submitted immediate IOC limit exit ${exitIds[0]} at ₹${paiseToRupees(limit).toFixed(2)}.`,
+        });
+        return true;
+      }
+    } catch (quoteErr) {
+      if (plan.state === "EXIT_PENDING") return true;
+      console.warn(`Live LTP pre-stop check skipped: ${quoteErr.message}`);
+    }
+  }
   await persist(plan, {
     state: "PROTECTION_SUBMISSION_PENDING",
     filledQty,
     fillPricePaise: avgPaise,
+    positionProduct: product,
     activeStopPaise: stop.trigger,
     message: existingStopId
       ? "Broker position found; reconciling its existing protective stop against the live fill and strategy structure."
@@ -837,7 +903,7 @@ async function protectFilled(
       txn_type: "S",
       qty: filledQty,
       order_type: "SL-LMT",
-      product: String(process.env.SAHI_ORDER_PRODUCT || "I").toUpperCase(),
+      product,
       validity: "DAY",
       price: stop.limit,
       trigger_price: stop.trigger,
@@ -949,7 +1015,7 @@ async function protectFilled(
         txn_type: "S",
         qty: filledQty,
         order_type: "LMT",
-        product: String(process.env.SAHI_ORDER_PRODUCT || "I").toUpperCase(),
+        product,
         validity: "DAY",
         price: targetLimitPaise(finalTargetPaise, plan.config.tickSizePaise),
       });
@@ -996,6 +1062,7 @@ async function protectFilled(
     targetOrderId,
     filledQty,
     fillPricePaise: avgPaise,
+    positionProduct: product,
     activeStopPaise: stop.trigger,
     effectiveTargetsPaise,
     targetHits: 0,
@@ -1342,6 +1409,7 @@ async function closePosition(plan, position, quote, reason, snapshot) {
       "Exit condition is true, but SAHI returned no usable bid/last price. Protective stop remains active.",
     );
   const limit = rupeesToPaise(sellExitLimitPrice(quote, tick / 100));
+  const product = orderProduct(freshPosition, plan.positionProduct);
   for (const siblingId of [plan.targetOrderId, plan.stopOrderId].filter(
     Boolean,
   )) {
@@ -1353,6 +1421,7 @@ async function closePosition(plan, position, quote, reason, snapshot) {
   await persist(plan, {
     state: "EXIT_SUBMISSION_PENDING",
     exitReason: reason,
+    positionProduct: product,
     message: `${reason}; preparing an immediate SAHI exit. No duplicate exit will be sent if the response is uncertain.`,
   });
   const response = await sahiOrders.placeOrder({
@@ -1361,7 +1430,7 @@ async function closePosition(plan, position, quote, reason, snapshot) {
     txn_type: "S",
     qty,
     order_type: "LMT",
-    product: String(process.env.SAHI_ORDER_PRODUCT || "I").toUpperCase(),
+    product,
     validity: "IOC",
     price: limit,
   });
@@ -1374,12 +1443,78 @@ async function closePosition(plan, position, quote, reason, snapshot) {
     throw new Error(
       "Exit order was not confirmed by SAHI. Reconcile the broker book and open position immediately.",
     );
+  const exitOrderId = ids[0];
   await persist(plan, {
     state: "EXIT_PENDING",
-    exitOrderId: ids[0],
+    exitOrderId,
     exitReason: reason,
+    positionProduct: product,
+    stopOrderId: null,
+    targetOrderId: null,
     message: `${reason}; SAHI IOC limit exit submitted at ₹${paiseToRupees(limit).toFixed(2)} after cancelling the stop and target siblings.`,
   });
+  // Immediately verify IOC outcome instead of leaving a 15-second naked window.
+  try {
+    const post = await getBrokerSnapshot();
+    const postPos = positionFor(post.positions, plan.entryOrderSymbol);
+    const remainingQty = Math.abs(Number(postPos?.qty || 0));
+    const exitRow = post.orders.find((row) => String(row.order_id) === exitOrderId);
+    if (remainingQty === 0) {
+      await persist(plan, {
+        state: "POSITION_CLOSED",
+        lastClosedAtSlot: Math.floor(Date.now() / 300000) * 300000,
+        fastReentryContext: null,
+        stopOrderId: null,
+        targetOrderId: null,
+        exitOrderId: null,
+        entryOrderSymbol: null,
+        entrySide: null,
+        breakSide: null,
+        filledQty: null,
+        fillPricePaise: null,
+        positionProduct: null,
+        activeStopPaise: null,
+        effectiveTargetsPaise: null,
+        highWatermarkPaise: null,
+        targetHits: 0,
+        nextTargetPaise: null,
+        pendingStopPaise: null,
+        entryIsReentry: false,
+        syncedFromBroker: false,
+        message: `${reason}; IOC limit exit ${exitOrderId} closed the position cleanly.`,
+      });
+    } else if (exitRow && !isActive(exitRow)) {
+      const stop = stopPrices(plan.activeStopPaise, tick);
+      const rep = await sahiOrders.placeOrder({
+        exchange_segment: plan.market === "NIFTY" ? "NFO" : "MCX",
+        symbol: plan.entryOrderSymbol,
+        txn_type: "S",
+        qty: remainingQty,
+        order_type: "SL-LMT",
+        product,
+        validity: "DAY",
+        price: stop.limit,
+        trigger_price: stop.trigger,
+      });
+      const repIds = Array.isArray(rep?.order_ids)
+        ? rep.order_ids.map(String)
+        : rep?.order_id
+          ? [String(rep.order_id)]
+          : [];
+      if (repIds.length === 1) {
+        await persist(plan, {
+          state: "POSITION_PROTECTED",
+          stopOrderId: repIds[0],
+          exitOrderId: null,
+          filledQty: remainingQty,
+          activeStopPaise: stop.trigger,
+          message: `IOC exit ${exitOrderId} left ${remainingQty} unit(s) open; immediately re-protected with SL-LMT ${repIds[0]} at ₹${paiseToRupees(stop.trigger).toFixed(2)}.`,
+        });
+      }
+    }
+  } catch (verifyErr) {
+    console.error(`${plan.market} immediate IOC verification error: ${verifyErr.message}`);
+  }
 }
 
 function effectiveTargetsFor(
@@ -2497,7 +2632,7 @@ async function pollPlan(plan, check) {
         txn_type: "S",
         qty: Math.abs(currentPosition.qty),
         order_type: "SL-LMT",
-        product: String(process.env.SAHI_ORDER_PRODUCT || "I").toUpperCase(),
+        product: orderProduct(currentPosition, plan.positionProduct),
         validity: "DAY",
         price: stop.limit,
         trigger_price: stop.trigger,
@@ -3576,4 +3711,7 @@ if (process.env.NODE_TEST_CONTEXT)
     buildLiveTracking,
     pauseForMarketExits,
     liveReentrySignal,
+    closePosition,
+    protectFilled,
+    orderProduct,
   });
