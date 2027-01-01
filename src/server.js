@@ -155,6 +155,28 @@ app.get('/api/reports/:id', appAuth.requireOwnerSession, async (req, res) => {
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 
+app.delete('/api/reports/:id', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const result = await mongoStore.deleteBacktestReportById(req.params.id);
+    if (!result.persisted) return res.status(503).json({ error: 'MongoDB persistence is unavailable.' });
+    if (!result.deletedCount) return res.status(404).json({ error: 'Saved report not found.' });
+    res.json({ ok: true, deletedCount: result.deletedCount });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.post('/api/reports/bulk-delete', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter(Boolean) : null;
+    const kind = req.body?.kind ? String(req.body.kind) : null;
+    if ((!ids || !ids.length) && !kind) {
+      return res.status(400).json({ error: 'Supply report ids or a report kind to delete.' });
+    }
+    const result = await mongoStore.deleteBacktestReports({ ids, kind });
+    if (!result.persisted) return res.status(503).json({ error: 'MongoDB persistence is unavailable.' });
+    res.json({ ok: true, deletedCount: result.deletedCount });
+  } catch (error) { res.status(400).json({ error: error.message }); }
+});
+
 app.post('/api/paper/nifty-v2', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const payload = req.body || {};

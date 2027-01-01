@@ -238,6 +238,27 @@ async function getBacktestReportById(id) {
   return c.findOne({ id: String(id) }, { projection: { _id: 0 } });
 }
 
+async function deleteBacktestReportById(id) {
+  const c = collection('backtest_reports');
+  if (!c) return { deletedCount: 0, persisted: false };
+  const res = await c.deleteOne({ id: String(id) });
+  return { deletedCount: Number(res.deletedCount || 0), persisted: true };
+}
+
+async function deleteBacktestReports({ ids = null, kind = null } = {}) {
+  const c = collection('backtest_reports');
+  if (!c) return { deletedCount: 0, persisted: false };
+  let query = null;
+  if (Array.isArray(ids) && ids.length) {
+    query = { id: { $in: ids.map(String).slice(0, 500) } };
+  } else if (kind) {
+    query = { kind: String(kind) };
+  }
+  if (!query) throw new Error('Supply report ids or a report kind to delete.');
+  const res = await c.deleteMany(query);
+  return { deletedCount: Number(res.deletedCount || 0), persisted: true };
+}
+
 function getRiskDefaultsSync() {
   return { ...cachedRiskDefaults };
 }
@@ -271,6 +292,7 @@ module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput,
   savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, saveLivePlan, getLivePlan, activeLivePlans, disableLivePlans,
   hashReportParams, findBacktestReport, saveBacktestReport, listBacktestReports, getBacktestReportById,
+  deleteBacktestReportById, deleteBacktestReports,
   DEFAULT_RISK_DEFAULTS, sanitizeRiskDefaults, getRiskDefaultsSync, getRiskDefaults, saveRiskDefaults,
   close
 };
