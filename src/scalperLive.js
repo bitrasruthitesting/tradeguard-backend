@@ -18,7 +18,7 @@ const {
 const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 
 const POLL_MS = Math.max(3000, Number(process.env.SCALPER_POLL_MS || 4000));
-const CANDLE_REFRESH_MS = 20_000;
+const CANDLE_REFRESH_MS = 10_000;
 
 let active = null; // current live scalper state object
 let timer = null;

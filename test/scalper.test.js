@@ -194,3 +194,24 @@ test('rankStrikesForScalp picks sweet-spot delta Greeks and skips V1-armed strik
   assert.deepEqual(withV1.skippedV1, [25200]);
   assert.equal(withV1.selected.hasGreeks, true);
 });
+
+test('weighted 70/100 score catches strong afternoon breakout below lagged session VWAP', () => {
+  const cfg = normalizeConfig({ breakoutLookback: 3, minVolRatio: 1.25, minEntryScore: 70 });
+  const baseTs = ist('14:10');
+  // Earlier huge morning volume high at ₹200 drags session VWAP well above ₹131
+  const bars = [
+    { timestamp: baseTs, open: 19500, high: 20000, low: 19400, close: 19800, volume: 100000 },
+    ...Array.from({ length: 30 }, (_, i) => ({
+      timestamp: baseTs + (i + 1) * 60000,
+      open: 12100, high: 12400, low: 11900, close: 12200, volume: 1000,
+    })),
+    // Exact 14:25 candle: open 122.50 -> close 131.50 (+9 pts), tiny upper wick, strong volume
+    { timestamp: baseTs + 31 * 60000, open: 12250, high: 13200, low: 12200, close: 13150, volume: 2100 },
+  ];
+  const peBars = bars.map((b) => ({ ...b, open: 11000, high: 11100, low: 10500, close: 10600, volume: 900 }));
+  const hit = evaluateScalpEntry(bars, peBars, cfg, { now: baseTs + 31 * 60000, ceSpreadPaise: 30 });
+  assert.equal(hit.side, 'CE');
+  assert.ok(hit.score >= 70, `Expected score >= 70, got ${hit.score}`);
+  assert.equal(hit.ce.checks.aboveVwap, false);
+  assert.equal(hit.ce.checks.aboveEma20, true);
+});

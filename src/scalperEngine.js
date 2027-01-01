@@ -42,6 +42,7 @@ const DEFAULT_CONFIG = Object.freeze({
   spikeExhaustDropPts: 3,
   useParentIndex: true,
   parentFlipPts: 15,
+  minEntryScore: 70,
 });
 
 function normalizeConfig(input = {}) {
@@ -99,6 +100,7 @@ function normalizeConfig(input = {}) {
     spikeExhaustDropPts: num(input.spikeExhaustDropPts, DEFAULT_CONFIG.spikeExhaustDropPts, 1, 30),
     useParentIndex: input.useParentIndex !== false,
     parentFlipPts: num(input.parentFlipPts, DEFAULT_CONFIG.parentFlipPts, 5, 100),
+    minEntryScore: Math.round(num(input.minEntryScore, DEFAULT_CONFIG.minEntryScore, 40, 100)),
   };
 }
 
@@ -201,56 +203,73 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   const upperWickRatio = range > 0 ? upperWick / range : 1;
 
   const vwap = sessionVwap(bars);
+  const ema20 = computeEma(bars.slice(-40).map((b) => b.close), 20);
   const ind = computeIndicators(bars);
   const bearDiv = hasBearishDivergence(bars);
 
   const recentVols = bars.slice(-6, -1).map((b) => b.volume).filter((v) => Number.isFinite(v) && v > 0);
   const avgVol = recentVols.length >= 3 ? recentVols.reduce((s, v) => s + v, 0) / recentVols.length : 0;
   const volRatio = avgVol > 0 ? bar.volume / avgVol : null;
-  const volOk = volRatio === null ? true : volRatio >= cfg.minVolRatio;
+  const volStrong = volRatio === null ? true : volRatio >= cfg.minVolRatio;
+  const volOk = volRatio === null ? true : volRatio >= 1.0;
 
   const microBreakout = bar.close > priorHigh;
   const vwapReclaim = vwap !== null && prev.close <= vwap && bar.close > vwap;
-  const aboveVwap = vwap === null ? true : bar.close >= vwap;
-  const candleOk = body > 0 && bodyRatio >= cfg.minBodyRatio && upperWickRatio <= cfg.maxUpperWickRatio;
-  const rsiOk = ind.rsi === null ? true : ind.rsi >= cfg.rsiMin && ind.rsi <= cfg.rsiMax && !bearDiv;
+  const emaReclaim = ema20 !== null && prev.close <= ema20 && bar.close > ema20;
+  const aboveVwap = vwap !== null && bar.close >= vwap;
+  const aboveEma20 = ema20 !== null && bar.close >= ema20;
+  const trendAbove = vwap === null && ema20 === null ? true : aboveVwap || aboveEma20;
+  const candleStrong = body > 0 && bodyRatio >= cfg.minBodyRatio && upperWickRatio <= cfg.maxUpperWickRatio;
+  const candleOk = body > 0 && bodyRatio >= Math.max(0.35, cfg.minBodyRatio - 0.1) && upperWickRatio <= Math.min(0.45, cfg.maxUpperWickRatio + 0.1);
+  const rsiOk = ind.rsi === null ? true : ind.rsi >= Math.min(cfg.rsiMin, 50) && ind.rsi <= cfg.rsiMax && !bearDiv;
   const diOk = ind.plus === null || ind.minus === null ? true : ind.plus > ind.minus;
   const spreadOk = spreadPaise === null ? true : spreadPaise <= Math.round(cfg.maxSpreadPts * 100);
 
+  // Weighted 100-pt scalper score (avoids missing textbook afternoon breakouts
+  // solely because full-day session VWAP or lagging DI+ hasn't flipped yet).
   let score = 0;
-  if (microBreakout) score += 30;
-  else if (vwapReclaim) score += 25;
-  if (aboveVwap) score += 10;
-  if (candleOk) score += 20;
-  if (volOk) score += volRatio !== null && volRatio >= cfg.minVolRatio * 1.2 ? 20 : 15;
+  if (microBreakout) score += 35;
+  else if (vwapReclaim || emaReclaim) score += 28;
+  if (candleStrong) score += 20;
+  else if (candleOk) score += 10;
+  if (volStrong) score += 15;
+  else if (volOk) score += 8;
+  if (trendAbove) score += 10;
   if (rsiOk) score += 10;
   if (diOk) score += 10;
 
+  const threshold = Number(cfg.minEntryScore || 70);
+  const hasTrigger = microBreakout || vwapReclaim || emaReclaim;
   const qualified =
-    (microBreakout || vwapReclaim) &&
-    aboveVwap &&
+    hasTrigger &&
+    body > 0 &&
     candleOk &&
-    volOk &&
-    rsiOk &&
-    diOk &&
-    spreadOk;
+    spreadOk &&
+    !bearDiv &&
+    score >= threshold;
 
   const reasons = [];
-  if (!(microBreakout || vwapReclaim)) reasons.push(`No break > ₹${(priorHigh / 100).toFixed(2)}`);
-  if (!aboveVwap) reasons.push('Below VWAP');
-  if (!candleOk) reasons.push(body <= 0 ? 'Red bar' : `Weak body/wick`);
-  if (!volOk) reasons.push(`Vol ${volRatio?.toFixed(2)}x < ${cfg.minVolRatio}x`);
+  if (!hasTrigger) reasons.push(`No break > ₹${(priorHigh / 100).toFixed(2)}`);
+  if (body <= 0) reasons.push('Red bar');
+  else if (!candleOk) reasons.push(`Weak body/wick`);
+  if (!trendAbove) reasons.push('Below VWAP & EMA20');
+  if (volRatio !== null && !volStrong) reasons.push(`Vol ${volRatio.toFixed(2)}x`);
   if (!rsiOk) reasons.push(bearDiv ? 'RSI bear div' : `RSI ${ind.rsi?.toFixed(0)}`);
   if (!diOk) reasons.push('DI- ≥ DI+');
   if (!spreadOk) reasons.push(`Spread ₹${(spreadPaise / 100).toFixed(2)} > ₹${cfg.maxSpreadPts.toFixed(2)}`);
+  if (hasTrigger && body > 0 && candleOk && spreadOk && !bearDiv && score < threshold) {
+    reasons.unshift(`Score ${score}/${threshold}`);
+  }
 
   return {
     qualified,
     score,
-    triggerType: microBreakout ? 'MICRO_BREAKOUT' : vwapReclaim ? 'VWAP_RECLAIM' : 'NONE',
+    threshold,
+    triggerType: microBreakout ? 'MICRO_BREAKOUT' : vwapReclaim ? 'VWAP_RECLAIM' : emaReclaim ? 'EMA20_RECLAIM' : 'NONE',
     barClosePaise: bar.close,
     priorHighPaise: priorHigh,
     vwapPaise: vwap ? Math.round(vwap) : null,
+    ema20Paise: ema20 ? Math.round(ema20) : null,
     rsi: ind.rsi != null ? Number(ind.rsi.toFixed(1)) : null,
     plusDi: ind.plus != null ? Number(ind.plus.toFixed(1)) : null,
     minusDi: ind.minus != null ? Number(ind.minus.toFixed(1)) : null,
@@ -259,8 +278,8 @@ function scoreSide(bars, cfg, spreadPaise = null) {
     bodyRatio: Number(bodyRatio.toFixed(2)),
     upperWickRatio: Number(upperWickRatio.toFixed(2)),
     spreadPaise,
-    reason: qualified ? `${microBreakout ? 'Micro-breakout' : 'VWAP reclaim'} (score ${score})` : reasons.join(' · '),
-    checks: { microBreakout, vwapReclaim, aboveVwap, candleOk, volOk, rsiOk, diOk, spreadOk },
+    reason: qualified ? `${microBreakout ? 'Micro-breakout' : vwapReclaim ? 'VWAP reclaim' : 'EMA20 reclaim'} (score ${score}/${threshold})` : reasons.join(' · '),
+    checks: { microBreakout, vwapReclaim, emaReclaim, aboveVwap, aboveEma20, candleOk, volOk, rsiOk, diOk, spreadOk },
   };
 }
 
