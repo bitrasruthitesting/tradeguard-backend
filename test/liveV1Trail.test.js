@@ -551,3 +551,84 @@ test('trailing falls back to cancel-and-replace when SAHI reports order is not i
   assert.equal(plan.activeStopPaise,16550);
   assert.equal(plan.state,'POSITION_PROTECTED');
 });
+
+test('evaluatePendingEntryTrailDown lowers pending T1 order on near-High dip and resets below High',()=>{
+  const {evaluatePendingEntryTrailDown}=require('../src/liveExecution');
+  const now=Date.parse('2027-01-01T11:35:00+05:30');
+  const base={
+    entryHigh:15900,
+    entryLow:10690,
+    pendingTriggerPaise:18500,
+    targetsPaise:[18500,21100,23700,26300,28900,30000,33000],
+    tickSizePaise:5,
+    breakLtp:7500,
+    breakLow:10690,
+    minimumBreakPaise:1000,
+    now,
+    lastEntryTrailDownAt:0,
+  };
+  // Exact chart scenario: dipped to ₹161 (inside ₹159–₹162.90 zone) -> lowers ₹185 -> ₹164
+  const nearHigh=evaluatePendingEntryTrailDown({...base,entryLtp:16100});
+  assert.equal(nearHigh.action,'TRAIL_NEAR_HIGH');
+  assert.equal(nearHigh.triggerPaise,16400);
+  assert.equal(nearHigh.improvementPaise,2100);
+  // Clean break below High resets immediately even during cooldown
+  const belowHigh=evaluatePendingEntryTrailDown({...base,entryLtp:15700,lastEntryTrailDownAt:now-1000});
+  assert.equal(belowHigh.action,'RESET_BELOW_HIGH');
+  assert.equal(belowHigh.triggerPaise,15900);
+  // Cooldown blocks near-High trail-down
+  const cooled=evaluatePendingEntryTrailDown({...base,entryLtp:16100,lastEntryTrailDownAt:now-5000});
+  assert.equal(cooled.action,'HOLD');
+  assert.equal(cooled.reason,'cooldown');
+  // Opposite leg not firmly broken blocks trail-down
+  const notBroken=evaluatePendingEntryTrailDown({...base,entryLtp:16100,breakLtp:9900});
+  assert.equal(notBroken.action,'HOLD');
+  assert.equal(notBroken.reason,'opposite_leg_not_broken');
+  // Never moves UP (already lower than candidate)
+  const noRaise=evaluatePendingEntryTrailDown({...base,entryLtp:16100,pendingTriggerPaise:16300});
+  assert.equal(noRaise.action,'HOLD');
+  // Above near-High zone without mid-range enabled stays parked at T1
+  const midOff=evaluatePendingEntryTrailDown({...base,entryLtp:17500,midRangeEnabled:false});
+  assert.equal(midOff.action,'HOLD');
+});
+
+test('modifyPendingEntrySafe lowers pending SL-LMT in-place and retries without order_type',async t=>{
+  const {modifyPendingEntrySafe}=require('../src/liveExecution');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  const modPayloads=[];
+  let attempt=0;
+  t.mock.method(orders,'modifyOrder',async(id,body)=>{
+    modPayloads.push({id,body});
+    if(++attempt===1) throw new Error('order is not in a modifiable state');
+    return {order_id:id};
+  });
+  t.mock.method(orders,'orders',async()=>({
+    orders:[{order_id:'entry-1',symbol:'NIFTYCE',order_type:'SL-LMT',status:'Open',qty:195,filled_qty:0,trigger_price:18500}],
+  }));
+  const plan={
+    enabled:true,state:'ENTRY_ORDER_PENDING',market:'NIFTY',
+    entrySide:'CE',breakSide:'PE',entryOrderId:'entry-1',entryOrderSymbol:'NIFTYCE',
+    triggerPaise:18500,limitPaise:18550,stopPaise:10690,
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:3,lotSize:65,tickSizePaise:5,highPaise:15900,lowPaise:10690,
+      targetsPaise:[18500,21100,23700,26300,28900,30000,33000]},
+    latestStrategyHistory:{CE:[],PE:[]},
+  };
+  const ok=await modifyPendingEntrySafe(
+    plan,
+    {order_id:'entry-1',qty:195,filled_qty:0,status:'Open'},
+    {action:'TRAIL_NEAR_HIGH',triggerPaise:16400},
+    {data:{}},
+    1798783500000,
+  );
+  assert.equal(ok,true);
+  assert.equal(modPayloads.length,2);
+  assert.equal(modPayloads[0].body.order_type,'SL-LMT');
+  assert.equal(modPayloads[0].body.trigger_price,16400);
+  assert.equal(modPayloads[0].body.price,16450);
+  assert.equal(modPayloads[1].body.order_type,undefined);
+  assert.equal(modPayloads[1].body.trigger_price,16400);
+  assert.equal(plan.triggerPaise,16400);
+  assert.equal(plan.limitPaise,16450);
+  assert.equal(plan.lastEntryTrailDownAt,1798783500000);
+});

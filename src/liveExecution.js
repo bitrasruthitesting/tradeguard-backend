@@ -10,6 +10,236 @@ const strategyEngine = require("./strategyEngine");
 const { evaluateMidRange } = require("./midRangeReentry");
 const midRangeEnabled = () =>
   String(process.env.LIVE_MID_RANGE_REENTRY ?? "true").toLowerCase() !== "false";
+const pendingEntryTrailEnabled = () =>
+  String(process.env.LIVE_PENDING_ENTRY_TRAIL_DOWN ?? "true").toLowerCase() !==
+  "false";
+
+function evaluatePendingEntryTrailDown({
+  entryLtp,
+  entryHigh,
+  entryLow,
+  pendingTriggerPaise,
+  targetsPaise = [],
+  tickSizePaise = 5,
+  breakLtp,
+  breakLow,
+  minimumBreakPaise = strategyEngine.DEFAULTS.minimumBreakBelowLowPaise,
+  midRangeEnabled: allowMidRange = false,
+  midRangeArgs = null,
+  now = Date.now(),
+  lastEntryTrailDownAt = 0,
+  minStepPaise = Number(process.env.LIVE_ENTRY_TRAIL_MIN_STEP_PAISE || 300),
+  cooldownMs = Number(process.env.LIVE_ENTRY_TRAIL_COOLDOWN_MS || 15000),
+  nearHighPct = 0.15,
+  retestBufferPaise = 300,
+  midRangeOffsetPaise = 500,
+}) {
+  const ltp = Number(entryLtp || 0);
+  const high = Number(entryHigh || 0);
+  const low = Number(entryLow || 0);
+  const trigger = Number(pendingTriggerPaise || 0);
+  const tick = Math.max(1, Number(tickSizePaise || 5));
+  if (!(trigger > high && ltp > 0 && ltp > low)) {
+    return { action: "HOLD", reason: "out_of_bounds" };
+  }
+  const oppConfirmed =
+    Number(breakLtp || 0) > 0 &&
+    Number(breakLtp) < Number(breakLow || 0) - Number(minimumBreakPaise || 0);
+  // Existing clean break below High resets immediately (no cooldown)
+  if (ltp < high) {
+    return {
+      action: "RESET_BELOW_HIGH",
+      triggerPaise: Math.ceil(high / tick) * tick,
+      oppConfirmed,
+    };
+  }
+  if (!oppConfirmed) {
+    return { action: "HOLD", reason: "opposite_leg_not_broken" };
+  }
+  if (Number(lastEntryTrailDownAt || 0) > 0 && now - Number(lastEntryTrailDownAt) < cooldownMs) {
+    return { action: "HOLD", reason: "cooldown" };
+  }
+  const targetsAboveHigh = (targetsPaise || [])
+    .map(Number)
+    .filter((value) => Number.isFinite(value) && value > high)
+    .sort((a, b) => a - b);
+  const firstTarget = targetsAboveHigh[0] || trigger;
+  const gap = Math.max(0, firstTarget - high);
+  const nearHighBand = Math.max(200, Math.min(500, Math.round(gap * nearHighPct)));
+  const nearHighCeiling = high + nearHighBand;
+
+  // Rule B: Price tested near High (within 15% of High->T1 gap, ₹2–₹5 band)
+  if (ltp <= nearHighCeiling) {
+    const rawTrigger = Math.max(high, ltp + retestBufferPaise);
+    const candidate = Math.ceil(rawTrigger / tick) * tick;
+    if (candidate > ltp && candidate < trigger && trigger - candidate >= minStepPaise) {
+      return {
+        action: "TRAIL_NEAR_HIGH",
+        triggerPaise: candidate,
+        nearHighCeilingPaise: nearHighCeiling,
+        improvementPaise: trigger - candidate,
+      };
+    }
+    return { action: "HOLD", reason: "near_high_step_too_small", nearHighCeilingPaise: nearHighCeiling };
+  }
+
+  // Rule C: Mid-range pullback bounce confirmed by 6-factor score >= threshold
+  if (allowMidRange && midRangeArgs && ltp < trigger) {
+    const midRange = evaluateMidRange(midRangeArgs);
+    if (midRange.qualified && !midRange.exhausted) {
+      const candidate = Math.ceil((ltp + midRangeOffsetPaise) / tick) * tick;
+      const midMinStep = Math.max(minStepPaise, 500);
+      if (candidate > ltp && candidate < trigger && trigger - candidate >= midMinStep) {
+        return {
+          action: "TRAIL_MID_RANGE",
+          triggerPaise: candidate,
+          improvementPaise: trigger - candidate,
+          midRangeScore: midRange,
+        };
+      }
+    }
+    return {
+      action: "HOLD",
+      reason: "mid_range_not_qualified",
+      midRangeScore: midRange,
+    };
+  }
+  return { action: "HOLD", reason: "above_near_high" };
+}
+
+async function modifyPendingEntrySafe(
+  plan,
+  order,
+  decision,
+  quotes,
+  now = Date.now(),
+) {
+  const tickPaise = Number(plan.config.tickSizePaise || 5);
+  const prices = buyTriggerLimitPrices(
+    paiseToRupees(decision.triggerPaise),
+    paiseToRupees(tickPaise),
+  );
+  const newTriggerPaise = rupeesToPaise(prices.triggerPrice);
+  const newLimitPaise = rupeesToPaise(prices.limitPrice);
+  const session = strategyEngine.createSession(plan.config);
+  const stopPaise = strategyEngine.structureStop(
+    session,
+    plan.latestStrategyHistory || { CE: [], PE: [] },
+    plan.entrySide,
+    newTriggerPaise,
+  );
+  if (!(stopPaise > 0 && stopPaise < newTriggerPaise)) {
+    return false;
+  }
+  const oldTriggerPaise = Number(plan.triggerPaise || 0);
+  const reasonLabel =
+    decision.action === "TRAIL_NEAR_HIGH"
+      ? "near-High retest"
+      : `mid-range bounce (score ${decision.midRangeScore?.score}/${decision.midRangeScore?.threshold})`;
+  const body = {
+    price: newLimitPaise,
+    trigger_price: newTriggerPaise,
+  };
+  let modifiedInPlace = false;
+  try {
+    await sahiOrders.modifyOrder(plan.entryOrderId, {
+      order_type: "SL-LMT",
+      ...body,
+    });
+    modifiedInPlace = true;
+  } catch (err) {
+    if (!/not in a modifiable state/i.test(String(err?.message || ""))) {
+      recordCheck(
+        plan,
+        "Entry trail",
+        `Could not lower pending entry ${plan.entryOrderId}: ${err.message}. Existing order kept.`,
+      );
+      return false;
+    }
+    const book = extractOrders(await sahiOrders.orders());
+    const existing = book?.find(
+      (row) => String(row.order_id) === String(plan.entryOrderId),
+    );
+    const filledQty = Number(
+      existing?.filled_qty ?? existing?.filled_quantity ?? existing?.filledQty ?? 0,
+    );
+    if (!existing || !isActive(existing) || filledQty > 0) {
+      const fresh = await getBrokerSnapshot();
+      await trackedEntryStatus(plan, fresh);
+      return false;
+    }
+    try {
+      await sahiOrders.modifyOrder(plan.entryOrderId, body);
+      modifiedInPlace = true;
+    } catch (retryErr) {
+      if (!/not in a modifiable state/i.test(String(retryErr?.message || ""))) {
+        recordCheck(
+          plan,
+          "Entry trail",
+          `Could not lower pending entry ${plan.entryOrderId}: ${retryErr.message}. Existing order kept.`,
+        );
+        return false;
+      }
+      // SAHI refused PUT modification on the resting SL-LMT entry.
+      // Cancel-and-verify first, then immediately submit at the lower trigger.
+      const resetEntrySide = plan.entrySide;
+      const resetBreakSide = plan.breakSide;
+      await cancelAndVerify(plan.entryOrderId);
+      const fresh = await getBrokerSnapshot();
+      await trackedEntryStatus(plan, fresh);
+      if (plan.entryOrderId) return false;
+      const resetSignal = {
+        type:
+          decision.action === "TRAIL_NEAR_HIGH"
+            ? "REENTRY_TRAIL_NEAR_HIGH"
+            : "REENTRY_TRAIL_MID_RANGE",
+        intrabarLiveReentry: true,
+        timestamp: Math.floor(now / 300000) * 300000,
+        entrySide: resetEntrySide,
+        breakSide: resetBreakSide,
+        quantity: Number(order?.qty ?? order?.quantity ?? session.risk.quantity),
+        triggerPaise: newTriggerPaise,
+        stopPaise,
+        isReentry: true,
+        orderReady: true,
+        entryReason: `Lowered pending entry on ${reasonLabel}: ₹${paiseToRupees(oldTriggerPaise).toFixed(2)} → ₹${paiseToRupees(newTriggerPaise).toFixed(2)}`,
+      };
+      await persist(plan, {
+        state: "MONITORING",
+        entryOrderId: null,
+        entryIsReentry: false,
+        lastEntryTrailDownAt: now,
+        ...(decision.midRangeScore
+          ? { lastMidRangeScore: { ...decision.midRangeScore, side: resetEntrySide } }
+          : {}),
+        message: `Lowered pending ${resetEntrySide} entry on ${reasonLabel}: ₹${paiseToRupees(oldTriggerPaise).toFixed(2)} → ₹${paiseToRupees(newTriggerPaise).toFixed(2)}.`,
+      });
+      recordCheck(
+        plan,
+        "Entry trail",
+        `Replaced ${resetEntrySide} entry on ${reasonLabel}: ₹${paiseToRupees(oldTriggerPaise).toFixed(2)} → ₹${paiseToRupees(newTriggerPaise).toFixed(2)}.`,
+      );
+      await sendEntry(plan, resetSignal, quotes);
+      return true;
+    }
+  }
+  if (modifiedInPlace) {
+    const message = `Lowered pending ${plan.entrySide} entry (${plan.entryOrderId}) on ${reasonLabel}: ₹${paiseToRupees(oldTriggerPaise).toFixed(2)} → ₹${paiseToRupees(newTriggerPaise).toFixed(2)} (limit ₹${paiseToRupees(newLimitPaise).toFixed(2)}).`;
+    await persist(plan, {
+      triggerPaise: newTriggerPaise,
+      limitPaise: newLimitPaise,
+      stopPaise,
+      lastEntryTrailDownAt: now,
+      ...(decision.midRangeScore
+        ? { lastMidRangeScore: { ...decision.midRangeScore, side: plan.entrySide } }
+        : {}),
+      message,
+    });
+    recordCheck(plan, "Entry trail", message);
+    return true;
+  }
+  return false;
+}
 const {
   buyTriggerLimitPrices,
   sellStopLimitPrice,
@@ -2512,7 +2742,11 @@ async function pollPlan(plan, check) {
     const partialFill = Number(
       order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0,
     );
-    const resetToHigh =
+    const entryTargetsPaise =
+      plan.config.legs?.[plan.entrySide]?.targetsPaise ||
+      plan.config.targetsPaise ||
+      [];
+    const canEvaluateEntryAdjustment =
       Boolean(order && isActive(order)) &&
       partialFill === 0 &&
       !cancellation &&
@@ -2520,8 +2754,71 @@ async function pollPlan(plan, check) {
       !entryLegAtOrBelowLow &&
       !reentryCutoff &&
       Number(plan.triggerPaise || 0) > entryHigh &&
-      entryLtp > 0 &&
-      entryLtp < entryHigh;
+      entryLtp > 0;
+    const minBreak = Number(strategyEngine.DEFAULTS.minimumBreakBelowLowPaise);
+    const formingEntryBarForTrail =
+      canEvaluateEntryAdjustment && midRangeEnabled() && pendingEntryTrailEnabled()
+        ? liveStreams.formingCandle(
+            plan.contract[plan.entrySide].id,
+            Math.floor(now / 300000) * 300000,
+          )
+        : null;
+    const trailDecision = canEvaluateEntryAdjustment
+      ? evaluatePendingEntryTrailDown({
+          entryLtp,
+          entryHigh,
+          entryLow,
+          pendingTriggerPaise: plan.triggerPaise,
+          targetsPaise: entryTargetsPaise,
+          tickSizePaise: Number(plan.config.tickSizePaise || 5),
+          breakLtp,
+          breakLow,
+          minimumBreakPaise: minBreak,
+          midRangeEnabled: midRangeEnabled() && pendingEntryTrailEnabled(),
+          midRangeArgs:
+            midRangeEnabled() && pendingEntryTrailEnabled()
+              ? {
+                  entryBars: plan.latestStrategyHistory?.[plan.entrySide] || [],
+                  breakBars: plan.latestStrategyHistory?.[plan.breakSide] || [],
+                  entryQuote,
+                  breakQuote,
+                  entryLtp,
+                  breakLtp,
+                  entryHighPaise: entryHigh,
+                  breakLowPaise: breakLow,
+                  minimumBreakPaise: minBreak,
+                  targetsAboveHigh: entryTargetsPaise
+                    .map(Number)
+                    .filter((value) => Number.isFinite(value) && value > entryHigh)
+                    .sort((a, b) => a - b),
+                  formingEntryBar: formingEntryBarForTrail,
+                }
+              : null,
+          now,
+          lastEntryTrailDownAt: plan.lastEntryTrailDownAt || 0,
+        })
+      : { action: "HOLD" };
+    if (trailDecision.midRangeScore) {
+      plan.lastMidRangeScore = {
+        ...trailDecision.midRangeScore,
+        side: plan.entrySide,
+      };
+    }
+    const resetToHigh = trailDecision.action === "RESET_BELOW_HIGH";
+    if (
+      pendingEntryTrailEnabled() &&
+      (trailDecision.action === "TRAIL_NEAR_HIGH" ||
+        trailDecision.action === "TRAIL_MID_RANGE")
+    ) {
+      const lowered = await modifyPendingEntrySafe(
+        plan,
+        order,
+        trailDecision,
+        quotes,
+        now,
+      );
+      if (lowered) return;
+    }
     if (resetToHigh) {
       const resetEntrySide = plan.entrySide;
       const resetBreakSide = plan.breakSide;
@@ -3975,4 +4272,6 @@ if (process.env.NODE_TEST_CONTEXT)
     protectFilled,
     orderProduct,
     isSahiUnplacedOcoLeg,
+    evaluatePendingEntryTrailDown,
+    modifyPendingEntrySafe,
   });
