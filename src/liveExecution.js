@@ -13,6 +13,121 @@ const midRangeEnabled = () =>
 const pendingEntryTrailEnabled = () =>
   String(process.env.LIVE_PENDING_ENTRY_TRAIL_DOWN ?? "true").toLowerCase() !==
   "false";
+const midStepTrailEnabled = () =>
+  String(process.env.LIVE_MID_STEP_TRAIL ?? "true").toLowerCase() !== "false";
+const liveNearTargetWickEnabled = () =>
+  String(process.env.LIVE_NEAR_TARGET_WICK_EXIT ?? "true").toLowerCase() !==
+  "false";
+
+// Progressive mid-step trailing stop between consecutive targets (T1->T2, T2->T3, ...):
+//   - At 50% progress toward T(n+1): lock T(n)
+//   - At 80% progress toward T(n+1): lock 50% of T(n)->T(n+1)
+// Strictly ratchets UP only, floored to exchange tick.
+function midStepTrailStop(stopPaise, highWatermarkPaise, targetsPaise, tickSizePaise) {
+  const stop = Number(stopPaise || 0);
+  const high = Number(highWatermarkPaise || 0);
+  const tick = Math.max(1, Number(tickSizePaise || 5));
+  if (!(high > 0) || !Array.isArray(targetsPaise) || targetsPaise.length < 2) {
+    return stop;
+  }
+  let best = stop;
+  for (let i = 0; i < targetsPaise.length - 1; i += 1) {
+    const prev = Number(targetsPaise[i] || 0);
+    const next = Number(targetsPaise[i + 1] || 0);
+    if (!(prev > 0 && next > prev)) continue;
+    const span = next - prev;
+    const progress = (high - prev) / span;
+    if (progress >= 0.8) {
+      const lock = Math.floor((prev + span * 0.5) / tick) * tick;
+      if (lock > best) best = lock;
+    } else if (progress >= 0.5) {
+      const lock = Math.floor(prev / tick) * tick;
+      if (lock > best) best = lock;
+    }
+  }
+  return best;
+}
+
+// Evaluates a completed 5m candle directly against live position targets
+// (works for synced positions too, independent of replay entry matching).
+// Fires when a long upper rejection wick either sweeps a target and closes
+// back below it, or reaches >= 85% of the span toward the next target.
+function evaluateLiveNearTargetWickRejection({
+  candle,
+  targetsPaise = [],
+  fillPricePaise = 0,
+  now = Date.now(),
+  lastWickBarTs = 0,
+  nearPct = 0.85,
+  maxAgeMs = 10 * 60 * 1000,
+}) {
+  if (!candle) return null;
+  const ts = Number(candle.timestamp ?? candle[0] ?? 0);
+  const open = Number(candle.open ?? candle[1] ?? 0);
+  const high = Number(candle.high ?? candle[2] ?? 0);
+  const low = Number(candle.low ?? candle[3] ?? 0);
+  const close = Number(candle.close ?? candle[4] ?? 0);
+  if (!(ts > 0 && high > low)) return null;
+  const barCloseMs = ts + 300000;
+  // Must be strictly completed, not already processed, and fresh (restart-safe)
+  if (barCloseMs > now) return null;
+  if (Number(lastWickBarTs || 0) > 0 && ts <= Number(lastWickBarTs)) return null;
+  if (now - barCloseMs > maxAgeMs) return null;
+
+  const range = high - low;
+  const body = Math.abs(close - open);
+  const upperWick = high - Math.max(open, close);
+  const hasRejectionWick =
+    upperWick >= range * 0.4 &&
+    upperWick >= Math.max(body * 1.5, 1) &&
+    close <= low + range * 0.6;
+  if (!hasRejectionWick) return null;
+
+  const validTargets = (targetsPaise || [])
+    .map(Number)
+    .filter((v) => Number.isFinite(v) && v > Number(fillPricePaise || 0))
+    .sort((a, b) => a - b);
+  if (!validTargets.length) return null;
+
+  // Case A: Swept a target and closed back below it
+  for (let i = validTargets.length - 1; i >= 0; i -= 1) {
+    const target = validTargets[i];
+    if (high >= target && close < target) {
+      return {
+        reason: "TARGET_WICK_REJECTION",
+        timestamp: ts,
+        targetPaise: target,
+        highPaise: high,
+        closePaise: close,
+        upperWickPaise: upperWick,
+        rangePaise: range,
+        label: `Swept ₹${paiseToRupees(target).toFixed(2)} (high ₹${paiseToRupees(high).toFixed(2)}) and closed below at ₹${paiseToRupees(close).toFixed(2)}`,
+      };
+    }
+  }
+
+  // Case B: Reached >= 85% of span toward next target with rejection wick
+  for (let i = validTargets.length - 1; i >= 0; i -= 1) {
+    const next = validTargets[i];
+    const prev = i > 0 ? validTargets[i - 1] : Number(fillPricePaise || 0);
+    if (!(prev > 0 && next > prev)) continue;
+    const threshold = prev + (next - prev) * nearPct;
+    if (high >= threshold && close < next) {
+      return {
+        reason: "LIVE_NEAR_TARGET_WICK_REJECTION",
+        timestamp: ts,
+        targetPaise: next,
+        thresholdPaise: Math.round(threshold),
+        highPaise: high,
+        closePaise: close,
+        upperWickPaise: upperWick,
+        rangePaise: range,
+        label: `Reached ₹${paiseToRupees(high).toFixed(2)} (≥${Math.round(nearPct * 100)}% to ₹${paiseToRupees(next).toFixed(2)}) with upper wick rejection; closed at ₹${paiseToRupees(close).toFixed(2)}`,
+      };
+    }
+  }
+  return null;
+}
 
 function evaluatePendingEntryTrailDown({
   entryLtp,
@@ -1980,7 +2095,7 @@ async function trailStopOnLiveTick(plan, tick) {
     milestones.filter((value) => highWatermarkPaise >= value).length,
   );
   const nextStop = Number(plan.activeStopPaise || plan.plannedStopPaise);
-  const snapped = strategyEngine.targetTrailStop(
+  const baseSnapped = strategyEngine.targetTrailStop(
     nextStop,
     Number(plan.fillPricePaise),
     targets,
@@ -1988,6 +2103,17 @@ async function trailStopOnLiveTick(plan, tick) {
     plan.config.firstTargetProtectPct,
     plan.config.tickSizePaise,
   );
+  const snapped = midStepTrailEnabled()
+    ? Math.max(
+        baseSnapped,
+        midStepTrailStop(
+          baseSnapped,
+          highWatermarkPaise,
+          targets,
+          plan.config.tickSizePaise,
+        ),
+      )
+    : baseSnapped;
   const higherStop = snapped > Number(plan.activeStopPaise || 0);
   const canModify = Date.now() - Number(plan.lastStopModifyAt || 0) >= 1000;
   if (higherStop && snapped < ltp && canModify && plan.stopOrderId) {
@@ -3324,6 +3450,31 @@ async function pollPlan(plan, check) {
       );
       return;
     }
+    if (liveNearTargetWickEnabled() && plan.state !== "EXIT_PENDING") {
+      const liveTargets = Array.isArray(plan.effectiveTargetsPaise)
+        ? plan.effectiveTargetsPaise
+        : effectiveTargetsFor(plan);
+      const latestCompletedBar = plan.latestStrategyHistory?.[side]?.at(-1) || null;
+      const wickExit = evaluateLiveNearTargetWickRejection({
+        candle: latestCompletedBar,
+        targetsPaise: liveTargets,
+        fillPricePaise: Number(plan.fillPricePaise || 0),
+        now,
+        lastWickBarTs: Number(plan.lastLiveWickBarTs || 0),
+      });
+      if (wickExit) {
+        plan.lastLiveWickBarTs = wickExit.timestamp;
+        recordCheck(plan, "Wick exit", wickExit.label);
+        await closePosition(
+          plan,
+          currentPosition,
+          quoteFor(quotes, plan.contract[side].id),
+          wickExit.reason,
+          snapshot,
+        );
+        return;
+      }
+    }
     const quoteAge = Date.now() - Number(entryQuote?.last_trade_time);
     if (
       quoteAge >= 0 &&
@@ -4322,4 +4473,6 @@ if (process.env.NODE_TEST_CONTEXT)
     isSahiUnplacedOcoLeg,
     evaluatePendingEntryTrailDown,
     modifyPendingEntrySafe,
+    midStepTrailStop,
+    evaluateLiveNearTargetWickRejection,
   });

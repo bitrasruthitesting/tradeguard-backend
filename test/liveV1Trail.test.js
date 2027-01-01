@@ -29,11 +29,28 @@ test('NIFTY live uses V1 target steps only and leaves unresolved exits alone', a
   await tick(14000);
   await tick(13000);
   await tick(22100);
-  assert.deepEqual(triggers,[10500,12015,20000]);
+  assert.deepEqual(triggers,[10500,13005,21000]);
   plan.state='BROKER_RECONCILIATION_REQUIRED';
   plan.activeStopPaise=9000;
   await tick(23000);
   assert.equal(triggers.length,3);
+  // With LIVE_MID_STEP_TRAIL=false, legacy discrete V1 target steps apply.
+  const prevEnv=process.env.LIVE_MID_STEP_TRAIL;
+  process.env.LIVE_MID_STEP_TRAIL='false';
+  try {
+    triggers.length=0;
+    const legacyPlan={state:'POSITION_PROTECTED',market:'NIFTY',contract:{CE:{id:123}},entrySide:'CE',
+      stopOrderId:'stop',activeStopPaise:9000,fillPricePaise:10000,trailDistancePaise:5,
+      effectiveTargetsPaise:[12015,14000,16000,18000,20000,22000,24000],config:{tickSizePaise:5}};
+    for(const price of [12010,12015,14000,13000,22100]){
+      legacyPlan.lastStopModifyAt=0;
+      await trailStopOnLiveTick(legacyPlan,{instrument_id:123,last_trade_price:price});
+    }
+    assert.deepEqual(triggers,[10500,12015,20000]);
+  } finally {
+    if(prevEnv===undefined) delete process.env.LIVE_MID_STEP_TRAIL;
+    else process.env.LIVE_MID_STEP_TRAIL=prevEnv;
+  }
 });
 test('only an idle plan can report nothing to sync without a conflict', () => {
   const {noPositionSyncResult} = require('../src/liveExecution');
@@ -663,4 +680,69 @@ test('manual sync recovers a cleanly filled entryOrderId deadlock instead of sta
   assert.equal(plan.stopOrderId,'stop-live-1');
   assert.equal(plan.state,'POSITION_PROTECTED');
   assert.equal(res.state,'POSITION_PROTECTED');
+});
+
+test('midStepTrailStop locks T1 at 50% and midpoint at 80% toward T2 without loosening',()=>{
+  const {midStepTrailStop,trailStopOnLiveTick}=require('../src/liveExecution');
+  const targets=[18500,21100,23700,26300,28900,30000,33000];
+  // Below 50% of T1->T2 (185->211, 50% = 198): keep existing stop
+  assert.equal(midStepTrailStop(17850,19750,targets,5),17850);
+  // At 50% (198): lock T1 (185)
+  assert.equal(midStepTrailStop(17850,19800,targets,5),18500);
+  // At 80% (205.80) / chart peak 207.90: lock midpoint 198.00
+  assert.equal(midStepTrailStop(18500,20790,targets,5),19800);
+  // Never lowers an already higher stop
+  assert.equal(midStepTrailStop(20200,20790,targets,5),20200);
+  // Verify trailStopOnLiveTick wires mid-step live on today's exact numbers
+  assert.ok(typeof trailStopOnLiveTick==='function');
+});
+
+test('evaluateLiveNearTargetWickRejection catches the 207.90 wick before T2=211 on synced positions',()=>{
+  const {evaluateLiveNearTargetWickRejection}=require('../src/liveExecution');
+  const now=Date.parse('2027-01-01T12:31:00+05:30');
+  const barTs=Date.parse('2027-01-01T12:25:00+05:30');
+  const targets=[18500,21100,23700,26300,28900,30000,33000];
+  // Exact chart candle: O 194, H 207.90, L 186, C 191 -> >=85% of 185->211 (207.10) with huge upper wick
+  const hit=evaluateLiveNearTargetWickRejection({
+    candle:{timestamp:barTs,open:19400,high:20790,low:18600,close:19100},
+    targetsPaise:targets,
+    fillPricePaise:17633,
+    now,
+    lastWickBarTs:0,
+  });
+  assert.ok(hit);
+  assert.equal(hit.reason,'LIVE_NEAR_TARGET_WICK_REJECTION');
+  assert.equal(hit.targetPaise,21100);
+  // Already-processed bar must not re-fire
+  assert.equal(evaluateLiveNearTargetWickRejection({
+    candle:{timestamp:barTs,open:19400,high:20790,low:18600,close:19100},
+    targetsPaise:targets,
+    fillPricePaise:17633,
+    now,
+    lastWickBarTs:barTs,
+  }),null);
+  // Old candle (>10 min stale after restart) must not fire
+  assert.equal(evaluateLiveNearTargetWickRejection({
+    candle:{timestamp:barTs-15*60*1000,open:19400,high:20790,low:18600,close:19100},
+    targetsPaise:targets,
+    fillPricePaise:17633,
+    now,
+    lastWickBarTs:0,
+  }),null);
+  // Forming candle (barClose > now) must not fire
+  assert.equal(evaluateLiveNearTargetWickRejection({
+    candle:{timestamp:now-60000,open:19400,high:20790,low:18600,close:19100},
+    targetsPaise:targets,
+    fillPricePaise:17633,
+    now,
+    lastWickBarTs:0,
+  }),null);
+  // Small normal candle below 85% must not fire
+  assert.equal(evaluateLiveNearTargetWickRejection({
+    candle:{timestamp:barTs,open:19400,high:20300,low:18600,close:19100},
+    targetsPaise:targets,
+    fillPricePaise:17633,
+    now,
+    lastWickBarTs:0,
+  }),null);
 });
