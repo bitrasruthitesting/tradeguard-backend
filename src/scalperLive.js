@@ -476,65 +476,27 @@ async function pollTick() {
         return;
       }
       const pCfg = pos.tradeConfig || state.config;
-      const parentFlip = checkParentFlipExit(pos, parentInfo, pCfg);
-      if (parentFlip.exit) {
-        await closeLivePosition(state, parentFlip.reason, sideQ);
+      // Pure Donchian-10 live exits: Hard SL, Breakeven lock, Tiered Giveback Trail (or fixed Target), and 15:10 EOD close.
+      const istMins = Math.floor(((now + 5.5 * 60 * 60 * 1000) % 86400000) / 60000);
+      if (istMins >= 15 * 60 + 10) {
+        await closeLivePosition(state, 'EOD_CLOSE', sideQ);
         state.lastPollAt = now;
         return;
       }
-      const exitCheck = evaluateScalpExit(pos, { price: ltp, high: pos.highWatermarkPaise }, pCfg, now, false);
-      if (exitCheck.exit) {
-        await closeLivePosition(state, exitCheck.reason, sideQ);
+      if (pCfg.targetPts > 0 && ltp >= pos.entryPaise + paise(pCfg.targetPts)) {
+        await closeLivePosition(state, 'TARGET_HIT', sideQ);
         state.lastPollAt = now;
         return;
       }
-      // Live Sell-on-Rise profit bank when holding a solid gain and premium hits resistance with rejection
-      if (pCfg.usePatterns !== false && now - Number(pos.openedAt || 0) >= 45_000) {
-        const curGainPts = (ltp - Number(pos.entryPaise)) / 100;
-        if (curGainPts >= Math.max(5, pCfg.breakevenPts * 0.75)) {
-          const heldScore = scoreSide(pos.side === 'CE' ? state.bars.CE : state.bars.PE, pCfg);
-          if (heldScore.dipRise?.action === 'SELL_ON_RISE') {
-            await closeLivePosition(state, 'SELL_ON_RISE_EXIT', sideQ);
-            state.lastPollAt = now;
-            return;
-          }
-        }
+      if (ltp <= pos.stopPaise) {
+        await closeLivePosition(state, pos.stopPaise > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', sideQ);
+        state.lastPollAt = now;
+        return;
       }
-      // Check live Roll-Over (CE <-> PE reversal flip) when trade held >= 60s
-      if (pCfg.enableRollover && now - Number(pos.openedAt || 0) >= 60_000) {
-        const ro = evaluateRolloverSignal(pos, state.bars.CE, state.bars.PE, pCfg, {
-          now,
-          parentInfo,
-          ceSpreadPaise: state.liveQuotes.CE.spreadPaise,
-          peSpreadPaise: state.liveQuotes.PE.spreadPaise,
-          rolloversCount: state.rolloversCount || 0,
-          currentLtpPaise: ltp,
-        });
-        if (ro.rollover) {
-          logEvent(state, 'ROLLOVER', ro.reason);
-          await closeLivePosition(state, 'ROLLOVER_FLIP_EXIT', sideQ);
-          state.pausedUntil = 0; // bypass normal cooldown for immediate flip
-          const roLock = checkScalpLocks(state, pCfg, Date.now());
-          const roCfg = roLock.allowed ? capTradeConfigToBudget(pCfg, state) : null;
-          if (roCfg) {
-            state.rolloversCount = Number(state.rolloversCount || 0) + 1;
-            const targetQ = ro.targetSide === 'CE' ? ceQ : peQ;
-            const targetBar = (ro.targetSide === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
-            await openLivePosition(state, ro.targetSide, ro.triggerType, targetQ, roCfg, {
-              patternTag: ro.patternTag,
-              isRollover: true,
-              candleLowPaise: targetBar?.low || 0,
-            });
-          } else {
-            logEvent(state, 'LOCK', `Roll-over exit complete; flip entry blocked (${roLock.reason || 'budget'}).`);
-          }
-          state.lastPollAt = now;
-          return;
-        }
-      }
+      const nextStopPaise = computeScalpStopPaise(pos.stopPaise, pos.entryPaise, pos.highWatermarkPaise, pCfg);
       const canMod = now - Number(pos.lastStopModifyAt || 0) >= 1500;
-      if (exitCheck.nextStopPaise > pos.stopPaise && exitCheck.nextStopPaise < ltp && canMod) {
-        await modifyStopOrReplace(state, exitCheck.nextStopPaise);
+      if (nextStopPaise > pos.stopPaise && nextStopPaise < ltp && canMod) {
+        await modifyStopOrReplace(state, nextStopPaise);
         logEvent(state, 'TRAIL', `SL raised to ₹${toRs(pos.stopPaise).toFixed(2)} (peak ₹${toRs(pos.highWatermarkPaise).toFixed(2)})`);
       }
       state.lastPollAt = now;
@@ -542,15 +504,11 @@ async function pollTick() {
       return;
     }
 
-    const ceTune = computeAdaptiveScalpParams(state.bars.CE, state.config);
-    const peTune = computeAdaptiveScalpParams(state.bars.PE, state.config);
-    const activeTune = ceTune.applied ? ceTune : peTune;
-    state.autoTuning = activeTune;
-    const stepCfg = activeTune.applied ? activeTune.config : state.config;
+    const stepCfg = state.config;
     const locks = checkScalpLocks(state, stepCfg, now);
     state.locks = locks;
 
-    // Champion Live Strategy: Donchian 10-Bar Fast Break on NIFTY Spot 5m candles
+    // Pure Donchian 10-Bar Fast Break on NIFTY Spot 5m candles (exact parity with Scalper Backtest)
     const d10 = evaluateDonchian10(state.bars.INDEX || [], { minBodyRatio: 0.45 });
     state.donchian10 = d10;
     const spreadOkFor = (side) => {
@@ -579,10 +537,8 @@ async function pollTick() {
         logEvent(state, 'LOCK', 'Remaining daily risk budget too small for a safe stop; skipping entry.');
       } else {
         state.lastDonchianBarTs = d10.barTimestamp;
-        const sideBar = (sideTriggered === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
         await openLivePosition(state, sideTriggered, 'DONCHIAN_10', sideTriggered === 'CE' ? ceQ : peQ, sideCfg, {
           patternTag: 'DONCHIAN_10',
-          candleLowPaise: sideBar?.low || 0,
         });
       }
     }
@@ -641,7 +597,15 @@ async function arm({ contract = null, expiry = null, dynamicStrike = false, conf
       indexId = null;
     }
   }
-  const normalized = normalizeConfig(config);
+  const normalized = normalizeConfig({
+    ...config,
+    candleSize: '5m',
+    autoTune: false,
+    useParentIndex: false,
+    enableRollover: false,
+    usePatterns: false,
+    useBreakoutCandleSl: false,
+  });
   const date = mongoStore.todayIST();
   active = {
     armed: true,
