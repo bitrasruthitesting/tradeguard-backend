@@ -1113,6 +1113,12 @@ function pendingMarketExits(plan, snapshot) {
       row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0,
     );
     if (qty > 0 && filled >= qty) return false;
+    // SAHI can report resting conditional SL-MKT / priced orders with
+    // order_type "MKT" and status "Open". Only unconditional market sells
+    // (no trigger_price and no limit price) should trigger the market-exit pause.
+    const triggerPrice = Number(row.trigger_price ?? row.triggerPrice ?? 0);
+    const limitPrice = Number(row.price ?? 0);
+    if (triggerPrice > 0 || limitPrice > 0) return false;
     return true;
   });
 }
@@ -1145,7 +1151,18 @@ async function pauseForMarketExits(plan, snapshot) {
       row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0,
     );
     const sym = String(row.symbol || row.trading_symbol || "?");
-    return `${id} (${sym}, ${status}, ${filled}/${qty} filled)`;
+    const type = String(row.order_type || row.type || "MKT");
+    const price = Number(row.price || 0);
+    const trigger = Number(row.trigger_price ?? row.triggerPrice ?? 0);
+    const extra = [
+      row.product ? `prod ${row.product}` : "",
+      row.validity ? `val ${row.validity}` : "",
+      price > 0 ? `price ₹${paiseToRupees(price).toFixed(2)}` : "",
+      trigger > 0 ? `trig ₹${paiseToRupees(trigger).toFixed(2)}` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    return `${id} (${sym}, ${type}/${status}, ${filled}/${qty} filled${extra ? `, ${extra}` : ""})`;
   });
   await persist(plan, {
     state: "BROKER_RECONCILIATION_REQUIRED",
@@ -1253,9 +1270,18 @@ async function syncSelectedBrokerPosition(
       .replaceAll("-", "")
       .replaceAll("_", "")
       .replaceAll(" ", "");
-  const stops = activeSells.filter((row) => orderType(row).startsWith("SL"));
-  const limitSells = activeSells.filter((row) =>
-    ["LMT", "LIMIT"].includes(orderType(row)),
+  const stops = activeSells.filter(
+    (row) =>
+      orderType(row).startsWith("SL") ||
+      (orderType(row) === "MKT" &&
+        Number(row.trigger_price ?? row.triggerPrice ?? 0) > 0),
+  );
+  const limitSells = activeSells.filter(
+    (row) =>
+      ["LMT", "LIMIT"].includes(orderType(row)) ||
+      (orderType(row) === "MKT" &&
+        !(Number(row.trigger_price ?? row.triggerPrice ?? 0) > 0) &&
+        Number(row.price ?? 0) > 0),
   );
   const unclassifiedSells = activeSells.filter(
     (row) => !stops.includes(row) && !limitSells.includes(row),

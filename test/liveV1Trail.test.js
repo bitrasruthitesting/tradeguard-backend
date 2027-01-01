@@ -349,11 +349,17 @@ test('pauseForMarketExits ignores filled MKT sells, reports details and auto-cle
   const filledSnapshot={orders:[{order_id:'999',symbol,txn_type:'S',order_type:'MKT',status:'EXECUTED',qty:65,filled_qty:65}]};
   assert.equal(await pauseForMarketExits(plan,filledSnapshot),false);
   assert.equal(plan.state,'POSITION_PROTECTED');
-  // Open market sell pauses and includes status + qty details.
+  // Conditional SL-MKT / priced orders reported with order_type 'MKT' must not be misclassified as unconditional market exits.
+  const bracketSnapshot={orders:[
+    {order_id:'2001',symbol,txn_type:'S',order_type:'MKT',status:'Open',qty:195,filled_qty:0,trigger_price:12500},
+    {order_id:'2002',symbol,txn_type:'S',order_type:'MKT',status:'Open',qty:195,filled_qty:0,price:33000},
+  ]};
+  assert.equal(await pauseForMarketExits(plan,bracketSnapshot),false);
+  // Open unconditional market sell pauses and includes status + qty details.
   const openSnapshot={orders:[{order_id:'1001',symbol,txn_type:'S',order_type:'MKT',status:'PENDING',qty:65,filled_qty:0}]};
   assert.equal(await pauseForMarketExits(plan,openSnapshot),true);
   assert.equal(plan.state,'BROKER_RECONCILIATION_REQUIRED');
-  assert.match(plan.message,/1001 \(NIFTY05JAN27P25400, PENDING, 0\/65 filled\)/);
+  assert.match(plan.message,/1001 \(NIFTY05JAN27P25400, MKT\/PENDING, 0\/65 filled\)/);
   // Once resolved/gone, pendingMarketExitIds clears and resumes POSITION_PROTECTED.
   assert.equal(await pauseForMarketExits(plan,{orders:[]}),false);
   assert.deepEqual(plan.pendingMarketExitIds,[]);
