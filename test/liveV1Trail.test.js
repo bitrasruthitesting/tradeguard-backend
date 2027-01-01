@@ -632,3 +632,35 @@ test('modifyPendingEntrySafe lowers pending SL-LMT in-place and retries without 
   assert.equal(plan.limitPaise,16450);
   assert.equal(plan.lastEntryTrailDownAt,1798783500000);
 });
+
+test('manual sync recovers a cleanly filled entryOrderId deadlock instead of staying stuck',async t=>{
+  const {syncPlan}=require('../src/liveExecution');
+  const data=require('../src/sahiMarketData');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  t.mock.method(data,'candles',async()=>({candles:[]}));
+  t.mock.method(data,'quotes',async()=>({data:{1:{last_trade_price:17775},2:{last_trade_price:7495}}}));
+  t.mock.method(orders,'orders',async()=>({
+    orders:[
+      {order_id:'27010106701606999629',symbol:'NIFTY05JAN27C25200',txn_type:'B',order_type:'SL-LMT',status:'Completed',qty:195,filled_qty:195,avg_price:17633,product:'I'},
+      {order_id:'stop-live-1',symbol:'NIFTY05JAN27C25200',txn_type:'S',order_type:'SL-LMT',status:'Trigger Pending',qty:195,filled_qty:0,trigger_price:15900,price:15700,product:'I'},
+    ],
+  }));
+  t.mock.method(orders,'positions',async()=>({
+    positions:[{symbol:'NIFTY05JAN27C25200',net_qty:195,net_avg_price:17633,product:'I'}],
+  }));
+  const plan={
+    enabled:true,market:'NIFTY',date:'2027-01-01',
+    state:'BROKER_RECONCILIATION_REQUIRED',
+    entryOrderId:'27010106701606999629',
+    entryOrderSymbol:'NIFTY05JAN27C25200',
+    entrySide:'CE',breakSide:'PE',
+    contract:{CE:{id:1,symbol:'NIFTY05JAN27C25200'},PE:{id:2,symbol:'NIFTY05JAN27P25200'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:3,lotSize:65,tickSizePaise:5,highPaise:15900,lowPaise:10690,
+      targetsPaise:[18500,21100,23700,26300,28900,30000,33000]},
+  };
+  const res=await syncPlan(plan,'NIFTY');
+  assert.equal(plan.entryOrderId,null);
+  assert.equal(plan.stopOrderId,'stop-live-1');
+  assert.equal(plan.state,'POSITION_PROTECTED');
+  assert.equal(res.state,'POSITION_PROTECTED');
+});

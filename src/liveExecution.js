@@ -3984,7 +3984,55 @@ async function syncPlan(plan, market) {
       code: "SAHI_MARKET_EXIT_PENDING",
       message: plan.message,
     };
-  if (plan.entryOrderId) return trackedEntryStatus(plan, initialSnapshot);
+  if (plan.entryOrderId) {
+    const trackedId = String(plan.entryOrderId);
+    const trackedOrder = initialSnapshot.orders.find(
+      (row) => String(row.order_id) === trackedId,
+    );
+    const symbolOf = (row) =>
+      String(row.symbol || row.trading_symbol || "").toUpperCase();
+    const sideOf = (row) =>
+      String(row.txn_type || row.transaction_type || "").toUpperCase();
+    const trackedSym = String(plan.entryOrderSymbol || "").toUpperCase();
+    const filled = Number(
+      trackedOrder?.filled_qty ??
+        trackedOrder?.filled_quantity ??
+        trackedOrder?.filledQty ??
+        NaN,
+    );
+    const qty = Number(trackedOrder?.qty ?? trackedOrder?.quantity ?? NaN);
+    const posRows = initialSnapshot.positions.filter(
+      (row) => symbolOf(row) === trackedSym,
+    );
+    const net =
+      posRows.length === 1
+        ? Number(posRows[0].net_qty ?? posRows[0].quantity ?? posRows[0].qty)
+        : posRows.length
+          ? NaN
+          : 0;
+    const cleanlyFilled =
+      trackedOrder &&
+      !isActive(trackedOrder) &&
+      isFilled(trackedOrder) &&
+      Boolean(trackedSym) &&
+      symbolOf(trackedOrder) === trackedSym &&
+      sideOf(trackedOrder) === "B" &&
+      Number.isSafeInteger(filled) &&
+      Number.isSafeInteger(qty) &&
+      filled > 0 &&
+      filled === qty &&
+      net === filled;
+    if (!cleanlyFilled) return trackedEntryStatus(plan, initialSnapshot);
+    // Clean, unambiguous fill: release the stuck entryOrderId so
+    // syncSelectedBrokerPosition reconciles existing stops/positions
+    // without deadlocking forever on "No duplicate protection was sent".
+    await persist(plan, {
+      entryOrderId: null,
+      brokerEntryOrderIds: Array.from(
+        new Set([...(plan.brokerEntryOrderIds || []), trackedId]),
+      ),
+    });
+  }
   const now = Date.now();
   const from = Date.parse(`${plan.date}T00:00:00+05:30`);
   const ids = [plan.contract.CE.id, plan.contract.PE.id];
