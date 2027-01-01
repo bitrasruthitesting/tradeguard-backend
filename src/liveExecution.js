@@ -1029,14 +1029,30 @@ async function protectFilled(
           "SAHI did not return exactly one target order ID; reconcile the order book before retrying.",
         );
       targetOrderId = targetIds[0];
-      const confirmedOrders = extractOrders(await sahiOrders.orders());
-      const confirmedTarget = confirmedOrders?.find(
-        (item) => String(item.order_id) === targetIds[0],
-      );
-      if (!confirmedTarget || !isActive(confirmedTarget))
-        throw new Error(
-          `SAHI did not confirm target order ${targetIds[0]} active.`,
+      let confirmedTarget = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+        const confirmedOrders = extractOrders(await sahiOrders.orders());
+        confirmedTarget = confirmedOrders?.find(
+          (item) => String(item.order_id) === targetIds[0],
         );
+        if (confirmedTarget && isActive(confirmedTarget)) break;
+        if (
+          confirmedTarget &&
+          ["CANCELLED", "CANCELED", "REJECTED", "EXPIRED"].includes(
+            normStatus(confirmedTarget),
+          )
+        )
+          break;
+      }
+      if (!confirmedTarget || !isActive(confirmedTarget)) {
+        const why = confirmedTarget
+          ? `status ${confirmedTarget.status || confirmedTarget.order_status || "unknown"}${confirmedTarget.rejection_reason ? ` (${confirmedTarget.rejection_reason})` : ""}`
+          : "not yet visible in order book";
+        throw new Error(
+          `SAHI did not confirm target order ${targetIds[0]} active (${why}).`,
+        );
+      }
     } catch (error) {
       plan.targetOrderId = targetOrderId || null;
       await persist(plan, {
