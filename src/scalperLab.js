@@ -14,30 +14,30 @@ const {
 const { calcEma } = require('./scalperPatterns');
 const { emaSeries } = require('./scalperStrategy1');
 
-// Top 4 kept from empirical backtest + 16 brand-new distinct strategies = 20 total!
+// Top 5 kept from live leaderboard + 15 brand-new high-signal strategies = 20 total!
 const LAB_STRATEGIES = Object.freeze([
-  // --- Kept Top 4 Winners ---
-  { id: 'VWAP_PULLBACK', name: '1. VWAP Pullback', tf: '5m', window: '09:25–14:30', style: 'Trend' },
-  { id: 'ROUND_LEVEL', name: '2. Round-100 Level Bounce', tf: '5m', window: '09:20–14:30', style: 'Levels' },
-  { id: 'NARROW_CPR_IB', name: '3. Narrow CPR / Inside-Bar', tf: '5m', window: '09:30–14:30', style: 'Breakout' },
-  { id: 'PDH_PDL_SWEEP', name: '4. PDH / PDL Liquidity Sweep', tf: '5m', window: '09:20–12:00', style: 'Reversal' },
-  // --- 16 Brand-New Strategies ---
-  { id: 'SUPERTREND_FLIP', name: '5. Supertrend (10,2) Flip', tf: '5m', window: '09:30–14:45', style: 'Trend' },
-  { id: 'BB_SQUEEZE', name: '6. Bollinger Squeeze Breakout', tf: '5m', window: '09:35–14:30', style: 'Breakout' },
-  { id: 'RSI_HOOK_REV', name: '7. RSI (14) OS/OB Hook', tf: '5m', window: '09:30–14:30', style: 'Reversal' },
-  { id: 'MACD_HIST_CROSS', name: '8. MACD (12,26,9) Cross', tf: '5m', window: '09:40–14:45', style: 'Momentum' },
-  { id: 'DONCHIAN_20', name: '9. Donchian 20-Bar Breakout', tf: '5m', window: '09:40–14:30', style: 'Breakout' },
-  { id: 'GAP_FILL_FADE', name: '10. Opening Gap-Fill Fade', tf: '5m', window: '09:25–11:15', style: 'Fade' },
-  { id: 'GAP_AND_GO', name: '11. Opening Gap-and-Go', tf: '5m', window: '09:25–11:30', style: 'Trend' },
-  { id: 'FIRST_HR_BREAK', name: '12. First-Hour Range Break', tf: '5m', window: '10:15–14:30', style: 'Breakout' },
-  { id: 'PIN_BAR_SR', name: '13. Hammer / Star at S/R', tf: '5m', window: '09:30–14:30', style: 'Pattern' },
-  { id: 'ENGULFING_MOM', name: '14. Engulfing Momentum', tf: '5m', window: '09:25–14:45', style: 'Pattern' },
-  { id: 'DOUBLE_BT_REV', name: '15. Double Bottom / Top', tf: '5m', window: '09:45–14:30', style: 'Pattern' },
-  { id: 'THREE_SOLDIERS', name: '16. 3-Bar Momentum Burst', tf: '5m', window: '09:30–14:45', style: 'Momentum' },
-  { id: 'VWAP_BAND_REV', name: '17. VWAP ±1.5σ Band Fade', tf: '5m', window: '09:35–14:30', style: 'Fade' },
-  { id: 'OPT_VWAP_CROSS', name: '18. Option VWAP Cross + Vol', tf: '5m', window: '09:25–14:45', style: 'OptionFlow' },
-  { id: 'OPT_DAY_HIGH', name: '19. Option Day-High Break', tf: '5m', window: '09:35–14:45', style: 'OptionFlow' },
-  { id: 'MIDDAY_BOX_BREAK', name: '20. Midday Box Breakout', tf: '5m', window: '12:30–15:00', style: 'Breakout' },
+  // --- Kept Top 5 Winners ---
+  { id: 'DONCHIAN_20', name: '1. Donchian 20-Bar Breakout', tf: '5m', window: '09:40–14:30', style: 'Breakout' },
+  { id: 'FIRST_HR_BREAK', name: '2. First-Hour Range Break', tf: '5m', window: '10:15–14:30', style: 'Breakout' },
+  { id: 'MIDDAY_BOX_BREAK', name: '3. Midday Box Breakout', tf: '5m', window: '12:30–15:00', style: 'Breakout' },
+  { id: 'OPT_DAY_HIGH', name: '4. Option Day-High Break', tf: '5m', window: '09:35–14:45', style: 'OptionFlow' },
+  { id: 'GAP_FILL_FADE', name: '5. Opening Gap-Fill Fade', tf: '5m', window: '09:25–11:15', style: 'Fade' },
+  // --- 15 Brand-New Strategies ---
+  { id: 'DONCHIAN_10', name: '6. Donchian 10-Bar Fast Break', tf: '5m', window: '09:30–14:45', style: 'Breakout' },
+  { id: 'DONCHIAN_30', name: '7. Donchian 30-Bar Swing Break', tf: '5m', window: '09:45–14:30', style: 'Breakout' },
+  { id: 'KELTNER_BREAK', name: '8. Keltner (20,1.5) Breakout', tf: '5m', window: '09:35–14:30', style: 'Breakout' },
+  { id: 'NR7_BREAK', name: '9. NR7 Compression Breakout', tf: '5m', window: '09:35–14:45', style: 'Breakout' },
+  { id: 'ORB_30M_BREAK', name: '10. 30m Range (9:15–9:45) Break', tf: '5m', window: '09:45–14:30', style: 'Breakout' },
+  { id: 'PREV_DAY_BREAK', name: '11. PDH / PDL True Breakout', tf: '5m', window: '09:25–14:30', style: 'Breakout' },
+  { id: 'OPT_DONCHIAN_12', name: '12. Option 12-Bar High Break', tf: '5m', window: '09:35–14:45', style: 'OptionFlow' },
+  { id: 'OPT_1HR_BREAK', name: '13. Option 1st-Hr High Break', tf: '5m', window: '10:15–14:45', style: 'OptionFlow' },
+  { id: 'PIVOT_R1_S1', name: '14. Pivot R1 / S1 Breakout', tf: '5m', window: '09:25–14:30', style: 'Levels' },
+  { id: 'EMA_5_13_CROSS', name: '15. EMA 5/13 Momentum Cross', tf: '5m', window: '09:30–14:45', style: 'Trend' },
+  { id: 'EMA_20_RECLAIM', name: '16. EMA 20 + 3-Bar Reclaim', tf: '5m', window: '09:30–14:45', style: 'Trend' },
+  { id: 'ROC_BURST', name: '17. ROC-5 Momentum Surge', tf: '5m', window: '09:30–14:45', style: 'Momentum' },
+  { id: 'STOCH_CROSS', name: '18. Stochastic (14,3) Cross', tf: '5m', window: '09:35–14:30', style: 'Reversal' },
+  { id: 'VOL_EXPANSION', name: '19. ATR Volatility Expansion', tf: '5m', window: '09:30–14:45', style: 'Momentum' },
+  { id: 'POWER_HR_BREAK', name: '20. Power Hour (13:45) Break', tf: '5m', window: '13:45–15:00', style: 'Momentum' },
 ]);
 
 function normalizeLabConfig(input = {}) {
@@ -230,30 +230,69 @@ function vwapBandStats(bars) {
   });
 }
 
+function keltnerSeries(bars, period = 20, mult = 1.5) {
+  const closes = bars.map((b) => b.close);
+  const ema = emaSeries(closes, period);
+  const trs = bars.map((b, i) =>
+    i === 0 ? b.high - b.low : Math.max(b.high - b.low, Math.abs(b.high - bars[i - 1].close), Math.abs(b.low - bars[i - 1].close)),
+  );
+  const out = new Array(bars.length).fill(null);
+  for (let i = period - 1; i < bars.length; i += 1) {
+    const atr = trs.slice(i - period + 1, i + 1).reduce((s, v) => s + v, 0) / period;
+    if (ema[i] != null) out[i] = { upper: ema[i] + mult * atr, lower: ema[i] - mult * atr, mid: ema[i] };
+  }
+  return out;
+}
+
+function stochasticSeries(bars, period = 14) {
+  const k = new Array(bars.length).fill(null);
+  for (let i = period - 1; i < bars.length; i += 1) {
+    const sl = bars.slice(i - period + 1, i + 1);
+    const hi = Math.max(...sl.map((b) => b.high));
+    const lo = Math.min(...sl.map((b) => b.low));
+    k[i] = hi > lo ? ((bars[i].close - lo) / (hi - lo)) * 100 : 50;
+  }
+  const d = new Array(bars.length).fill(null);
+  for (let i = period + 1; i < bars.length; i += 1) {
+    if (k[i] != null && k[i - 1] != null && k[i - 2] != null) {
+      d[i] = (k[i] + k[i - 1] + k[i - 2]) / 3;
+    }
+  }
+  return { k, d };
+}
+
 // Generic 5m day runner for any strategy signal callback (apples-to-apples option execution).
 function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, cfg }) {
   const ceMap = new Map(dayCe.map((b) => [b.timestamp, b]));
   const peMap = new Map(dayPe.map((b) => [b.timestamp, b]));
   const spotCloses = daySpot.map((b) => b.close);
   const spotVwaps = sessionVwaps(daySpot);
-  const spotVwapBands = vwapBandStats(daySpot);
-  const spotRsi = rsiSeries(spotCloses, 14);
-  const spotMacd = macdSeries(spotCloses);
-  const spotST = supertrendSeries(daySpot, 10, 2);
-  const spotBB = bollingerSeries(spotCloses, 20, 2);
+  const spotKC = keltnerSeries(daySpot, 20, 1.5);
+  const spotStoch = stochasticSeries(daySpot, 14);
+  const spotE5 = emaSeries(spotCloses, 5);
+  const spotE13 = emaSeries(spotCloses, 13);
+  const spotE20 = emaSeries(spotCloses, 20);
 
-  const ceVwaps = sessionVwaps(dayCe);
-  const ceVwapMap = new Map(dayCe.map((b, i) => [b.timestamp, ceVwaps[i]]));
-  const peVwaps = sessionVwaps(dayPe);
-  const peVwapMap = new Map(dayPe.map((b, i) => [b.timestamp, peVwaps[i]]));
-
-  // First-hour range (09:15–10:15) and Midday box (11:00–12:30)
+  // Ranges: 30m (09:15–09:45), 1st-Hour (09:15–10:15), Midday (11:00–12:30), Pre-Power-Hr (12:00–13:45)
+  const r30Bars = daySpot.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 555 && m < 585; });
+  const r30High = r30Bars.length >= 4 ? Math.max(...r30Bars.map((b) => b.high)) : null;
+  const r30Low = r30Bars.length >= 4 ? Math.min(...r30Bars.map((b) => b.low)) : null;
   const fhBars = daySpot.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 555 && m < 615; });
   const fhHigh = fhBars.length >= 6 ? Math.max(...fhBars.map((b) => b.high)) : null;
   const fhLow = fhBars.length >= 6 ? Math.min(...fhBars.map((b) => b.low)) : null;
   const mbBars = daySpot.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 660 && m < 750; });
   const mbHigh = mbBars.length >= 6 ? Math.max(...mbBars.map((b) => b.high)) : null;
   const mbLow = mbBars.length >= 6 ? Math.min(...mbBars.map((b) => b.low)) : null;
+  const phBars = daySpot.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 720 && m < 825; });
+  const phHigh = phBars.length >= 8 ? Math.max(...phBars.map((b) => b.high)) : null;
+  const phLow = phBars.length >= 8 ? Math.min(...phBars.map((b) => b.low)) : null;
+  const ceFhBars = dayCe.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 555 && m < 615; });
+  const peFhBars = dayPe.filter((b) => { const m = istMinutesOfDay(b.timestamp); return m >= 555 && m < 615; });
+  const ceFhHigh = ceFhBars.length >= 6 ? Math.max(...ceFhBars.map((b) => b.high)) : null;
+  const peFhHigh = peFhBars.length >= 6 ? Math.max(...peFhBars.map((b) => b.high)) : null;
+
+  const pivotR1 = priorDay ? 2 * priorDay.pp - priorDay.low : null;
+  const pivotS1 = priorDay ? 2 * priorDay.pp - priorDay.high : null;
   const dayOpenSpot = daySpot.length ? daySpot[0].open : 0;
   const gapPct = priorDay && priorDay.close > 0 ? ((dayOpenSpot - priorDay.close) / priorDay.close) * 100 : 0;
 
@@ -351,125 +390,24 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
         const idx = arr.findIndex((x) => x.timestamp === ts);
         return idx >= 2 ? avgVolume(arr, idx, 5) : 0;
       };
-      const optVwapFor = (sideStr) => (sideStr === 'CE' ? ceVwapMap.get(ts) : peVwapMap.get(ts)) || null;
-      const optPrevFor = (sideStr) => {
-        const arr = sideStr === 'CE' ? dayCe : dayPe;
-        const idx = arr.findIndex((x) => x.timestamp === ts);
-        return idx > 0 ? arr[idx - 1] : null;
-      };
+      const optIdxFor = (sideStr) => (sideStr === 'CE' ? dayCe : dayPe).findIndex((x) => x.timestamp === ts);
       const vw = spotVwaps[i];
       const br = bodyRatioOf(bar);
-      const prevBR = bodyRatioOf(prev);
+      const rngAvg = avgRange(daySpot, i, 6);
 
-      // --- TOP 4 KEPT ---
-      if (strategy.id === 'VWAP_PULLBACK' && mins >= 9 * 60 + 25 && mins < 14 * 60 + 30 && i >= 4) {
-        const checkOptPb = (optBar, sideStr) => {
-          const ovw = optVwapFor(sideStr);
-          if (!(ovw > 0)) return false;
-          const vAvg = optVolAvg(ts, sideStr);
-          const arr = sideStr === 'CE' ? dayCe : dayPe;
-          const k = arr.findIndex((x) => x.timestamp === ts);
-          if (k < 4) return false;
-          const hadImp = arr.slice(Math.max(0, k - 6), k).some((x) => x.close > x.open && (x.high - ovw) / ovw >= 0.025);
-          const touched = Math.min(optBar.low, arr[k - 1].low) <= ovw * 1.02;
-          const volOk = vAvg <= 0 || optBar.volume >= vAvg * 1.1;
-          return hadImp && touched && optBar.close > optBar.open && optBar.close >= ovw && bodyRatioOf(optBar) >= 0.4 && volOk;
-        };
-        if (checkOptPb(ceBar, 'CE') && !checkOptPb(peBar, 'PE')) { side = 'CE'; note = 'Option VWAP pullback'; }
-        else if (checkOptPb(peBar, 'PE') && !checkOptPb(ceBar, 'CE')) { side = 'PE'; note = 'Option VWAP pullback'; }
-      } else if (strategy.id === 'ROUND_LEVEL' && mins >= 9 * 60 + 20 && mins < 14 * 60 + 30) {
-        const roundNear = Math.round(bar.close / 10000) * 10000;
-        if (bar.low <= roundNear + 500 && bar.close > roundNear + 400 && bar.close > bar.open && lowerWickRatioOf(bar) >= 0.3 && br >= 0.35) {
-          side = 'CE'; note = `Bounce off ${roundNear / 100}`;
-        } else if (bar.high >= roundNear - 500 && bar.close < roundNear - 400 && bar.close < bar.open && upperWickRatioOf(bar) >= 0.3 && br >= 0.35) {
-          side = 'PE'; note = `Reject at ${roundNear / 100}`;
-        }
-      } else if (strategy.id === 'NARROW_CPR_IB' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 30 && i >= 2) {
-        const p2 = daySpot[i - 2];
-        const isInsideBreak = prev.high <= p2.high && prev.low >= p2.low;
-        const isNarrowCpr = Boolean(priorDay && priorDay.cprWidthPct <= 0.35);
-        if (isInsideBreak || (isNarrowCpr && prevDayHigh > 0)) {
-          if (bar.close > prev.high && bar.close > bar.open && br >= 0.5 && (!isNarrowCpr || bar.close > priorDay.tc)) {
-            side = 'CE'; note = isInsideBreak ? 'Inside-bar break UP' : 'Narrow CPR break UP';
-          } else if (bar.close < prev.low && bar.close < bar.open && br >= 0.5 && (!isNarrowCpr || bar.close < priorDay.bc)) {
-            side = 'PE'; note = isInsideBreak ? 'Inside-bar break DN' : 'Narrow CPR break DN';
-          }
-        }
-      } else if (strategy.id === 'PDH_PDL_SWEEP' && priorDay && mins >= 9 * 60 + 20 && mins < 12 * 60) {
-        if (bar.high > priorDay.high && bar.close < priorDay.high && upperWickRatioOf(bar) >= 0.35) {
-          side = 'PE'; note = `Failed PDH ₹${(priorDay.high / 100).toFixed(0)} sweep`;
-        } else if (bar.low < priorDay.low && bar.close > priorDay.low && lowerWickRatioOf(bar) >= 0.35) {
-          side = 'CE'; note = `Failed PDL ₹${(priorDay.low / 100).toFixed(0)} sweep`;
-        }
-      // --- 16 BRAND-NEW STRATEGIES ---
-      } else if (strategy.id === 'SUPERTREND_FLIP' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 12) {
-        if (spotST[i - 1] === -1 && spotST[i] === 1 && bar.close > bar.open) { side = 'CE'; note = 'Supertrend flipped BULL'; }
-        else if (spotST[i - 1] === 1 && spotST[i] === -1 && bar.close < bar.open) { side = 'PE'; note = 'Supertrend flipped BEAR'; }
-      } else if (strategy.id === 'BB_SQUEEZE' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 30 && i >= 21 && spotBB[i] && spotBB[i - 1]) {
-        const wasTight = spotBB[i - 1].widthPct <= 0.45;
-        if (wasTight && bar.close > spotBB[i].upper && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'BB squeeze break UP'; }
-        else if (wasTight && bar.close < spotBB[i].lower && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'BB squeeze break DN'; }
-      } else if (strategy.id === 'RSI_HOOK_REV' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 30 && spotRsi[i] != null && spotRsi[i - 1] != null) {
-        if (spotRsi[i - 1] <= 32 && spotRsi[i] > spotRsi[i - 1] + 2 && bar.close > bar.open) { side = 'CE'; note = `RSI hook UP (${spotRsi[i].toFixed(0)})`; }
-        else if (spotRsi[i - 1] >= 68 && spotRsi[i] < spotRsi[i - 1] - 2 && bar.close < bar.open) { side = 'PE'; note = `RSI hook DN (${spotRsi[i].toFixed(0)})`; }
-      } else if (strategy.id === 'MACD_HIST_CROSS' && mins >= 9 * 60 + 40 && mins < 14 * 60 + 45 && spotMacd.hist[i] != null && spotMacd.hist[i - 1] != null) {
-        if (spotMacd.hist[i - 1] <= 0 && spotMacd.hist[i] > 0 && bar.close > bar.open) { side = 'CE'; note = 'MACD bullish cross'; }
-        else if (spotMacd.hist[i - 1] >= 0 && spotMacd.hist[i] < 0 && bar.close < bar.open) { side = 'PE'; note = 'MACD bearish cross'; }
-      } else if (strategy.id === 'DONCHIAN_20' && mins >= 9 * 60 + 40 && mins < 14 * 60 + 30 && i >= 20) {
+      // --- KEPT TOP 5 WINNERS ---
+      if (strategy.id === 'DONCHIAN_20' && mins >= 9 * 60 + 40 && mins < 14 * 60 + 30 && i >= 20) {
         const ch = daySpot.slice(i - 20, i);
         const hi = Math.max(...ch.map((x) => x.high));
         const lo = Math.min(...ch.map((x) => x.low));
         if (bar.close > hi && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Donchian 20-bar high'; }
         else if (bar.close < lo && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Donchian 20-bar low'; }
-      } else if (strategy.id === 'GAP_FILL_FADE' && priorDay && Math.abs(gapPct) >= 0.25 && mins >= 9 * 60 + 25 && mins < 11 * 60 + 15) {
-        if (gapPct >= 0.25 && bar.close < bar.open && bar.close < vw && br >= 0.45) { side = 'PE'; note = `Gap-up ${gapPct.toFixed(2)}% fade`; customExitTargetVwap = true; }
-        else if (gapPct <= -0.25 && bar.close > bar.open && bar.close > vw && br >= 0.45) { side = 'CE'; note = `Gap-dn ${gapPct.toFixed(2)}% fill`; customExitTargetVwap = true; }
-      } else if (strategy.id === 'GAP_AND_GO' && priorDay && Math.abs(gapPct) >= 0.25 && mins >= 9 * 60 + 25 && mins < 11 * 60 + 30) {
-        if (gapPct >= 0.25 && bar.close > prevDayHigh && bar.close > bar.open && bar.close > vw && br >= 0.45) { side = 'CE'; note = `Gap-up +${gapPct.toFixed(2)}% go`; }
-        else if (gapPct <= -0.25 && bar.close < prevDayLow && bar.close < bar.open && bar.close < vw && br >= 0.45) { side = 'PE'; note = `Gap-dn ${gapPct.toFixed(2)}% go`; }
       } else if (strategy.id === 'FIRST_HR_BREAK' && fhHigh && fhLow && mins >= 10 * 60 + 15 && mins < 14 * 60 + 30) {
         if (prev.close <= fhHigh && bar.close > fhHigh && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = '1st-hour high break'; }
         else if (prev.close >= fhLow && bar.close < fhLow && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = '1st-hour low break'; }
-      } else if (strategy.id === 'PIN_BAR_SR' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 30 && i >= 6) {
-        const winL = Math.min(...daySpot.slice(Math.max(0, i - 10), i).map((x) => x.low));
-        const winH = Math.max(...daySpot.slice(Math.max(0, i - 10), i).map((x) => x.high));
-        if (bar.low <= winL * 1.0005 && lowerWickRatioOf(bar) >= 0.5 && bar.close > bar.open) { side = 'CE'; note = 'Hammer pin at support'; }
-        else if (bar.high >= winH * 0.9995 && upperWickRatioOf(bar) >= 0.5 && bar.close < bar.open) { side = 'PE'; note = 'Shooting star at res'; }
-      } else if (strategy.id === 'ENGULFING_MOM' && mins >= 9 * 60 + 25 && mins < 14 * 60 + 45) {
-        const bullEng = prev.close < prev.open && bar.close > bar.open && bar.open <= prev.close && bar.close >= prev.open && br >= 0.55;
-        const bearEng = prev.close > prev.open && bar.close < bar.open && bar.open >= prev.close && bar.close <= prev.open && br >= 0.55;
-        if (bullEng) { side = 'CE'; note = 'Bullish engulfing'; }
-        else if (bearEng) { side = 'PE'; note = 'Bearish engulfing'; }
-      } else if (strategy.id === 'DOUBLE_BT_REV' && mins >= 9 * 60 + 45 && mins < 14 * 60 + 30 && i >= 8) {
-        const seg = daySpot.slice(i - 8, i);
-        const l1 = Math.min(...seg.slice(0, 4).map((x) => x.low));
-        const l2 = Math.min(...seg.slice(4).map((x) => x.low));
-        const h1 = Math.max(...seg.slice(0, 4).map((x) => x.high));
-        const h2 = Math.max(...seg.slice(4).map((x) => x.high));
-        if (Math.abs(l1 - l2) / Math.max(1, l1) <= 0.0015 && bar.close > Math.max(...seg.map((x) => x.high)) * 0.999 && bar.close > bar.open) {
-          side = 'CE'; note = 'Double bottom reclaim';
-        } else if (Math.abs(h1 - h2) / Math.max(1, h1) <= 0.0015 && bar.close < Math.min(...seg.map((x) => x.low)) * 1.001 && bar.close < bar.open) {
-          side = 'PE'; note = 'Double top break';
-        }
-      } else if (strategy.id === 'THREE_SOLDIERS' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 2) {
-        const p2 = daySpot[i - 2];
-        const threeUp = p2.close > p2.open && prev.close > prev.open && bar.close > bar.open && bar.close > prev.close && prev.close > p2.close && br >= 0.45 && prevBR >= 0.45;
-        const threeDn = p2.close < p2.open && prev.close < prev.open && bar.close < bar.open && bar.close < prev.close && prev.close < p2.close && br >= 0.45 && prevBR >= 0.45;
-        if (threeUp) { side = 'CE'; note = '3 strong green bars'; }
-        else if (threeDn) { side = 'PE'; note = '3 strong red bars'; }
-      } else if (strategy.id === 'VWAP_BAND_REV' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 30 && spotVwapBands[i]?.sd > 0) {
-        const { mean, sd } = spotVwapBands[i];
-        if (bar.low <= mean - 1.5 * sd && bar.close > bar.open && lowerWickRatioOf(bar) >= 0.3) { side = 'CE'; note = 'VWAP -1.5σ bounce'; customExitTargetVwap = true; }
-        else if (bar.high >= mean + 1.5 * sd && bar.close < bar.open && upperWickRatioOf(bar) >= 0.3) { side = 'PE'; note = 'VWAP +1.5σ reject'; customExitTargetVwap = true; }
-      } else if (strategy.id === 'OPT_VWAP_CROSS' && mins >= 9 * 60 + 25 && mins < 14 * 60 + 45) {
-        const checkOptVwapX = (optBar, sideStr) => {
-          const op = optPrevFor(sideStr);
-          const ovw = optVwapFor(sideStr);
-          const vAvg = optVolAvg(ts, sideStr);
-          return Boolean(op && ovw > 0 && op.close <= ovw && optBar.close > ovw && optBar.close > optBar.open && bodyRatioOf(optBar) >= 0.45 && (vAvg <= 0 || optBar.volume >= vAvg * 1.25));
-        };
-        if (checkOptVwapX(ceBar, 'CE') && !checkOptVwapX(peBar, 'PE')) { side = 'CE'; note = 'CE crossed above VWAP'; }
-        else if (checkOptVwapX(peBar, 'PE') && !checkOptVwapX(ceBar, 'CE')) { side = 'PE'; note = 'PE crossed above VWAP'; }
+      } else if (strategy.id === 'MIDDAY_BOX_BREAK' && mbHigh && mbLow && mins >= 12 * 60 + 30 && mins < 15 * 60) {
+        if (prev.close <= mbHigh && bar.close > mbHigh && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Midday box break UP'; }
+        else if (prev.close >= mbLow && bar.close < mbLow && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Midday box break DN'; }
       } else if (strategy.id === 'OPT_DAY_HIGH' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 45) {
         const ceVAvg = optVolAvg(ts, 'CE');
         const peVAvg = optVolAvg(ts, 'PE');
@@ -477,9 +415,82 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
         const peHit = peDayHigh > 0 && peBar.close > peDayHigh && peBar.close > peBar.open && bodyRatioOf(peBar) >= 0.45 && (peVAvg <= 0 || peBar.volume >= peVAvg * 1.3);
         if (ceHit && !peHit) { side = 'CE'; note = 'CE new day-high break'; }
         else if (peHit && !ceHit) { side = 'PE'; note = 'PE new day-high break'; }
-      } else if (strategy.id === 'MIDDAY_BOX_BREAK' && mbHigh && mbLow && mins >= 12 * 60 + 30 && mins < 15 * 60) {
-        if (prev.close <= mbHigh && bar.close > mbHigh && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Midday box break UP'; }
-        else if (prev.close >= mbLow && bar.close < mbLow && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Midday box break DN'; }
+      } else if (strategy.id === 'GAP_FILL_FADE' && priorDay && Math.abs(gapPct) >= 0.25 && mins >= 9 * 60 + 25 && mins < 11 * 60 + 15) {
+        if (gapPct >= 0.25 && bar.close < bar.open && bar.close < vw && br >= 0.45) { side = 'PE'; note = `Gap-up ${gapPct.toFixed(2)}% fade`; customExitTargetVwap = true; }
+        else if (gapPct <= -0.25 && bar.close > bar.open && bar.close > vw && br >= 0.45) { side = 'CE'; note = `Gap-dn ${gapPct.toFixed(2)}% fill`; customExitTargetVwap = true; }
+      // --- 15 BRAND-NEW STRATEGIES ---
+      } else if (strategy.id === 'DONCHIAN_10' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 10) {
+        const ch = daySpot.slice(i - 10, i);
+        const hi = Math.max(...ch.map((x) => x.high));
+        const lo = Math.min(...ch.map((x) => x.low));
+        if (bar.close > hi && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Donchian 10-bar high'; }
+        else if (bar.close < lo && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Donchian 10-bar low'; }
+      } else if (strategy.id === 'DONCHIAN_30' && mins >= 9 * 60 + 45 && mins < 14 * 60 + 30 && i >= 30) {
+        const ch = daySpot.slice(i - 30, i);
+        const hi = Math.max(...ch.map((x) => x.high));
+        const lo = Math.min(...ch.map((x) => x.low));
+        if (bar.close > hi && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Donchian 30-bar high'; }
+        else if (bar.close < lo && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Donchian 30-bar low'; }
+      } else if (strategy.id === 'KELTNER_BREAK' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 30 && spotKC[i] && spotKC[i - 1]) {
+        if (prev.close <= spotKC[i - 1].upper && bar.close > spotKC[i].upper && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Keltner upper break'; }
+        else if (prev.close >= spotKC[i - 1].lower && bar.close < spotKC[i].lower && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Keltner lower break'; }
+      } else if (strategy.id === 'NR7_BREAK' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 45 && i >= 8) {
+        const win7 = daySpot.slice(i - 7, i);
+        const prevRng = prev.high - prev.low;
+        const isNr7 = win7.every((x) => prevRng <= (x.high - x.low));
+        if (isNr7 && bar.close > prev.high && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'NR7 break UP'; }
+        else if (isNr7 && bar.close < prev.low && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'NR7 break DN'; }
+      } else if (strategy.id === 'ORB_30M_BREAK' && r30High && r30Low && mins >= 9 * 60 + 45 && mins < 14 * 60 + 30) {
+        if (prev.close <= r30High && bar.close > r30High && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = '30m range high break'; }
+        else if (prev.close >= r30Low && bar.close < r30Low && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = '30m range low break'; }
+      } else if (strategy.id === 'PREV_DAY_BREAK' && priorDay && mins >= 9 * 60 + 25 && mins < 14 * 60 + 30) {
+        if (prev.close <= priorDay.high && bar.close > priorDay.high && bar.close > bar.open && br >= 0.5) { side = 'CE'; note = `Break PDH ₹${(priorDay.high / 100).toFixed(0)}`; }
+        else if (prev.close >= priorDay.low && bar.close < priorDay.low && bar.close < bar.open && br >= 0.5) { side = 'PE'; note = `Break PDL ₹${(priorDay.low / 100).toFixed(0)}`; }
+      } else if (strategy.id === 'OPT_DONCHIAN_12' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 45) {
+        const ceIdx = optIdxFor('CE');
+        const peIdx = optIdxFor('PE');
+        const ceHi = ceIdx >= 12 ? Math.max(...dayCe.slice(ceIdx - 12, ceIdx).map((x) => x.high)) : 0;
+        const peHi = peIdx >= 12 ? Math.max(...dayPe.slice(peIdx - 12, peIdx).map((x) => x.high)) : 0;
+        const ceVAvg = optVolAvg(ts, 'CE');
+        const peVAvg = optVolAvg(ts, 'PE');
+        const ceHit = ceHi > 0 && ceBar.close > ceHi && ceBar.close > ceBar.open && bodyRatioOf(ceBar) >= 0.45 && (ceVAvg <= 0 || ceBar.volume >= ceVAvg * 1.2);
+        const peHit = peHi > 0 && peBar.close > peHi && peBar.close > peBar.open && bodyRatioOf(peBar) >= 0.45 && (peVAvg <= 0 || peBar.volume >= peVAvg * 1.2);
+        if (ceHit && !peHit) { side = 'CE'; note = 'CE 12-bar high break'; }
+        else if (peHit && !ceHit) { side = 'PE'; note = 'PE 12-bar high break'; }
+      } else if (strategy.id === 'OPT_1HR_BREAK' && mins >= 10 * 60 + 15 && mins < 14 * 60 + 45) {
+        const ceHit = ceFhHigh && ceBar.close > ceFhHigh && ceBar.close > ceBar.open && bodyRatioOf(ceBar) >= 0.45;
+        const peHit = peFhHigh && peBar.close > peFhHigh && peBar.close > peBar.open && bodyRatioOf(peBar) >= 0.45;
+        if (ceHit && !peHit) { side = 'CE'; note = 'CE 1st-hr high break'; }
+        else if (peHit && !ceHit) { side = 'PE'; note = 'PE 1st-hr high break'; }
+      } else if (strategy.id === 'PIVOT_R1_S1' && pivotR1 && pivotS1 && mins >= 9 * 60 + 25 && mins < 14 * 60 + 30) {
+        if (prev.close <= pivotR1 && bar.close > pivotR1 && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = `Break R1 ₹${(pivotR1 / 100).toFixed(0)}`; }
+        else if (prev.close >= pivotS1 && bar.close < pivotS1 && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = `Break S1 ₹${(pivotS1 / 100).toFixed(0)}`; }
+      } else if (strategy.id === 'EMA_5_13_CROSS' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && spotE5[i] != null && spotE13[i] != null && spotE5[i - 1] != null && spotE13[i - 1] != null) {
+        if (spotE5[i - 1] <= spotE13[i - 1] && spotE5[i] > spotE13[i] && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'EMA 5 crossed above 13'; }
+        else if (spotE5[i - 1] >= spotE13[i - 1] && spotE5[i] < spotE13[i] && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'EMA 5 crossed below 13'; }
+      } else if (strategy.id === 'EMA_20_RECLAIM' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 4 && spotE20[i] != null && spotE20[i - 1] != null) {
+        const hi3 = Math.max(...daySpot.slice(i - 3, i).map((x) => x.high));
+        const lo3 = Math.min(...daySpot.slice(i - 3, i).map((x) => x.low));
+        if (prev.close <= spotE20[i - 1] && bar.close > spotE20[i] && bar.close > hi3 && bar.close > bar.open) { side = 'CE'; note = 'EMA20 + 3-bar reclaim'; }
+        else if (prev.close >= spotE20[i - 1] && bar.close < spotE20[i] && bar.close < lo3 && bar.close < bar.open) { side = 'PE'; note = 'EMA20 + 3-bar reject'; }
+      } else if (strategy.id === 'ROC_BURST' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 5) {
+        const roc5 = daySpot[i - 5].close > 0 ? ((bar.close - daySpot[i - 5].close) / daySpot[i - 5].close) * 100 : 0;
+        if (roc5 >= 0.25 && bar.close > bar.open && br >= 0.5) { side = 'CE'; note = `ROC-5 +${roc5.toFixed(2)}%`; }
+        else if (roc5 <= -0.25 && bar.close < bar.open && br >= 0.5) { side = 'PE'; note = `ROC-5 ${roc5.toFixed(2)}%`; }
+      } else if (strategy.id === 'STOCH_CROSS' && mins >= 9 * 60 + 35 && mins < 14 * 60 + 30 && spotStoch.k[i] != null && spotStoch.d[i] != null && spotStoch.k[i - 1] != null && spotStoch.d[i - 1] != null) {
+        if (spotStoch.k[i - 1] <= spotStoch.d[i - 1] && spotStoch.k[i] > spotStoch.d[i] && spotStoch.k[i - 1] <= 28 && bar.close > bar.open) { side = 'CE'; note = `Stoch OS cross (${spotStoch.k[i].toFixed(0)})`; }
+        else if (spotStoch.k[i - 1] >= spotStoch.d[i - 1] && spotStoch.k[i] < spotStoch.d[i] && spotStoch.k[i - 1] >= 72 && bar.close < bar.open) { side = 'PE'; note = `Stoch OB cross (${spotStoch.k[i].toFixed(0)})`; }
+      } else if (strategy.id === 'VOL_EXPANSION' && mins >= 9 * 60 + 30 && mins < 14 * 60 + 45 && i >= 6 && rngAvg > 0) {
+        const barRng = bar.high - bar.low;
+        const hi5 = Math.max(...daySpot.slice(i - 5, i).map((x) => x.high));
+        const lo5 = Math.min(...daySpot.slice(i - 5, i).map((x) => x.low));
+        if (barRng >= rngAvg * 1.8 && br >= 0.55) {
+          if (bar.close > hi5 && bar.close > bar.open) { side = 'CE'; note = 'ATR vol expansion UP'; }
+          else if (bar.close < lo5 && bar.close < bar.open) { side = 'PE'; note = 'ATR vol expansion DN'; }
+        }
+      } else if (strategy.id === 'POWER_HR_BREAK' && phHigh && phLow && mins >= 13 * 60 + 45 && mins < 15 * 60) {
+        if (prev.close <= phHigh && bar.close > phHigh && bar.close > bar.open && br >= 0.45) { side = 'CE'; note = 'Power-hr high break'; }
+        else if (prev.close >= phLow && bar.close < phLow && bar.close < bar.open && br >= 0.45) { side = 'PE'; note = 'Power-hr low break'; }
       }
 
       if (side) {
