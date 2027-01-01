@@ -21,6 +21,101 @@ const liveNearTargetWickEnabled = () =>
 const profitGivebackEnabled = () =>
   String(process.env.LIVE_PROFIT_GIVEBACK_TRAIL ?? "true").toLowerCase() !==
   "false";
+const capitalProtectionEnabled = () =>
+  String(process.env.LIVE_CAPITAL_PROTECTION ?? "true").toLowerCase() !==
+  "false";
+
+// Evaluates daily capital-protection locks for NEW entries only (never blocks
+// exiting or protecting an already open position).
+//   - Max daily loss kill-switch (default ₹2,000/lot; override LIVE_MAX_DAILY_LOSS_INR)
+//   - Daily profit floor ratchet (default activates at ₹2,000/lot, locks 50%)
+//   - Consecutive-loss lock (default 3 losses in a row)
+function checkLiveCapitalProtection(plan) {
+  const lots = Math.max(1, Number(plan?.config?.lots || 1));
+  const envLoss = Number(process.env.LIVE_MAX_DAILY_LOSS_INR || 0);
+  const maxDailyLossInr = envLoss > 0 ? envLoss : Math.max(2000, lots * 2000);
+  const envFloorAct = Number(process.env.LIVE_PROFIT_FLOOR_ACTIVATION_INR || 0);
+  const floorActivationInr =
+    envFloorAct > 0 ? envFloorAct : Math.max(2000, lots * 2000);
+  const floorPct = Math.max(
+    0.1,
+    Math.min(0.95, Number(process.env.LIVE_PROFIT_FLOOR_PCT || 0.5)),
+  );
+  const maxConsecLosses = Math.max(
+    0,
+    Number(process.env.LIVE_MAX_CONSECUTIVE_LOSSES ?? 3),
+  );
+  const dayPnlInr = Number(plan?.dayRealizedPnlInr || 0);
+  const peakDayPnlInr = Math.max(
+    Number(plan?.dayPeakRealizedPnlInr || 0),
+    dayPnlInr,
+  );
+  const consecutiveLosses = Number(plan?.consecutiveLosses || 0);
+  const profitFloorInr =
+    peakDayPnlInr >= floorActivationInr
+      ? Math.round(peakDayPnlInr * floorPct)
+      : null;
+  const summary = {
+    dayPnlInr,
+    peakDayPnlInr,
+    maxDailyLossInr,
+    profitFloorInr,
+    consecutiveLosses,
+  };
+  if (!capitalProtectionEnabled()) return { allowed: true, ...summary };
+  if (dayPnlInr <= -maxDailyLossInr) {
+    return {
+      allowed: false,
+      code: "DAILY_LOSS_LOCK",
+      reason: `Daily max loss lock reached (day P&L −₹${Math.abs(dayPnlInr).toFixed(0)} ≤ −₹${maxDailyLossInr.toFixed(0)}). New entries paused for today.`,
+      ...summary,
+    };
+  }
+  if (profitFloorInr !== null && dayPnlInr <= profitFloorInr) {
+    return {
+      allowed: false,
+      code: "DAILY_PROFIT_FLOOR_LOCK",
+      reason: `Daily profit floor hit (peak +₹${peakDayPnlInr.toFixed(0)} → day P&L ₹${dayPnlInr.toFixed(0)} ≤ floor +₹${profitFloorInr.toFixed(0)}). Protecting green day; new entries paused.`,
+      ...summary,
+    };
+  }
+  if (maxConsecLosses > 0 && consecutiveLosses >= maxConsecLosses) {
+    return {
+      allowed: false,
+      code: "CONSECUTIVE_LOSS_LOCK",
+      reason: `Consecutive-loss lock reached (${consecutiveLosses}/${maxConsecLosses} losses in a row). New entries paused for today.`,
+      ...summary,
+    };
+  }
+  return { allowed: true, ...summary };
+}
+
+// Time-decay ("Dead Trade") stop tighten:
+// If a trade has been open >= LIVE_DEAD_TRADE_MINUTES (default 20 min) without
+// hitting T1 or gaining >= LIVE_DEAD_TRADE_MIN_GAIN_PAISE (default +6 pts),
+// tighten the SL up toward breakeven (staying >= ₹2 below current LTP).
+function deadTradeTightenStop(
+  plan,
+  currentLtpPaise,
+  now = Date.now(),
+) {
+  const stop = Number(plan?.activeStopPaise || 0);
+  const mins = Number(process.env.LIVE_DEAD_TRADE_MINUTES ?? 20);
+  if (!(mins > 0)) return stop;
+  const openedAt = Number(plan?.positionOpenedAt || 0);
+  const fill = Number(plan?.fillPricePaise || 0);
+  const high = Math.max(Number(plan?.highWatermarkPaise || 0), fill);
+  const ltp = Number(currentLtpPaise || 0);
+  const tick = Math.max(1, Number(plan?.config?.tickSizePaise || 5));
+  const minGain = Number(process.env.LIVE_DEAD_TRADE_MIN_GAIN_PAISE ?? 600);
+  if (!(openedAt > 0 && fill > 0 && ltp > 0)) return stop;
+  if (Number(plan?.targetHits || 0) > 0) return stop;
+  if (now - openedAt < mins * 60 * 1000) return stop;
+  if (high - fill >= minGain) return stop;
+  const targetTight = Math.min(fill, ltp - 200);
+  const snapped = Math.floor(targetTight / tick) * tick;
+  return snapped > stop ? snapped : stop;
+}
 
 // Tiered Peak-Profit Giveback trailing stop (Pro-Scalper rule):
 //   - Off below activation threshold (default +12 pts = 1200 paise)
@@ -70,13 +165,35 @@ function recordLiveExitMeta(plan, exitPricePaise, now = Date.now()) {
       ? { ...plan.rungAttemptCounts }
       : {};
   prevCounts[rungKey] = Number(prevCounts[rungKey] || 0) + 1;
+  const qty = Number(plan.filledQty || 0);
+  const hasRealized = exitPx > 0 && fill > 0 && qty > 0;
+  const tradePnlInr = hasRealized ? ((exitPx - fill) / 100) * qty : 0;
+  const prevDayPnlInr = Number(plan.dayRealizedPnlInr || 0);
+  const dayRealizedPnlInr = hasRealized
+    ? Number((prevDayPnlInr + tradePnlInr).toFixed(2))
+    : prevDayPnlInr;
+  const dayPeakRealizedPnlInr = Math.max(
+    Number(plan.dayPeakRealizedPnlInr || 0),
+    dayRealizedPnlInr,
+  );
+  const isLoss = exitPx > 0 && fill > 0 && exitPx < fill;
+  const isWin = exitPx > 0 && fill > 0 && exitPx > fill;
+  const consecutiveLosses = isLoss
+    ? Number(plan.consecutiveLosses || 0) + 1
+    : isWin
+      ? 0
+      : Number(plan.consecutiveLosses || 0);
   return {
     lastExitSide: side,
     lastExitAt: now,
     lastExitPeakPaise: peak > 0 ? peak : null,
-    lastExitWasLoss: exitPx > 0 && fill > 0 && exitPx < fill,
+    lastExitWasLoss: isLoss,
     lastExitRungIndex: rungIndex,
     rungAttemptCounts: prevCounts,
+    dayRealizedPnlInr,
+    dayPeakRealizedPnlInr,
+    consecutiveLosses,
+    positionOpenedAt: null,
   };
 }
 
@@ -635,6 +752,11 @@ function firstSignal(plan, pair, quotes, history, now) {
 // trade to hit its stop.
 function liveReentrySignal(plan, pair, quotes, history, now) {
   if (strategyEngine.isReentryCutoffReached(plan.market, now)) return null;
+  const capGuard = checkLiveCapitalProtection(plan);
+  if (!capGuard.allowed) {
+    plan.reentryPauseReason = capGuard.reason;
+    return null;
+  }
   const session = strategyEngine.createSession(plan.config);
   const prices = {};
   for (const side of ["CE", "PE"]) {
@@ -854,23 +976,26 @@ function canRoute(plan, signal) {
     !plan.targetOrderId &&
     !plan.exitOrderId &&
     (!plan.lastClosedAtSlot || signal.isReentry) &&
-    (!signal.isReentry || !strategyEngine.isReentryCutoffReached("NIFTY", now))
+    (!signal.isReentry || !strategyEngine.isReentryCutoffReached("NIFTY", now)) &&
+    checkLiveCapitalProtection(plan).allowed
   );
 }
 
 async function sendEntry(plan, signal, quotes) {
   if (!canRoute(plan, signal)) {
-    const reason =
-      plan.entryOrderId ||
-      plan.stopOrderId ||
-      plan.targetOrderId ||
-      plan.exitOrderId
+    const capGuard = checkLiveCapitalProtection(plan);
+    const reason = !capGuard.allowed
+      ? capGuard.reason
+      : plan.entryOrderId ||
+          plan.stopOrderId ||
+          plan.targetOrderId ||
+          plan.exitOrderId
         ? "A tracked broker order still needs reconciliation."
         : plan.lastClosedAtSlot && !signal.isReentry
           ? "Waiting for a V1 re-entry after the previous exit."
           : "Check market hours, re-entry cutoff, arm and order-write status.";
     if (activity.get(plan)?.[0]?.message !== reason)
-      recordCheck(plan, "Entry paused", reason);
+      recordCheck(plan, !capGuard.allowed ? "Capital lock" : "Entry paused", reason);
     return false;
   }
   return submitEntry(plan, signal, quotes);
@@ -1570,6 +1695,7 @@ async function protectFilled(
     effectiveTargetsPaise,
     targetHits: 0,
     highWatermarkPaise: avgPaise,
+    positionOpenedAt: Number(plan.positionOpenedAt || Date.now()),
     nextTargetPaise: effectiveTargetsPaise[0] || null,
     entryOrderId: null,
     entryIsReentry: false,
@@ -2270,7 +2396,7 @@ async function trailStopOnLiveTick(plan, tick) {
         ),
       )
     : baseSnapped;
-  const snapped = profitGivebackEnabled()
+  const withGiveback = profitGivebackEnabled()
     ? Math.max(
         withMidStep,
         profitGivebackTrailStop(
@@ -2281,6 +2407,10 @@ async function trailStopOnLiveTick(plan, tick) {
         ),
       )
     : withMidStep;
+  const snapped = Math.max(
+    withGiveback,
+    deadTradeTightenStop(plan, ltp, Date.now()),
+  );
   const higherStop = snapped > Number(plan.activeStopPaise || 0);
   const canModify = Date.now() - Number(plan.lastStopModifyAt || 0) >= 1000;
   if (higherStop && snapped < ltp && canModify && plan.stopOrderId) {
@@ -4630,4 +4760,6 @@ if (process.env.NODE_TEST_CONTEXT)
     confirmActiveStop,
     profitGivebackTrailStop,
     recordLiveExitMeta,
+    checkLiveCapitalProtection,
+    deadTradeTightenStop,
   });

@@ -836,3 +836,52 @@ test('liveReentrySignal enforces post-exit cooldown and allows peak+2 breakout b
   const sigAfter=liveReentrySignal({...cooledPlan,lastExitAt:now-360000},cooledPlan.contract,q1,{CE:[],PE:[]},now);
   assert.ok(sigAfter);
 });
+
+test('checkLiveCapitalProtection enforces daily loss lock, profit floor ratchet and 3-loss lock',()=>{
+  const {checkLiveCapitalProtection,recordLiveExitMeta}=require('../src/liveExecution');
+  const base={market:'NIFTY',config:{lots:3,lotSize:65}};
+  // 3 lots -> maxDailyLoss = ₹6,000, profitFloor activates at ₹6,000 (locks 50% = ₹3,000)
+  assert.equal(checkLiveCapitalProtection({...base,dayRealizedPnlInr:-5999}).allowed,true);
+  const lossLock=checkLiveCapitalProtection({...base,dayRealizedPnlInr:-6000});
+  assert.equal(lossLock.allowed,false);
+  assert.equal(lossLock.code,'DAILY_LOSS_LOCK');
+  // Peak +₹8,000 -> floor +₹4,000; dropping to +₹4,000 locks green day
+  const floorOk=checkLiveCapitalProtection({...base,dayPeakRealizedPnlInr:8000,dayRealizedPnlInr:5500});
+  assert.equal(floorOk.allowed,true);
+  assert.equal(floorOk.profitFloorInr,4000);
+  const floorHit=checkLiveCapitalProtection({...base,dayPeakRealizedPnlInr:8000,dayRealizedPnlInr:3900});
+  assert.equal(floorHit.allowed,false);
+  assert.equal(floorHit.code,'DAILY_PROFIT_FLOOR_LOCK');
+  // 3 consecutive losses trigger lock
+  const streak=checkLiveCapitalProtection({...base,consecutiveLosses:3});
+  assert.equal(streak.allowed,false);
+  assert.equal(streak.code,'CONSECUTIVE_LOSS_LOCK');
+  // recordLiveExitMeta tracks realized P&L, peak and resets streak on a win
+  const afterLoss=recordLiveExitMeta({...base,entrySide:'CE',fillPricePaise:18000,filledQty:195,dayRealizedPnlInr:0,consecutiveLosses:1},17000,1000);
+  assert.equal(afterLoss.dayRealizedPnlInr,-1950);
+  assert.equal(afterLoss.consecutiveLosses,2);
+  const afterWin=recordLiveExitMeta({...base,...afterLoss,entrySide:'CE',fillPricePaise:18000,filledQty:195},19000,2000);
+  assert.equal(afterWin.dayRealizedPnlInr,0);
+  assert.equal(afterWin.consecutiveLosses,0);
+});
+
+test('deadTradeTightenStop tightens stalled pre-T1 trades toward breakeven after 20 minutes',()=>{
+  const {deadTradeTightenStop}=require('../src/liveExecution');
+  const now=Date.parse('2027-01-01T14:00:00+05:30');
+  const stalled={
+    activeStopPaise:16000,
+    fillPricePaise:18000,
+    highWatermarkPaise:18400, // +4 pts (< +6 pts threshold)
+    targetHits:0,
+    positionOpenedAt:now-21*60*1000,
+    config:{tickSizePaise:5},
+  };
+  // LTP at 181.50 -> tightens to min(180.00, 181.50 - 2.00 = 179.50) = 179.50
+  assert.equal(deadTradeTightenStop(stalled,18150,now),17950);
+  // Before 20 min: untouched
+  assert.equal(deadTradeTightenStop({...stalled,positionOpenedAt:now-10*60*1000},18150,now),16000);
+  // Already gained >= +6 pts: untouched (let trend work!)
+  assert.equal(deadTradeTightenStop({...stalled,highWatermarkPaise:18700},18500,now),16000);
+  // Already hit T1: untouched
+  assert.equal(deadTradeTightenStop({...stalled,targetHits:1},18150,now),16000);
+});
