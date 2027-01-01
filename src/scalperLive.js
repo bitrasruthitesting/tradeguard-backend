@@ -6,6 +6,7 @@ const liveArm = require('./liveArm');
 const mongoStore = require('./mongoStore');
 const {
   normalizeConfig,
+  computeAdaptiveScalpParams,
   normalizeBars,
   checkScalpLocks,
   evaluateParentIndex,
@@ -319,20 +320,21 @@ function recordClosedTrade(state, pos, exitPaise, exitReason) {
   logEvent(state, net >= 0 ? 'WIN' : 'LOSS', `${pos.side} closed (${exitReason}) @ ₹${toRs(exitPaise).toFixed(2)} · Net ${net >= 0 ? '+' : ''}₹${net.toFixed(0)}`);
 }
 
-async function openLivePosition(state, side, triggerType, quote) {
+async function openLivePosition(state, side, triggerType, quote, tradeCfgOverride = null) {
+  const tradeCfg = tradeCfgOverride || state.config;
   const inst = state.contract[side];
   const ask = Number(quote?.best_sells?.[0]?.price || 0);
   const ltp = ltpOf(quote);
   const refPaise = ask > 0 ? ask : ltp;
   if (!(refPaise > 0)) throw new Error(`Invalid quote for ${inst.symbol}.`);
-  const tickPaise = state.config.tickSizePaise || 5;
+  const tickPaise = tradeCfg.tickSizePaise || 5;
   const limitPaise = Math.ceil((refPaise + 50) / tickPaise) * tickPaise;
   const product = orderProduct();
   const buyRes = await sahiOrders.placeOrder({
     exchange_segment: 'NFO',
     symbol: inst.symbol,
     txn_type: 'B',
-    qty: state.config.quantity,
+    qty: tradeCfg.quantity,
     order_type: 'LMT',
     product,
     validity: 'DAY',
@@ -340,7 +342,7 @@ async function openLivePosition(state, side, triggerType, quote) {
   });
   const buyId = Array.isArray(buyRes?.order_ids) ? String(buyRes.order_ids[0]) : buyRes?.order_id ? String(buyRes.order_id) : null;
   if (!buyId) throw new Error('Scalper BUY order did not return an order ID.');
-  logEvent(state, 'ENTRY', `Sent LIVE BUY ${inst.symbol} x${state.config.quantity} @ ₹${toRs(limitPaise).toFixed(2)} (${triggerType})`);
+  logEvent(state, 'ENTRY', `Sent LIVE BUY ${inst.symbol} x${tradeCfg.quantity} @ ₹${toRs(limitPaise).toFixed(2)} (${triggerType})`);
   const filledCheck = await confirmOrderState(buyId, (o) => isFilledOrder(o) || !isActiveOrder(o));
   const filledQty = Number(filledCheck.order?.filled_qty ?? filledCheck.order?.filled_quantity ?? 0);
   if (filledQty <= 0) {
@@ -350,7 +352,7 @@ async function openLivePosition(state, side, triggerType, quote) {
   }
   const avgPaise = Number(filledCheck.order?.avg_price || filledCheck.order?.average_price || refPaise);
   const tickRs = toRs(tickPaise);
-  const stopTriggerPaise = Math.floor((avgPaise - paise(state.config.stopLossPts)) / tickPaise) * tickPaise;
+  const stopTriggerPaise = Math.floor((avgPaise - paise(tradeCfg.stopLossPts)) / tickPaise) * tickPaise;
   const stopLimitPaise = paise(sellStopLimitPrice({ price: toRs(stopTriggerPaise) }, tickRs));
   const stopRes = await sahiOrders.placeOrder({
     exchange_segment: 'NFO',
@@ -391,6 +393,7 @@ async function openLivePosition(state, side, triggerType, quote) {
     highWatermarkPaise: avgPaise,
     openedAt: Date.now(),
     lastStopModifyAt: 0,
+    tradeConfig: tradeCfg,
   };
   state.phase = 'IN_SCALP';
   logEvent(state, 'PROTECTED', `Filled ${side} x${filledQty} @ ₹${toRs(avgPaise).toFixed(2)} · Hard SL ₹${toRs(stopTriggerPaise).toFixed(2)} (${stopId})`);
@@ -457,13 +460,14 @@ async function pollTick() {
         state.lastPollAt = now;
         return;
       }
-      const parentFlip = checkParentFlipExit(pos, parentInfo, state.config);
+      const pCfg = pos.tradeConfig || state.config;
+      const parentFlip = checkParentFlipExit(pos, parentInfo, pCfg);
       if (parentFlip.exit) {
         await closeLivePosition(state, parentFlip.reason, sideQ);
         state.lastPollAt = now;
         return;
       }
-      const exitCheck = evaluateScalpExit(pos, { price: ltp, high: pos.highWatermarkPaise }, state.config, now, false);
+      const exitCheck = evaluateScalpExit(pos, { price: ltp, high: pos.highWatermarkPaise }, pCfg, now, false);
       if (exitCheck.exit) {
         await closeLivePosition(state, exitCheck.reason, sideQ);
         state.lastPollAt = now;
@@ -479,9 +483,14 @@ async function pollTick() {
       return;
     }
 
-    const locks = checkScalpLocks(state, state.config, now);
+    const ceTune = computeAdaptiveScalpParams(state.bars.CE, state.config);
+    const peTune = computeAdaptiveScalpParams(state.bars.PE, state.config);
+    const activeTune = ceTune.applied ? ceTune : peTune;
+    state.autoTuning = activeTune;
+    const stepCfg = activeTune.applied ? activeTune.config : state.config;
+    const locks = checkScalpLocks(state, stepCfg, now);
     state.locks = locks;
-    const evaluation = evaluateScalpEntry(state.bars.CE, state.bars.PE, state.config, {
+    const evaluation = evaluateScalpEntry(state.bars.CE, state.bars.PE, stepCfg, {
       now,
       ceSpreadPaise: state.liveQuotes.CE.spreadPaise,
       peSpreadPaise: state.liveQuotes.PE.spreadPaise,
@@ -493,9 +502,16 @@ async function pollTick() {
       state.lastPollAt = now;
       return;
     }
+    if (activeTune.applied && activeTune.deadChop) {
+      state.phase = 'DEAD_CHOP';
+      state.lastPollAt = now;
+      return;
+    }
     state.phase = 'WATCHING';
     if (evaluation.side) {
-      await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ);
+      const sideTune = evaluation.side === 'CE' ? ceTune : peTune;
+      const sideCfg = sideTune.applied ? sideTune.config : stepCfg;
+      await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg);
     }
     state.lastPollAt = now;
     state.lastError = '';
@@ -735,6 +751,7 @@ function status() {
     tradesCount: active.tradesCount,
     consecutiveLosses: active.consecutiveLosses,
     locks: active.locks,
+    autoTuning: active.autoTuning || null,
     parentInfo: active.parentInfo || null,
     liveQuotes: active.liveQuotes,
     lastEvaluation: active.lastEvaluation,

@@ -43,6 +43,7 @@ const DEFAULT_CONFIG = Object.freeze({
   useParentIndex: true,
   parentFlipPts: 15,
   minEntryScore: 70,
+  autoTune: true,
 });
 
 function normalizeConfig(input = {}) {
@@ -101,6 +102,76 @@ function normalizeConfig(input = {}) {
     useParentIndex: input.useParentIndex !== false,
     parentFlipPts: num(input.parentFlipPts, DEFAULT_CONFIG.parentFlipPts, 5, 100),
     minEntryScore: Math.round(num(input.minEntryScore, DEFAULT_CONFIG.minEntryScore, 40, 100)),
+    autoTune: input.autoTune !== false,
+  };
+}
+
+// Auto-calibrates scalper risk/exit parameters directly from live/historical
+// option ATR(14) and ADX(14) — adapts cleanly between calm low-IV days and
+// explosive expiry swings without manual guesswork.
+function computeAdaptiveScalpParams(bars = [], baseCfg = DEFAULT_CONFIG) {
+  const cfg = normalizeConfig(baseCfg);
+  if (!cfg.autoTune || !Array.isArray(bars) || bars.length < 16) {
+    return {
+      applied: false,
+      regime: 'MANUAL',
+      atrPts: null,
+      adx: null,
+      deadChop: false,
+      config: cfg,
+      summary: cfg.autoTune ? 'Warming up ATR/ADX (using base rules)' : 'Manual rules active',
+    };
+  }
+  const ind = computeIndicators(bars.slice(-60));
+  const atrPts = ind.atr != null && ind.atr > 0 ? ind.atr / 100 : null;
+  const adx = ind.adx != null ? Number(ind.adx) : null;
+  if (atrPts == null) {
+    return { applied: false, regime: 'WARMUP', atrPts: null, adx, deadChop: false, config: cfg, summary: 'ATR warming up' };
+  }
+  const is5m = cfg.candleSize === '5m';
+  const deadMinAtr = is5m ? 2.0 : 1.0;
+  const calmMaxAtr = is5m ? 5.0 : 2.5;
+  const volatileMinAtr = is5m ? 9.0 : 4.5;
+  const deadChop = atrPts < deadMinAtr;
+  const regime = deadChop
+    ? 'DEAD_CHOP'
+    : atrPts >= volatileMinAtr
+      ? 'VOLATILE'
+      : atrPts <= calmMaxAtr
+        ? 'CALM'
+        : 'NORMAL';
+  const roundHalf = (v) => Math.round(v * 2) / 2;
+  const stopLossPts = roundHalf(Math.max(4, Math.min(14, atrPts * 1.2)));
+  const breakevenPts = roundHalf(Math.max(5, stopLossPts * 1.1));
+  const adverseFlipPts = roundHalf(Math.max(3.5, stopLossPts * 0.85));
+  const givebackMinBufferPts = roundHalf(Math.max(3, stopLossPts * 0.5));
+  const timeStopMinutes = is5m
+    ? regime === 'VOLATILE' ? 10 : regime === 'CALM' ? 20 : 15
+    : regime === 'VOLATILE' ? 5 : regime === 'CALM' ? 9 : 7;
+  const isTrending = adx != null && adx >= 25;
+  const isChoppy = adx != null && adx < 20;
+  const minVolRatio = isTrending ? 1.15 : isChoppy ? 1.3 : 1.2;
+  const maxTradesPerDay = isChoppy ? 6 : isTrending ? 10 : 8;
+  const minEntryScore = isChoppy ? 75 : isTrending ? 65 : 70;
+  const tunedCfg = {
+    ...cfg,
+    stopLossPts,
+    breakevenPts,
+    adverseFlipPts,
+    givebackMinBufferPts,
+    timeStopMinutes,
+    minVolRatio,
+    maxTradesPerDay,
+    minEntryScore,
+  };
+  return {
+    applied: true,
+    regime,
+    atrPts: Number(atrPts.toFixed(2)),
+    adx: adx != null ? Number(adx.toFixed(1)) : null,
+    deadChop,
+    config: tunedCfg,
+    summary: `${regime} · ATR ₹${atrPts.toFixed(1)}${adx != null ? ` · ADX ${adx.toFixed(0)}` : ''} → SL ${stopLossPts} · BE ${breakevenPts} · Flip ${adverseFlipPts} · Time ${timeStopMinutes}m · Vol ${minVolRatio}x · Cap ${maxTradesPerDay}T`,
   };
 }
 
@@ -485,6 +556,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     maxDrawdownInr: 0,
   };
   let pos = null;
+  let lastTuning = null;
   const trades = [];
   const equityCurve = [];
   const exitReasons = {};
@@ -501,9 +573,10 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     const barCloseMs = ts + (cfg.candleSize === '5m' ? 300000 : 60000);
 
     if (pos) {
+      const pCfg = pos.tradeConfig || cfg;
       const heldBar = pos.side === 'CE' ? row.ce : row.pe;
       const oppBar = pos.side === 'CE' ? row.pe : row.ce;
-      const oppPrior = (pos.side === 'CE' ? peHistory : ceHistory).slice(-(cfg.breakoutLookback + 1), -1);
+      const oppPrior = (pos.side === 'CE' ? peHistory : ceHistory).slice(-(pCfg.breakoutLookback + 1), -1);
       const oppBreakout =
         oppPrior.length >= 2 &&
         oppBar.close > oppBar.open &&
@@ -512,7 +585,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
       // Check protective stop first (conservative intra-bar assumption)
       const beforeHigh = pos.highWatermarkPaise;
       let exitRes = null;
-      const parentFlip = checkParentFlipExit(pos, parentInfo, cfg);
+      const parentFlip = checkParentFlipExit(pos, parentInfo, pCfg);
       if (heldBar.low <= pos.stopPaise) {
         const fillPx = Math.min(pos.stopPaise, heldBar.open > 0 ? heldBar.open : pos.stopPaise);
         exitRes = { exit: true, reason: pos.stopPaise > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', exitPaise: fillPx };
@@ -520,10 +593,10 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
         exitRes = { exit: true, reason: parentFlip.reason, exitPaise: heldBar.close };
       } else {
         // Check target hit intra-bar
-        if (cfg.targetPts > 0 && heldBar.high >= pos.entryPaise + Math.round(cfg.targetPts * 100)) {
-          exitRes = { exit: true, reason: 'TARGET_HIT', exitPaise: pos.entryPaise + Math.round(cfg.targetPts * 100) };
+        if (pCfg.targetPts > 0 && heldBar.high >= pos.entryPaise + Math.round(pCfg.targetPts * 100)) {
+          exitRes = { exit: true, reason: 'TARGET_HIT', exitPaise: pos.entryPaise + Math.round(pCfg.targetPts * 100) };
         } else {
-          exitRes = evaluateScalpExit(pos, heldBar, cfg, barCloseMs, oppBreakout);
+          exitRes = evaluateScalpExit(pos, heldBar, pCfg, barCloseMs, oppBreakout);
         }
       }
 
@@ -577,15 +650,23 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
 
     // End-of-day cutoff check for flat state
     if (istMinutesOfDay(ts) >= 15 * 60 + 5) continue;
-    const lock = checkScalpLocks(state, cfg, ts);
+    const ceTune = computeAdaptiveScalpParams(ceHistory, cfg);
+    const peTune = computeAdaptiveScalpParams(peHistory, cfg);
+    const activeTune = ceTune.applied ? ceTune : peTune;
+    lastTuning = activeTune;
+    if (activeTune.applied && activeTune.deadChop) continue;
+    const stepCfg = activeTune.applied ? activeTune.config : cfg;
+    const lock = checkScalpLocks(state, stepCfg, ts);
     if (!lock.allowed) continue;
 
-    const signal = evaluateScalpEntry(ceHistory, peHistory, cfg, { now: ts, parentInfo });
+    const signal = evaluateScalpEntry(ceHistory, peHistory, stepCfg, { now: ts, parentInfo });
     if (signal.side) {
       const entryBar = signal.side === 'CE' ? row.ce : row.pe;
-      const tick = Math.max(1, cfg.tickSizePaise || 5);
+      const tradeTune = signal.side === 'CE' ? ceTune : peTune;
+      const tradeCfg = tradeTune.applied ? tradeTune.config : stepCfg;
+      const tick = Math.max(1, tradeCfg.tickSizePaise || 5);
       const entryPaise = Math.ceil(entryBar.close / tick) * tick;
-      const stopPaise = Math.floor((entryPaise - Math.round(cfg.stopLossPts * 100)) / tick) * tick;
+      const stopPaise = Math.floor((entryPaise - Math.round(tradeCfg.stopLossPts * 100)) / tick) * tick;
       pos = {
         side: signal.side,
         triggerType: signal.triggerType,
@@ -594,6 +675,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
         entryIndexPaise: parentInfo?.ltpPaise || null,
         highWatermarkPaise: entryPaise,
         stopPaise,
+        tradeConfig: tradeCfg,
       };
     }
   }
@@ -642,6 +724,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     candleSize: cfg.candleSize,
     barsProcessed: paired.length,
     config: cfg,
+    autoTuning: lastTuning,
     metrics: {
       trades: trades.length,
       wins: wins.length,
@@ -667,6 +750,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
 module.exports = {
   DEFAULT_CONFIG,
   normalizeConfig,
+  computeAdaptiveScalpParams,
   normalizeBars,
   istMinutesOfDay,
   isAllowedSessionTime,

@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   normalizeConfig,
+  computeAdaptiveScalpParams,
   isAllowedSessionTime,
   checkScalpLocks,
   evaluateParentIndex,
@@ -237,4 +238,37 @@ test('expiry multi-day helpers pick weekdays, daily ATM strike and aggregate P&L
   assert.equal(agg.bestDay.date, '2027-01-01');
   assert.equal(agg.worstDay.date, '2026-12-31');
   assert.equal(agg.profitFactor, 3.5);
+});
+
+test('computeAdaptiveScalpParams scales SL/BE/Flip/Time/Cap automatically from ATR & ADX', () => {
+  const baseTs = ist('10:00');
+  // Volatile 5m bars (~10 pt range -> VOLATILE regime, SL ~12, BE ~13, Flip ~10)
+  const volBars = Array.from({ length: 32 }, (_, i) => ({
+    timestamp: baseTs + i * 300000,
+    open: 15000 + (i % 2 === 0 ? 0 : 400),
+    high: 15600 + (i % 2 === 0 ? 200 : 600),
+    low: 14600 + (i % 2 === 0 ? 0 : 200),
+    close: 15200 + (i % 2 === 0 ? 300 : -100),
+    volume: 1000,
+  }));
+  const volTune = computeAdaptiveScalpParams(volBars, { candleSize: '5m', autoTune: true });
+  assert.equal(volTune.applied, true);
+  assert.equal(volTune.regime, 'VOLATILE');
+  assert.ok(volTune.config.stopLossPts >= 9);
+  assert.ok(volTune.config.breakevenPts > volTune.config.stopLossPts);
+  assert.ok(volTune.config.adverseFlipPts < volTune.config.stopLossPts);
+
+  // Dead chop 5m bars (~1 pt range -> DEAD_CHOP blocks entries!)
+  const deadBars = Array.from({ length: 32 }, (_, i) => ({
+    timestamp: baseTs + i * 300000,
+    open: 15000, high: 15100, low: 14980, close: 15020, volume: 500,
+  }));
+  const deadTune = computeAdaptiveScalpParams(deadBars, { candleSize: '5m', autoTune: true });
+  assert.equal(deadTune.regime, 'DEAD_CHOP');
+  assert.equal(deadTune.deadChop, true);
+
+  // autoTune: false leaves manual values untouched
+  const manual = computeAdaptiveScalpParams(volBars, { candleSize: '5m', autoTune: false, stopLossPts: 5 });
+  assert.equal(manual.applied, false);
+  assert.equal(manual.config.stopLossPts, 5);
 });
