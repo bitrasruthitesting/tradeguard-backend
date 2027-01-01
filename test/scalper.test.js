@@ -640,3 +640,75 @@ test('evaluateDonchian10 breaks cleanly above/below 10-bar Spot channel and reje
   const late = evaluateDonchian10([...flat10, { timestamp: ist('15:00'), open: 2500500, high: 2504000, low: 2500300, close: 2503800, volume: 0 }]);
   assert.equal(late.side, null);
 });
+
+test('runDonchian10Backtest enforces maxDailyLossInr and maxConsecutiveLosses parity locks', () => {
+  const { runDonchian10Backtest, normalizeDonchian10Config } = require('../src/scalperLab');
+  // 0 = auto maxDailyLossInr; explicit 0 for maxConsecutiveLosses = off
+  const autoCfg = normalizeDonchian10Config({ lots: 1, maxDailyLossInr: 0, maxConsecutiveLosses: 0 });
+  assert.ok(autoCfg.maxDailyLossInr >= 500);
+  assert.equal(autoCfg.maxConsecutiveLosses, 0);
+  assert.equal(autoCfg.applyRiskLocks, true);
+
+  // Build 1 day with TWO clear Donchian-10 CE breakouts that BOTH immediately stop out
+  const daySpot = [];
+  const ce5m = [];
+  const pe5m = [];
+  const start = Date.parse('2027-01-01T09:15:00+05:30');
+  for (let i = 0; i < 40; i += 1) {
+    const ts = start + i * 300000;
+    let open = 2500000;
+    let high = 2501000;
+    let low = 2499000;
+    let close = 2500200;
+    let ceOpen = 12000;
+    let ceHigh = 12100;
+    let ceLow = 11900;
+    let ceClose = 12000;
+    if (i === 12) {
+      // Breakout #1 up
+      open = 2500500; high = 2503000; low = 2500400; close = 2502800;
+      ceOpen = 12000; ceHigh = 12200; ceLow = 12000; ceClose = 12200;
+    } else if (i === 13) {
+      // Immediate stop-out
+      ceOpen = 12200; ceHigh = 12200; ceLow = 11000; ceClose = 11100;
+    } else if (i === 28) {
+      // Breakout #2 up (past bar 12 channel too)
+      open = 2501000; high = 2505000; low = 2500900; close = 2504800;
+      ceOpen = 12000; ceHigh = 12200; ceLow = 12000; ceClose = 12200;
+    } else if (i === 29) {
+      // Immediate stop-out
+      ceOpen = 12200; ceHigh = 12200; ceLow = 11000; ceClose = 11100;
+    }
+    daySpot.push({ timestamp: ts, open, high, low, close, volume: 0 });
+    ce5m.push({ timestamp: ts, open: ceOpen, high: ceHigh, low: ceLow, close: ceClose, volume: 1000 });
+    pe5m.push({ timestamp: ts, open: 12000, high: 12100, low: 11900, close: 12000, volume: 1000 });
+  }
+  const bundle = { date: '2027-01-01', weekday: 'Fri', selectedStrike: 25000, dayOpenSpot: 25000, ce5m, pe5m };
+
+  // With both locks loose -> takes both losing trades
+  const unlocked = runDonchian10Backtest({
+    allSpot5m: daySpot,
+    dayBundles: [bundle],
+    config: { lots: 1, stopLossPts: 7, breakevenPts: 8, maxTradesPerDay: 4, maxDailyLossInr: 10000, maxConsecutiveLosses: 0 },
+  });
+  assert.equal(unlocked.days[0].metrics.trades, 2);
+  assert.equal(unlocked.days[0].metrics.lockedBy, null);
+
+  // With maxConsecutiveLosses=1 -> locks after 1st loss
+  const streakLocked = runDonchian10Backtest({
+    allSpot5m: daySpot,
+    dayBundles: [bundle],
+    config: { lots: 1, stopLossPts: 7, breakevenPts: 8, maxTradesPerDay: 4, maxDailyLossInr: 10000, maxConsecutiveLosses: 1 },
+  });
+  assert.equal(streakLocked.days[0].metrics.trades, 1);
+  assert.equal(streakLocked.days[0].metrics.lockedBy, 'CONSECUTIVE_LOSS_LOCK');
+
+  // With tight maxDailyLossInr=500 -> locks after 1st loss (-527 <= -500)
+  const lossLocked = runDonchian10Backtest({
+    allSpot5m: daySpot,
+    dayBundles: [bundle],
+    config: { lots: 1, stopLossPts: 7, breakevenPts: 8, maxTradesPerDay: 4, maxDailyLossInr: 500, maxConsecutiveLosses: 0 },
+  });
+  assert.equal(lossLocked.days[0].metrics.trades, 1);
+  assert.equal(lossLocked.days[0].metrics.lockedBy, 'DAILY_LOSS_LOCK');
+});

@@ -12,7 +12,7 @@ const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
 const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
 const { normalizeS1Config } = require('./scalperStrategy1');
-const { normalizeLabConfig } = require('./scalperLab');
+const { normalizeLabConfig, normalizeDonchian10Config } = require('./scalperLab');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -486,7 +486,7 @@ app.post('/api/scalper/backtest-donchian10', appAuth.requireOwnerSession, async 
     const days = Number(payload.days || 5);
     const fromDate = payload.fromDate ? String(payload.fromDate) : null;
     const toDate = payload.toDate ? String(payload.toDate) : null;
-    const effectiveCfg = normalizeLabConfig(payload.config || {});
+    const effectiveCfg = normalizeDonchian10Config(payload.config || {});
     const cacheParams = fromDate && toDate
       ? { fromDate, toDate, expiry, config: effectiveCfg }
       : { asOfDate: keyDate, expiry, days, config: effectiveCfg };

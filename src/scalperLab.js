@@ -11,6 +11,7 @@ const {
   estimatedChargesInr,
   computeScalpStopPaise,
 } = require('./scalperEngine');
+const mongoStore = require('./mongoStore');
 const { calcEma } = require('./scalperPatterns');
 const { emaSeries } = require('./scalperStrategy1');
 
@@ -66,6 +67,31 @@ function normalizeLabConfig(input = {}) {
     tickSizePaise: 5,
     breakevenOffsetPts: 1,
     givebackMinBufferPts: 3.5,
+  };
+}
+
+// Same risk-lock normalization as Live Scalper (scalperEngine.js) so Donchian-10
+// Backtest & Live match 1-for-1 on Max Loss ₹ and Max Consec Losses.
+function normalizeDonchian10Config(input = {}) {
+  const base = normalizeLabConfig(input);
+  const defaults = mongoStore.getRiskDefaultsSync
+    ? mongoStore.getRiskDefaultsSync()
+    : { scalperMaxLossPerLotInr: 1200, scalperMinAutoMaxLossInr: 2000, scalperMaxConsecutiveLosses: 3 };
+  const perLot = Math.max(100, Math.min(500000, Number(defaults.scalperMaxLossPerLotInr) || 1200));
+  const minAuto = Math.max(500, Math.min(500000, Number(defaults.scalperMinAutoMaxLossInr) || 2000));
+  const rawMaxLoss = Number(input.maxDailyLossInr);
+  const maxDailyLossInr = input.maxDailyLossInr !== '' && input.maxDailyLossInr != null && Number.isFinite(rawMaxLoss) && rawMaxLoss > 0
+    ? rawMaxLoss
+    : Math.max(minAuto, base.lots * perLot);
+  const rawConsec = Number(input.maxConsecutiveLosses);
+  const maxConsecutiveLosses = input.maxConsecutiveLosses !== '' && input.maxConsecutiveLosses != null && Number.isFinite(rawConsec) && rawConsec >= 0
+    ? Math.round(Math.min(20, rawConsec))
+    : Math.round(Math.max(0, Math.min(20, Number(defaults.scalperMaxConsecutiveLosses ?? 3))));
+  return {
+    ...base,
+    maxDailyLossInr,
+    maxConsecutiveLosses,
+    applyRiskLocks: true,
   };
 }
 
@@ -306,6 +332,9 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
   let netPnlInr = 0;
   let peakEq = 0;
   let maxDrawdownInr = 0;
+  let consecutiveLosses = 0;
+  let lockedBy = null;
+  let lockedReason = '';
   const trades = [];
 
   const closeTrade = (exitOptPaise, exitTime, reason) => {
@@ -316,6 +345,8 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
     grossPnlInr = Number((grossPnlInr + gross).toFixed(2));
     chargesInr = Number((chargesInr + charges).toFixed(2));
     netPnlInr = Number((netPnlInr + net).toFixed(2));
+    if (net < 0) consecutiveLosses += 1;
+    else if (net > 0) consecutiveLosses = 0;
     peakEq = Math.max(peakEq, netPnlInr);
     maxDrawdownInr = Math.max(maxDrawdownInr, peakEq - netPnlInr);
     trades.push({
@@ -494,6 +525,39 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
       }
 
       if (side) {
+        if (cfg.applyRiskLocks) {
+          if (netPnlInr <= -cfg.maxDailyLossInr) {
+            lockedBy = 'DAILY_LOSS_LOCK';
+            lockedReason = `Daily max loss reached (₹${netPnlInr.toFixed(0)} ≤ −₹${cfg.maxDailyLossInr.toFixed(0)})`;
+            side = null;
+          } else if (cfg.maxConsecutiveLosses > 0 && consecutiveLosses >= cfg.maxConsecutiveLosses) {
+            lockedBy = 'CONSECUTIVE_LOSS_LOCK';
+            lockedReason = `Consecutive-loss lock (${consecutiveLosses}/${cfg.maxConsecutiveLosses})`;
+            side = null;
+          } else {
+            const remainingRiskInr = Math.max(0, cfg.maxDailyLossInr + netPnlInr);
+            const minRiskNeeded = cfg.roundTripChargesPerTradeInr + cfg.quantity * 3;
+            if (remainingRiskInr < minRiskNeeded) {
+              lockedBy = 'DAILY_LOSS_LOCK';
+              lockedReason = `Remaining budget (₹${remainingRiskInr.toFixed(0)}) too small for safe 3pt SL`;
+              side = null;
+            } else {
+              const netRoom = Math.max(0, remainingRiskInr - cfg.roundTripChargesPerTradeInr);
+              const maxSlPts = Math.floor((netRoom / cfg.quantity) * 2) / 2;
+              if (maxSlPts < 3) {
+                lockedBy = 'DAILY_LOSS_LOCK';
+                lockedReason = `Remaining budget too small for safe 3pt SL`;
+                side = null;
+              } else if (maxSlPts < slPts) {
+                slPts = maxSlPts;
+                note = `${note} · SL capped ${slPts}pt`;
+              }
+            }
+          }
+        }
+      }
+
+      if (side) {
         const optBar = side === 'CE' ? ceBar : peBar;
         if (optBar.close > 0) {
           const tick = cfg.tickSizePaise || 5;
@@ -541,6 +605,8 @@ function runSingle5mStrategy({ strategy, date, daySpot, dayCe, dayPe, priorDay, 
       netPnlInr,
       maxDrawdownInr: Number(maxDrawdownInr.toFixed(2)),
       profitFactor: sumLoss > 0 ? Number((sumWin / sumLoss).toFixed(2)) : sumWin > 0 ? 99 : 0,
+      lockedBy,
+      lockedReason,
     },
     trades,
   };
@@ -727,7 +793,7 @@ function evaluateDonchian10(spotBars = [], opts = {}) {
 }
 
 function runDonchian10Backtest({ allSpot5m = [], dayBundles = [], config = {} }) {
-  const cfg = normalizeLabConfig(config);
+  const cfg = normalizeDonchian10Config(config);
   const spot5 = normalizeBars(allSpot5m);
   const strat = LAB_STRATEGIES.find((s) => s.id === 'DONCHIAN_10') || {
     id: 'DONCHIAN_10',
@@ -758,6 +824,7 @@ function runDonchian10Backtest({ allSpot5m = [], dayBundles = [], config = {} })
 module.exports = {
   LAB_STRATEGIES,
   normalizeLabConfig,
+  normalizeDonchian10Config,
   computePriorDayOHLC,
   evaluateDonchian10,
   runDonchian10Backtest,

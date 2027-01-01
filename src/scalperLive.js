@@ -21,7 +21,7 @@ const {
 } = require('./scalperEngine');
 const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 const { normalizeS1Config, runStrategy1Day } = require('./scalperStrategy1');
-const { normalizeLabConfig, evaluateDonchian10, runDonchian10Backtest, runStrategyLab } = require('./scalperLab');
+const { normalizeLabConfig, normalizeDonchian10Config, evaluateDonchian10, runDonchian10Backtest, runStrategyLab } = require('./scalperLab');
 const { resampleCandles } = require('./scalperPatterns');
 
 const POLL_MS = Math.max(3000, Number(process.env.SCALPER_POLL_MS || 4000));
@@ -1256,7 +1256,7 @@ async function backtestAllStrategies({ expiry = null, days = 5, fromDate = null,
 }
 
 async function backtestDonchian10({ expiry = null, days = 5, fromDate = null, toDate = null, config = {} } = {}) {
-  const cfg = normalizeLabConfig(config);
+  const cfg = normalizeDonchian10Config(config);
   const useCustom = Boolean(fromDate && toDate);
   const count = Math.max(1, Math.min(35, Math.round(Number(days) || 5)));
   const meta = await marketData.contracts('NIFTY', null, true);
