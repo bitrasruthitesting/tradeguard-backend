@@ -518,3 +518,36 @@ test('mid-range scorer qualifies strong OI+ADX+VWAP momentum, blocks exhausted s
   assert.equal(sig.triggerPaise,18000);
   assert.match(sig.entryReason,/Mid-range momentum re-entry/);
 });
+
+test('trailing falls back to cancel-and-replace when SAHI reports order is not in a modifiable state',async t=>{
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  let modCalls=0,cancelled=null,placed=null,ordersCall=0;
+  t.mock.method(orders,'modifyOrder',async()=>{
+    modCalls++;
+    throw new Error('order is not in a modifiable state');
+  });
+  t.mock.method(orders,'cancelOrder',async id=>{cancelled=id;});
+  t.mock.method(orders,'placeOrder',async body=>{
+    placed=body;
+    return {order_id:'stop-new'};
+  });
+  t.mock.method(orders,'orders',async()=>{
+    ordersCall++;
+    if(ordersCall===1) return {orders:[{order_id:'stop-old',symbol:'NIFTYCE',order_type:'SL-LMT',status:'Trigger Pending',qty:195,filled_qty:0,product:'I',trigger_price:10690}]};
+    if(ordersCall===2) return {orders:[{order_id:'stop-old',symbol:'NIFTYCE',order_type:'SL-LMT',status:'CANCELLED',qty:195,filled_qty:0,product:'I',trigger_price:10690}]};
+    return {orders:[{order_id:'stop-new',symbol:'NIFTYCE',order_type:'SL-LMT',status:'Open',qty:195,filled_qty:0,product:'I',trigger_price:16550}]};
+  });
+  const plan={enabled:true,state:'POSITION_PROTECTED',market:'NIFTY',entrySide:'CE',entryOrderSymbol:'NIFTYCE',
+    contract:{CE:{id:1,symbol:'NIFTYCE'}},stopOrderId:'stop-old',filledQty:195,fillPricePaise:15900,
+    activeStopPaise:10690,positionProduct:'I',
+    effectiveTargetsPaise:[18500,21100,23700,26300,28900,30000,33000],config:{tickSizePaise:5}};
+  await trailStopOnLiveTick(plan,{instrument_id:1,last_trade_price:18705});
+  assert.equal(modCalls,2);
+  assert.equal(cancelled,'stop-old');
+  assert.equal(placed.order_type,'SL-LMT');
+  assert.equal(placed.trigger_price,16550);
+  assert.equal(placed.qty,195);
+  assert.equal(plan.stopOrderId,'stop-new');
+  assert.equal(plan.activeStopPaise,16550);
+  assert.equal(plan.state,'POSITION_PROTECTED');
+});

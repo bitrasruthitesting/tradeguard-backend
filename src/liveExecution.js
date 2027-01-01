@@ -927,12 +927,13 @@ async function protectFilled(
       existingBracket.stop.qty ?? existingBracket.stop.quantity ?? 0,
     );
     if (brokerStopTrigger < stop.trigger || brokerQty !== requiredStopQty) {
-      await sahiOrders.modifyOrder(existingStopId, {
-        order_type: "SL-LMT",
-        qty: requiredStopQty,
-        price: stop.limit,
-        trigger_price: stop.trigger,
-      });
+      stopOrderId = await modifyStopSafe(
+        plan,
+        existingStopId,
+        stop,
+        brokerQty !== requiredStopQty ? requiredStopQty : null,
+        product,
+      );
     }
   } else {
     const response = await sahiOrders.placeOrder({
@@ -1647,13 +1648,24 @@ function effectiveTargetsFor(
     .filter((value) => Number.isSafeInteger(value) && value > entryPricePaise);
 }
 
-async function modifyStopSafe(orderId, prices) {
+async function modifyStopSafe(
+  plan,
+  orderId,
+  prices,
+  qtyOverride = null,
+  productOverride = null,
+) {
+  const baseBody = {
+    ...(qtyOverride ? { qty: qtyOverride } : {}),
+    price: prices.limit,
+    trigger_price: prices.trigger,
+  };
   try {
-    return await sahiOrders.modifyOrder(orderId, {
+    await sahiOrders.modifyOrder(orderId, {
       order_type: "SL-LMT",
-      price: prices.limit,
-      trigger_price: prices.trigger,
+      ...baseBody,
     });
+    return String(orderId);
   } catch (err) {
     if (!/not in a modifiable state/i.test(String(err?.message || ""))) throw err;
     const book = extractOrders(await sahiOrders.orders());
@@ -1663,13 +1675,50 @@ async function modifyStopSafe(orderId, prices) {
       throw new Error(`Stop order ${orderId} is not modifiable (status: ${st}). Check SAHI order book.`);
     }
     try {
-      return await sahiOrders.modifyOrder(orderId, {
+      await sahiOrders.modifyOrder(orderId, baseBody);
+      return String(orderId);
+    } catch (retryErr) {
+      if (!/not in a modifiable state/i.test(String(retryErr?.message || ""))) {
+        const details = `${existing.order_type || "?"}/${existing.status || "?"}, exchId=${existing.exchange_order_id ?? "null"}, trig=${existing.trigger_price ?? 0}`;
+        throw new Error(`${retryErr.message} (stop ${orderId}: ${details})`);
+      }
+      // SAHI genuinely refuses PUT modification of this resting SL-LMT stop.
+      // Cancel and confirm first (so zero double-order / margin conflict), then
+      // immediately place the replacement stop at the new level.
+      const symbol = plan.entryOrderSymbol || existing.symbol || existing.trading_symbol;
+      const existingQty = Number(existing.qty ?? existing.quantity ?? 0);
+      const existingFilled = Number(existing.filled_qty ?? existing.filled_quantity ?? 0);
+      const qty = qtyOverride
+        ? Number(qtyOverride) - existingFilled
+        : Math.max(0, existingQty - existingFilled || Number(plan.filledQty || 0));
+      const product = orderProduct(existing, productOverride || plan.positionProduct);
+      if (!symbol || !(qty > 0)) {
+        throw new Error(`Cannot cancel-and-replace stop ${orderId}: missing symbol or remaining qty.`);
+      }
+      await cancelAndVerify(orderId);
+      const replacement = await sahiOrders.placeOrder({
+        exchange_segment: plan.market === "NIFTY" ? "NFO" : "MCX",
+        symbol,
+        txn_type: "S",
+        qty,
+        order_type: "SL-LMT",
+        product,
+        validity: "DAY",
         price: prices.limit,
         trigger_price: prices.trigger,
       });
-    } catch (retryErr) {
-      const details = `${existing.order_type || "?"}/${existing.status || "?"}, exchId=${existing.exchange_order_id ?? "null"}, trig=${existing.trigger_price ?? 0}`;
-      throw new Error(`${retryErr.message} (stop ${orderId}: ${details})`);
+      const ids = Array.isArray(replacement?.order_ids)
+        ? replacement.order_ids.map(String)
+        : replacement?.order_id
+          ? [String(replacement.order_id)]
+          : [];
+      if (ids.length !== 1) {
+        throw new Error(
+          `Cancelled stop ${orderId}, but replacement SL-LMT did not return a single order ID. Protect ${symbol} (${qty}) in SAHI immediately.`,
+        );
+      }
+      plan.stopOrderId = ids[0];
+      return ids[0];
     }
   }
 }
@@ -1720,10 +1769,11 @@ async function trailStopOnLiveTick(plan, tick) {
       highWatermarkPaise,
       message: `Live tick trail is advancing the SAHI stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
     });
-    await modifyStopSafe(plan.stopOrderId, prices);
+    const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
+    plan.stopOrderId = updatedStopId;
     const confirmedOrders = extractOrders(await sahiOrders.orders());
     const confirmedStop = confirmedOrders?.find(
-      (item) => String(item.order_id) === String(plan.stopOrderId),
+      (item) => String(item.order_id) === String(updatedStopId),
     );
     const confirmedTriggerPaise = Number(
       confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
@@ -2633,10 +2683,11 @@ async function pollPlan(plan, check) {
       return;
     }
     const prices = stopPrices(requestedTriggerPaise, plan.config.tickSizePaise);
-    await modifyStopSafe(plan.stopOrderId, prices);
+    const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
+    plan.stopOrderId = updatedStopId;
     const confirmedOrders = extractOrders(await sahiOrders.orders());
     const confirmedStop = confirmedOrders?.find(
-      (item) => String(item.order_id) === String(plan.stopOrderId),
+      (item) => String(item.order_id) === String(updatedStopId),
     );
     const confirmedTriggerPaise = Number(
       confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
@@ -3025,10 +3076,11 @@ async function pollPlan(plan, check) {
           highWatermarkPaise,
           message: `Modifying the SAHI protective stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
         });
-        await modifyStopSafe(plan.stopOrderId, prices);
+        const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
+        plan.stopOrderId = updatedStopId;
         const confirmedOrders = extractOrders(await sahiOrders.orders());
         const confirmedStop = confirmedOrders?.find(
-          (row) => String(row.order_id) === String(plan.stopOrderId),
+          (row) => String(row.order_id) === String(updatedStopId),
         );
         const confirmedTriggerPaise = Number(
           confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
