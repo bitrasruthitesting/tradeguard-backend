@@ -12,7 +12,7 @@ const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
 const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
 const { normalizeS1Config } = require('./scalperStrategy1');
-const { LAB_STRATEGIES, normalizeLabConfig, normalizeDonchian10Config } = require('./scalperLab');
+const { LAB_ROUND, LAB_STRATEGIES, normalizeLabConfig, normalizeDonchian10Config } = require('./scalperLab');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -523,8 +523,8 @@ app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, r
     const toDate = payload.toDate ? String(payload.toDate) : null;
     const effectiveCfg = normalizeLabConfig(payload.config || {});
     const cacheParams = fromDate && toDate
-      ? { fromDate, toDate, expiry, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length }
-      : { asOfDate: keyDate, expiry, days, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length };
+      ? { fromDate, toDate, expiry, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length, labRound: LAB_ROUND }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length, labRound: LAB_ROUND };
     const paramsHash = mongoStore.hashReportParams('SCALPER_LAB', cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport('SCALPER_LAB', paramsHash);
