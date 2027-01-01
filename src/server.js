@@ -12,6 +12,7 @@ const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
 const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
 const { normalizeS1Config } = require('./scalperStrategy1');
+const { normalizeLabConfig } = require('./scalperLab');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -470,6 +471,41 @@ app.post('/api/scalper/backtest-s1', appAuth.requireOwnerSession, async (req, re
       paramsHash,
       params: cacheParams,
       metrics: result.summary || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
+
+app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const keyDate = mongoStore.todayIST();
+    const expiry = String(payload.expiry || '');
+    const days = Number(payload.days || 5);
+    const fromDate = payload.fromDate ? String(payload.fromDate) : null;
+    const toDate = payload.toDate ? String(payload.toDate) : null;
+    const effectiveCfg = normalizeLabConfig(payload.config || {});
+    const cacheParams = fromDate && toDate
+      ? { fromDate, toDate, expiry, config: effectiveCfg }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg };
+    const paramsHash = mongoStore.hashReportParams('SCALPER_LAB', cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('SCALPER_LAB', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = await scalperLive.backtestAllStrategies({ ...payload, fromDate, toDate, config: effectiveCfg });
+    const rangeTag = fromDate && toDate ? `${fromDate}..${toDate}` : `${days}d`;
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'SCALPER_LAB',
+      keyDate: toDate || keyDate,
+      label: `All 10 Lab ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · #1 ${result.winner?.id || '—'}`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.winner ? { totalNetPnlInr: result.winner.netPnlInr, totalTrades: result.winner.totalTrades, winRatePct: result.winner.winRatePct } : null,
       result,
     });
     res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });

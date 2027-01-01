@@ -570,3 +570,48 @@ test('Strategy 1 (15m All-Touch) enforces 09:15-10:00 window, all-4 touch, 50pt 
   assert.equal(dayRes.trades[0].optionPts, 15);
   assert.equal(dayRes.trades[0].spotSlPts, 34); // candle 24988..25022 = 34pt < 50pt, > 15pt
 });
+
+test('runStrategyLab executes all 10 strategies side-by-side and ranks leaderboard by Net P&L', () => {
+  const { runStrategyLab, LAB_STRATEGIES } = require('../src/scalperLab');
+  const { resampleCandles } = require('../src/scalperPatterns');
+  const allSpot5m = [];
+  const prevBase = Date.parse('2026-12-31T09:15:00+05:30');
+  for (let i = 0; i < 40; i += 1) {
+    const p = 2500000 + Math.sin(i * 0.4) * 3000;
+    allSpot5m.push([prevBase + i * 300000, p, p + 800, p - 800, p + 100, 0]);
+  }
+  const dayBase = Date.parse('2027-01-01T09:15:00+05:30');
+  const ce5m = [];
+  const pe5m = [];
+  for (let i = 0; i < 65; i += 1) {
+    const ts = dayBase + i * 300000;
+    const p = 2500000 + Math.sin(i * 0.25) * 6000 + i * 120;
+    allSpot5m.push([ts, p, p + 1200, p - 900, p + 250, 0]);
+    const cp = 12000 + i * 35;
+    const pp = Math.max(2000, 12000 - i * 25);
+    ce5m.push([ts, cp, cp + 350, cp - 200, cp + 120, 2000 + (i % 5) * 500]);
+    pe5m.push([ts, pp, pp + 250, pp - 200, pp - 80, 1800 + (i % 4) * 400]);
+  }
+  const norm = (arr) => arr.map(([timestamp, open, high, low, close, volume]) => ({ timestamp, open, high, low, close, volume }));
+  const res = runStrategyLab({
+    allSpot5m: norm(allSpot5m),
+    allSpot15m: resampleCandles(norm(allSpot5m), 900000),
+    dayBundles: [{
+      date: '2027-01-01',
+      weekday: 'Fri',
+      selectedStrike: 25000,
+      dayOpenSpot: 25000,
+      ce5m: norm(ce5m),
+      pe5m: norm(pe5m),
+      ce15m: resampleCandles(norm(ce5m), 900000),
+      pe15m: resampleCandles(norm(pe5m), 900000),
+    }],
+    config: { lots: 1, stopLossPts: 7, breakevenPts: 8, targetPts: 0, maxTradesPerDay: 4 },
+  });
+  assert.equal(res.leaderboard.length, LAB_STRATEGIES.length);
+  assert.equal(res.leaderboard.length, 10);
+  assert.ok(res.leaderboard[0].rank === 1 && res.winner);
+  for (let i = 1; i < res.leaderboard.length; i += 1) {
+    assert.ok(res.leaderboard[i - 1].summary.totalNetPnlInr >= res.leaderboard[i].summary.totalNetPnlInr);
+  }
+});
