@@ -867,7 +867,7 @@ function recentWeekdaysIST(todayDate, count = 5) {
   return out.reverse();
 }
 
-function weekdaysBetweenIST(fromDate, toDate, maxDays = 20) {
+function weekdaysBetweenIST(fromDate, toDate, maxDays = 35) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(toDate || ''))) {
     throw Object.assign(new Error('Provide valid From and To dates (YYYY-MM-DD).'), { status: 400 });
   }
@@ -970,7 +970,7 @@ function aggregateExpiryDays(dayResults = []) {
 async function backtestExpiryDays({ expiry = null, days = 5, fromDate = null, toDate = null, config = {} } = {}) {
   const normalized = normalizeConfig(config);
   const useCustom = Boolean(fromDate && toDate);
-  const count = Math.max(1, Math.min(20, Math.round(Number(days) || 5)));
+  const count = Math.max(1, Math.min(35, Math.round(Number(days) || 5)));
   const meta = await marketData.contracts('NIFTY', null, true);
   const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
   if (!targetExpiry) {
@@ -983,7 +983,7 @@ async function backtestExpiryDays({ expiry = null, days = 5, fromDate = null, to
     throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
   }
   const dates = useCustom
-    ? weekdaysBetweenIST(String(fromDate), String(toDate), 20)
+    ? weekdaysBetweenIST(String(fromDate), String(toDate), 35)
     : recentWeekdaysIST(mongoStore.todayIST(), count);
   const rangeFrom = Date.parse(`${dates[0]}T00:00:00+05:30`);
   const rangeTo = Math.min(Date.now(), Date.parse(`${dates[dates.length - 1]}T16:00:00+05:30`));
@@ -1018,10 +1018,21 @@ async function backtestExpiryDays({ expiry = null, days = 5, fromDate = null, to
     }
     const from = Date.parse(`${d}T00:00:00+05:30`);
     const to = Math.min(Date.now(), Date.parse(`${d}T16:00:00+05:30`));
-    if (i > 0) await new Promise((r) => setTimeout(r, 150));
+    if (i > 0) await new Promise((r) => setTimeout(r, dates.length > 10 ? 220 : 150));
+    const fetchWithRetry = async (opts) => {
+      try {
+        return await marketData.candles(opts);
+      } catch (err) {
+        if (err?.status === 429 || /rate limit/i.test(String(err?.message || ''))) {
+          await new Promise((r) => setTimeout(r, 1500));
+          return marketData.candles(opts);
+        }
+        throw err;
+      }
+    };
     try {
-      const ce = await marketData.candles({ instrumentId: chosen.CE.id, size: normalized.candleSize, from, to, oi: true });
-      const pe = await marketData.candles({ instrumentId: chosen.PE.id, size: normalized.candleSize, from, to, oi: true });
+      const ce = await fetchWithRetry({ instrumentId: chosen.CE.id, size: normalized.candleSize, from, to, oi: true });
+      const pe = await fetchWithRetry({ instrumentId: chosen.PE.id, size: normalized.candleSize, from, to, oi: true });
       if (!(ce.candles?.length) || !(pe.candles?.length)) {
         skippedDates.push({ date: d, reason: 'No candles (holiday / no data)' });
         continue;

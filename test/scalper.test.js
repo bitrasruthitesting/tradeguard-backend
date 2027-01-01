@@ -513,10 +513,12 @@ test('detectBuyDipSellRise and detectEmaRibbon identify dip bounces, overextensi
   assert.ok(pb.qualified, true);
 });
 
-test('weekdaysBetweenIST returns Mon-Fri dates in custom range and rejects invalid or huge ranges', () => {
-  const days = weekdaysBetweenIST('2026-12-24', '2026-12-30', 20);
+test('weekdaysBetweenIST returns Mon-Fri dates in custom range including a full month', () => {
+  const days = weekdaysBetweenIST('2026-12-24', '2026-12-30', 35);
   // 2026-12-24 Thu, 25 Fri, (26 Sat, 27 Sun skipped), 28 Mon, 29 Tue, 30 Wed
   assert.deepEqual(days, ['2026-12-24', '2026-12-25', '2026-12-28', '2026-12-29', '2026-12-30']);
-  assert.throws(() => weekdaysBetweenIST('2026-12-30', '2026-12-24', 20), /before/i);
+  const decFull = weekdaysBetweenIST('2026-12-01', '2026-12-31', 35);
+  assert.equal(decFull.length, 23); // all 23 weekdays of Dec 2026
+  assert.throws(() => weekdaysBetweenIST('2026-12-30', '2026-12-24', 35), /before/i);
   assert.throws(() => weekdaysBetweenIST('2026-12-01', '2026-12-31', 10), /10 weekdays/i);
 });
