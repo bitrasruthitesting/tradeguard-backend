@@ -466,3 +466,55 @@ test('protectFilled accepts an existing broker profit-locking stop above entry p
   assert.equal(plan.activeStopPaise,16550);
   assert.equal(plan.stopOrderId,'s-profit');
 });
+
+test('mid-range scorer qualifies strong OI+ADX+VWAP momentum, blocks exhausted spikes, and triggers LTP+5',()=>{
+  const {evaluateMidRange,computeIndicators}=require('../src/midRangeReentry');
+  const {liveReentrySignal}=require('../src/liveExecution');
+  const start=Date.parse('2027-01-01T09:15:00+05:30');
+  // Clean 35-bar uptrend on CE with rising OI, steady downtrend on PE with rising OI (writing).
+  const ceBars=Array.from({length:35},(_,i)=>({
+    timestamp:start+i*300000,
+    open:14000+i*100,high:14200+i*100,low:13950+i*100,close:14150+i*100,
+    volume:200+i*5,openInterest:100000+i*2500
+  }));
+  const peBars=Array.from({length:35},(_,i)=>({
+    timestamp:start+i*300000,
+    open:12000-i*120,high:12050-i*120,low:11800-i*120,close:11850-i*120,
+    volume:200,openInterest:100000+i*2000
+  }));
+  const ind=computeIndicators(ceBars);
+  assert.ok(ind.adx!=null && ind.adx>=22);
+  assert.ok(ind.plus>ind.minus);
+  // Mid-range between High (15900) and T1 (18500): LTP 17300, room = 1200 paise (₹12).
+  const res=evaluateMidRange({
+    entryBars:ceBars,breakBars:peBars,
+    entryQuote:{average_price:16000},breakQuote:{average_price:9500},
+    entryLtp:17500,breakLtp:8000,entryHighPaise:15900,breakLowPaise:10690,
+    targetsAboveHigh:[18500,21100,23700]
+  });
+  assert.equal(res.qualified,true);
+  assert.ok(res.score>=75);
+  // Exhausted spike bar (>2.5x ATR) must block mid-range chasing.
+  const exh=evaluateMidRange({
+    entryBars:ceBars,breakBars:peBars,
+    entryQuote:{average_price:16000},breakQuote:{average_price:9500},
+    entryLtp:17500,breakLtp:8000,entryHighPaise:15900,breakLowPaise:10690,
+    targetsAboveHigh:[18500,21100,23700],
+    formingEntryBar:{high:18200,low:16500}
+  });
+  assert.equal(exh.exhausted,true);
+  assert.equal(exh.qualified,false);
+  // End-to-end liveReentrySignal picks LTP + ₹5 (18000) when qualified (below T1 18500).
+  const now=Date.parse('2027-01-01T11:10:00+05:30');
+  const plan={market:'NIFTY',state:'MONITORING',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:1,lotSize:65,tickSizePaise:5,highPaise:15900,lowPaise:10690,
+      targetsPaise:[18500,21100,23700,26300,28900,30000,33000],estimatedRoundTripCostsInr:20,slippagePaisePerUnit:0}};
+  const quotes={data:{
+    1:{last_trade_price:17500,last_trade_time:now,average_price:16000},
+    2:{last_trade_price:8000,last_trade_time:now,average_price:9500}
+  }};
+  const sig=liveReentrySignal(plan,plan.contract,quotes,{CE:ceBars,PE:peBars},now);
+  assert.equal(sig.triggerPaise,18000);
+  assert.match(sig.entryReason,/Mid-range momentum re-entry/);
+});

@@ -7,6 +7,9 @@ const liveArm = require("./liveArm");
 const liveStreams = require("./sahiLiveStreams");
 const { runBacktest } = require("./backtestEngine");
 const strategyEngine = require("./strategyEngine");
+const { evaluateMidRange } = require("./midRangeReentry");
+const midRangeEnabled = () =>
+  String(process.env.LIVE_MID_RANGE_REENTRY ?? "true").toLowerCase() !== "false";
 const {
   buyTriggerLimitPrices,
   sellStopLimitPrice,
@@ -257,10 +260,37 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
   const targetsAboveHigh = level.targetsPaise.filter(
     (value) => value > level.highPaise,
   );
-  const rawTrigger =
-    ltp < level.highPaise
-      ? level.highPaise
-      : (targetsAboveHigh.find((value) => value > ltp) ?? null);
+  const nextTarget = targetsAboveHigh.find((value) => value > ltp) ?? null;
+  let rawTrigger = ltp < level.highPaise ? level.highPaise : nextTarget;
+  let entryReason = "Broker-flat live breakout re-entry pre-armed at next configured rung";
+  let midRange = null;
+  if (midRangeEnabled() && ltp > level.highPaise && nextTarget) {
+    const breakQuote = quoteFor(quotes, pair[breakSide].id);
+    const entryQuote = quoteFor(quotes, pair[entrySide].id);
+    const formingEntryBar = liveStreams.formingCandle(
+      pair[entrySide].id,
+      Math.floor(now / 300000) * 300000,
+    );
+    midRange = evaluateMidRange({
+      entryBars: history?.[entrySide] || [],
+      breakBars: history?.[breakSide] || [],
+      entryQuote,
+      breakQuote,
+      entryLtp: ltp,
+      breakLtp: prices[breakSide],
+      entryHighPaise: level.highPaise,
+      breakLowPaise: session.levels[breakSide].lowPaise,
+      minimumBreakPaise: session.minimumBreakBelowLowPaise,
+      targetsAboveHigh,
+      formingEntryBar,
+    });
+    plan.lastMidRangeScore = { ...midRange, side: entrySide };
+    const candidateTrigger = ltp + session.alreadyAboveHighOffsetPaise;
+    if (midRange.qualified && candidateTrigger < nextTarget) {
+      rawTrigger = candidateTrigger;
+      entryReason = `Mid-range momentum re-entry (score ${midRange.score}/${midRange.threshold}: ${midRange.notes.join(", ")})`;
+    }
+  }
   if (!rawTrigger) return null;
   const tickPaise = Number(plan.config.tickSizePaise || 5);
   const triggerPaise = Math.ceil(rawTrigger / tickPaise) * tickPaise;
@@ -282,7 +312,8 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
     stopPaise,
     isReentry: true,
     orderReady: true,
-    entryReason: "Broker-flat live breakout re-entry pre-armed at next configured rung",
+    midRangeScore: midRange,
+    entryReason,
   };
 }
 
@@ -2098,6 +2129,7 @@ function buildLiveTracking(plan, quotes, session = null, now = Date.now()) {
         }
       : null,
     sessionPosition: Boolean(session?.position),
+    midRangeScore: plan.lastMidRangeScore || null,
     mode: prev?.mode || "FIRST_ENTRY_WATCH",
     nextMove: "",
   };
@@ -2240,8 +2272,8 @@ async function pollPlan(plan, check) {
   const to = now;
   const ids = [plan.contract.CE.id, plan.contract.PE.id];
   const [ce, pe, quotes, snapshot] = await Promise.all([
-    marketData.candles({ instrumentId: ids[0], size: "5m", from, to }),
-    marketData.candles({ instrumentId: ids[1], size: "5m", from, to }),
+    marketData.candles({ instrumentId: ids[0], size: "5m", from, to, oi: true }),
+    marketData.candles({ instrumentId: ids[1], size: "5m", from, to, oi: true }),
     marketData.quotes(ids),
     getBrokerSnapshot(),
   ]);
@@ -2420,6 +2452,9 @@ async function pollPlan(plan, check) {
     const entryLow = Number(
       plan.config.legs?.[plan.entrySide]?.lowPaise ?? plan.config.lowPaise,
     );
+    const entryHigh = Number(
+      plan.config.legs?.[plan.entrySide]?.highPaise ?? plan.config.highPaise,
+    );
     const entryLegAtOrBelowLow = entryLtp > 0 && entryLtp <= entryLow;
     const reentryCutoff =
       Boolean(plan.entryIsReentry) &&
@@ -2427,6 +2462,67 @@ async function pollPlan(plan, check) {
     const partialFill = Number(
       order?.filled_qty ?? order?.filled_quantity ?? order?.filledQty ?? 0,
     );
+    const resetToHigh =
+      Boolean(order && isActive(order)) &&
+      partialFill === 0 &&
+      !cancellation &&
+      !quoteInvalidated &&
+      !entryLegAtOrBelowLow &&
+      !reentryCutoff &&
+      Number(plan.triggerPaise || 0) > entryHigh &&
+      entryLtp > 0 &&
+      entryLtp < entryHigh;
+    if (resetToHigh) {
+      const resetEntrySide = plan.entrySide;
+      const resetBreakSide = plan.breakSide;
+      await cancelAndVerify(plan.entryOrderId);
+      const fresh = await getBrokerSnapshot();
+      await trackedEntryStatus(plan, fresh);
+      if (plan.entryOrderId) return;
+      const minBreak = Number(strategyEngine.DEFAULTS.minimumBreakBelowLowPaise);
+      const oppConfirmed = breakLtp > 0 && breakLtp < breakLow - minBreak;
+      if (oppConfirmed && entryLtp > entryLow && resetEntrySide && resetBreakSide) {
+        const session = strategyEngine.createSession(plan.config);
+        const tickPaise = Number(plan.config.tickSizePaise || 5);
+        const highTrigger = Math.ceil(entryHigh / tickPaise) * tickPaise;
+        const stopPaise = strategyEngine.structureStop(
+          session,
+          plan.latestStrategyHistory || { CE: [], PE: [] },
+          resetEntrySide,
+          highTrigger,
+        );
+        if (stopPaise > 0 && stopPaise < highTrigger) {
+          const resetSignal = {
+            type: "REENTRY_RESET_TO_HIGH",
+            intrabarLiveReentry: true,
+            timestamp: Math.floor(now / 300000) * 300000,
+            entrySide: resetEntrySide,
+            breakSide: resetBreakSide,
+            quantity: session.risk.quantity,
+            triggerPaise: highTrigger,
+            stopPaise,
+            isReentry: true,
+            orderReady: true,
+            entryReason: "Price fell below High while higher order was pending; cancelled and re-entered at High",
+          };
+          await persist(plan, {
+            state: "MONITORING",
+            entryOrderId: null,
+            entryIsReentry: false,
+            message: `Price fell below High (₹${paiseToRupees(entryLtp).toFixed(2)} < ₹${paiseToRupees(entryHigh).toFixed(2)}); cancelled pending higher order and resetting to High ₹${paiseToRupees(highTrigger).toFixed(2)}.`,
+          });
+          await sendEntry(plan, resetSignal, quotes);
+          return;
+        }
+      }
+      await persist(plan, {
+        state: "MONITORING",
+        entryOrderId: null,
+        entryIsReentry: false,
+        message: `Price fell below High (₹${paiseToRupees(entryLtp).toFixed(2)} < ₹${paiseToRupees(entryHigh).toFixed(2)}); cancelled pending higher order. Watching for a fresh confirmed High setup.`,
+      });
+      return;
+    }
     if (order && partialFill > 0) {
       if (isActive(order)) await cancelAndVerify(plan.entryOrderId);
       await protectFilled(
