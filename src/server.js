@@ -12,7 +12,7 @@ const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
 const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
 const { normalizeS1Config } = require('./scalperStrategy1');
-const { normalizeLabConfig, normalizeDonchian10Config } = require('./scalperLab');
+const { LAB_STRATEGIES, normalizeLabConfig, normalizeDonchian10Config } = require('./scalperLab');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -523,8 +523,8 @@ app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, r
     const toDate = payload.toDate ? String(payload.toDate) : null;
     const effectiveCfg = normalizeLabConfig(payload.config || {});
     const cacheParams = fromDate && toDate
-      ? { fromDate, toDate, expiry, config: effectiveCfg }
-      : { asOfDate: keyDate, expiry, days, config: effectiveCfg };
+      ? { fromDate, toDate, expiry, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg, strategyCount: LAB_STRATEGIES.length };
     const paramsHash = mongoStore.hashReportParams('SCALPER_LAB', cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport('SCALPER_LAB', paramsHash);
@@ -537,7 +537,7 @@ app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, r
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER_LAB',
       keyDate: toDate || keyDate,
-      label: `All 20 Lab ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · #1 ${result.winner?.id || '—'}`,
+      label: `All ${LAB_STRATEGIES.length} Lab ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · #1 ${result.winner?.id || '—'}`,
       paramsHash,
       params: cacheParams,
       metrics: result.winner ? { totalNetPnlInr: result.winner.netPnlInr, totalTrades: result.winner.totalTrades, winRatePct: result.winner.winRatePct } : null,
