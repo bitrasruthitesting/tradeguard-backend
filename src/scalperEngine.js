@@ -6,6 +6,7 @@ const {
   hasBearishDivergence,
 } = require('./midRangeReentry');
 const mongoStore = require('./mongoStore');
+const { analyzeScalperStructure } = require('./scalperPatterns');
 
 const TIMEFRAME_PRESETS = Object.freeze({
   '5m': Object.freeze({
@@ -55,7 +56,6 @@ const DEFAULT_CONFIG = Object.freeze({
   maxUpperWickRatio: 0.35,
   rsiMin: 52,
   rsiMax: 82,
-  skipLunchChop: true,
   maxTradesPerDay: 5,
   maxConsecutiveLosses: 3,
   lossPauseAfter: 2,
@@ -72,6 +72,10 @@ const DEFAULT_CONFIG = Object.freeze({
   parentFlipPts: 15,
   minEntryScore: 70,
   autoTune: true,
+  usePatterns: true,
+  enableRollover: true,
+  maxRolloversPerDay: 2,
+  useBreakoutCandleSl: false,
 });
 
 function normalizeConfig(input = {}) {
@@ -126,7 +130,6 @@ function normalizeConfig(input = {}) {
     maxUpperWickRatio: num(input.maxUpperWickRatio, DEFAULT_CONFIG.maxUpperWickRatio, 0.05, 0.9),
     rsiMin: num(input.rsiMin, DEFAULT_CONFIG.rsiMin, 20, 80),
     rsiMax: num(input.rsiMax, DEFAULT_CONFIG.rsiMax, 55, 95),
-    skipLunchChop: input.skipLunchChop !== false,
     maxTradesPerDay: Math.round(num(input.maxTradesPerDay, preset.maxTradesPerDay, 1, 50)),
     maxConsecutiveLosses: Math.round(num(input.maxConsecutiveLosses, defaults.scalperMaxConsecutiveLosses, 0, 20)),
     lossPauseAfter: Math.round(num(input.lossPauseAfter, DEFAULT_CONFIG.lossPauseAfter, 1, 10)),
@@ -145,6 +148,10 @@ function normalizeConfig(input = {}) {
     parentFlipPts: num(input.parentFlipPts, preset.parentFlipPts, 5, 100),
     minEntryScore: Math.round(num(input.minEntryScore, DEFAULT_CONFIG.minEntryScore, 40, 100)),
     autoTune: input.autoTune !== false,
+    usePatterns: input.usePatterns !== false,
+    enableRollover: input.enableRollover !== false,
+    maxRolloversPerDay: Math.round(num(input.maxRolloversPerDay, DEFAULT_CONFIG.maxRolloversPerDay, 0, 10)),
+    useBreakoutCandleSl: input.useBreakoutCandleSl === true,
   };
 }
 
@@ -261,13 +268,10 @@ function istMinutesOfDay(timestampMs) {
   return d.getUTCHours() * 60 + d.getUTCMinutes();
 }
 
-function isAllowedSessionTime(timestampMs, cfg) {
+function isAllowedSessionTime(timestampMs) {
   const mins = istMinutesOfDay(timestampMs);
   // Skip opening 5 min noise (09:15 - 09:20) and cutoff >= 15:05 IST
   if (mins < 9 * 60 + 20 || mins >= 15 * 60 + 5) return { ok: false, reason: 'Outside scalping session window (09:20–15:05 IST)' };
-  if (cfg.skipLunchChop && mins >= 12 * 60 + 15 && mins < 13 * 60 + 15) {
-    return { ok: false, reason: 'Lunch chop filter active (12:15–13:15 IST)' };
-  }
   return { ok: true, reason: '' };
 }
 
@@ -345,6 +349,7 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   const ema20 = computeEma(bars.slice(-40).map((b) => b.close), 20);
   const ind = computeIndicators(bars);
   const bearDiv = hasBearishDivergence(bars);
+  const structure = cfg.usePatterns !== false ? analyzeScalperStructure(bars) : null;
 
   const recentVols = bars.slice(-6, -1).map((b) => b.volume).filter((v) => Number.isFinite(v) && v > 0);
   const avgVol = recentVols.length >= 3 ? recentVols.reduce((s, v) => s + v, 0) / recentVols.length : 0;
@@ -355,6 +360,18 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   const microBreakout = bar.close > priorHigh;
   const vwapReclaim = vwap !== null && prev.close <= vwap && bar.close > vwap;
   const emaReclaim = ema20 !== null && prev.close <= ema20 && bar.close > ema20;
+  const ema9FibBull = Boolean(structure?.ema9FibBreak?.direction === 'BULL');
+  const smcBullTrigger = Boolean(
+    structure?.smc &&
+    (structure.smc.choch === 'BULL' ||
+      structure.smc.bos === 'BULL' ||
+      structure.smc.liquiditySweep === 'BULL_SWEEP' ||
+      structure.smc.rangeBreak === 'UP' ||
+      structure.bullTags?.includes('BULL_OB_RETEST')),
+  );
+  const buyOnDip = Boolean(structure?.dipRise?.action === 'BUY_ON_DIP');
+  const vwapPullback = Boolean(structure?.vwapPullback?.qualified);
+  const reversalTrigger = Boolean((structure?.reversalBullish || smcBullTrigger || buyOnDip || vwapPullback) && body > 0);
   const aboveVwap = vwap !== null && bar.close >= vwap;
   const aboveEma20 = ema20 !== null && bar.close >= ema20;
   const trendAbove = vwap === null && ema20 === null ? true : aboveVwap || aboveEma20;
@@ -363,12 +380,17 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   const rsiOk = ind.rsi === null ? true : ind.rsi >= Math.min(cfg.rsiMin, 50) && ind.rsi <= cfg.rsiMax && !bearDiv;
   const diOk = ind.plus === null || ind.minus === null ? true : ind.plus > ind.minus;
   const spreadOk = spreadPaise === null ? true : spreadPaise <= Math.round(cfg.maxSpreadPts * 100);
+  const patternBearBlock = Boolean(structure?.bearWarning);
 
-  // Weighted 100-pt scalper score (avoids missing textbook afternoon breakouts
-  // solely because full-day session VWAP or lagging DI+ hasn't flipped yet).
+  // Weighted 100-pt scalper score incorporating:
+  //   - Micro-breakout / VWAP reclaim / EMA20 reclaim / 9 EMA + Fib Pivot breakout
+  //   - Candle types & reversal patterns (Hammer, Engulfing, Morning Star, Double Bottom)
+  //   - Top-down MTF alignment (H1 trend -> M15 levels -> M5 confirmation)
   let score = 0;
   if (microBreakout) score += 35;
+  else if (ema9FibBull) score += 32;
   else if (vwapReclaim || emaReclaim) score += 28;
+  else if (reversalTrigger) score += 28;
   if (candleStrong) score += 20;
   else if (candleOk) score += 10;
   if (volStrong) score += 15;
@@ -376,27 +398,55 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   if (trendAbove) score += 10;
   if (rsiOk) score += 10;
   if (diOk) score += 10;
+  if (structure) score = Math.min(100, score + Math.min(25, structure.bullScoreBonus || 0));
 
   const threshold = Number(cfg.minEntryScore || 70);
-  const hasTrigger = microBreakout || vwapReclaim || emaReclaim;
+  const hasTrigger = microBreakout || vwapReclaim || emaReclaim || ema9FibBull || reversalTrigger;
+  const triggerType = vwapPullback && !microBreakout
+    ? 'VWAP_PULLBACK'
+    : buyOnDip && !microBreakout && !smcBullTrigger
+      ? 'BUY_ON_DIP'
+    : smcBullTrigger && structure?.smc?.choch === 'BULL'
+      ? 'SMC_BULL_CHOCH'
+    : smcBullTrigger && structure?.smc?.liquiditySweep === 'BULL_SWEEP'
+      ? 'SMC_LIQ_SWEEP'
+      : smcBullTrigger && structure?.smc?.bos === 'BULL'
+        ? 'SMC_BULL_BOS'
+        : smcBullTrigger && structure?.bullTags?.includes('BULL_OB_RETEST')
+          ? 'SMC_OB_RETEST'
+          : microBreakout
+            ? 'MICRO_BREAKOUT'
+            : ema9FibBull
+              ? `EMA9_FIB_${structure.ema9FibBreak.levelName}`
+              : vwapReclaim
+                ? 'VWAP_RECLAIM'
+                : emaReclaim
+                  ? 'EMA20_RECLAIM'
+                  : smcBullTrigger && structure?.smc?.rangeBreak === 'UP'
+                    ? 'RANGE_BREAK_UP'
+                    : reversalTrigger
+                      ? `REVERSAL_${structure.patternTag}`
+                      : 'NONE';
   const qualified =
     hasTrigger &&
     body > 0 &&
-    candleOk &&
+    (candleOk || reversalTrigger) &&
     spreadOk &&
     !bearDiv &&
+    !patternBearBlock &&
     score >= threshold;
 
   const reasons = [];
   if (!hasTrigger) reasons.push(`No break > ₹${(priorHigh / 100).toFixed(2)}`);
   if (body <= 0) reasons.push('Red bar');
-  else if (!candleOk) reasons.push(`Weak body/wick`);
+  else if (!candleOk && !reversalTrigger) reasons.push('Weak body/wick');
+  if (patternBearBlock) reasons.push(structure.dipRise?.blockChase ? structure.dipRise.reason : `Bearish ${structure.bearTags[0] || 'pattern'}`);
   if (!trendAbove) reasons.push('Below VWAP & EMA20');
   if (volRatio !== null && !volStrong) reasons.push(`Vol ${volRatio.toFixed(2)}x`);
   if (!rsiOk) reasons.push(bearDiv ? 'RSI bear div' : `RSI ${ind.rsi?.toFixed(0)}`);
   if (!diOk) reasons.push('DI- ≥ DI+');
   if (!spreadOk) reasons.push(`Spread ₹${(spreadPaise / 100).toFixed(2)} > ₹${cfg.maxSpreadPts.toFixed(2)}`);
-  if (hasTrigger && body > 0 && candleOk && spreadOk && !bearDiv && score < threshold) {
+  if (hasTrigger && body > 0 && (candleOk || reversalTrigger) && spreadOk && !bearDiv && !patternBearBlock && score < threshold) {
     reasons.unshift(`Score ${score}/${threshold}`);
   }
 
@@ -404,11 +454,31 @@ function scoreSide(bars, cfg, spreadPaise = null) {
     qualified,
     score,
     threshold,
-    triggerType: microBreakout ? 'MICRO_BREAKOUT' : vwapReclaim ? 'VWAP_RECLAIM' : emaReclaim ? 'EMA20_RECLAIM' : 'NONE',
+    triggerType,
+    patternTag: structure?.patternTag || 'NONE',
+    reversalBullish: Boolean(structure?.reversalBullish),
+    reversalBearish: Boolean(structure?.reversalBearish),
+    mtf: structure?.mtf || null,
+    fibPivots: structure?.fibPivots || null,
+    smc: structure?.smc || null,
+    emaRibbon: structure?.emaRibbon || null,
+    parabolicSar: structure?.parabolicSar || null,
+    orderFlow: structure?.orderFlow || null,
+    volumeProfile: structure?.volumeProfile || null,
+    vwapPullback: structure?.vwapPullback || null,
+    dipRise: structure?.dipRise || null,
+    ema9FibBreak: structure?.ema9FibBreak || null,
+    candleType: structure?.candleType || null,
+    patterns: structure?.patterns || [],
+    chartPatterns: structure?.chartPatterns || [],
+    bullTags: structure?.bullTags || [],
+    bearTags: structure?.bearTags || [],
     barClosePaise: bar.close,
+    barLowPaise: bar.low,
     priorHighPaise: priorHigh,
     vwapPaise: vwap ? Math.round(vwap) : null,
     ema20Paise: ema20 ? Math.round(ema20) : null,
+    atrPts: ind.atr != null ? Number((ind.atr / 100).toFixed(2)) : null,
     rsi: ind.rsi != null ? Number(ind.rsi.toFixed(1)) : null,
     plusDi: ind.plus != null ? Number(ind.plus.toFixed(1)) : null,
     minusDi: ind.minus != null ? Number(ind.minus.toFixed(1)) : null,
@@ -417,8 +487,10 @@ function scoreSide(bars, cfg, spreadPaise = null) {
     bodyRatio: Number(bodyRatio.toFixed(2)),
     upperWickRatio: Number(upperWickRatio.toFixed(2)),
     spreadPaise,
-    reason: qualified ? `${microBreakout ? 'Micro-breakout' : vwapReclaim ? 'VWAP reclaim' : 'EMA20 reclaim'} (score ${score}/${threshold})` : reasons.join(' · '),
-    checks: { microBreakout, vwapReclaim, emaReclaim, aboveVwap, aboveEma20, candleOk, volOk, rsiOk, diOk, spreadOk },
+    reason: qualified
+      ? `${triggerType.replaceAll('_', ' ')} (score ${score}/${threshold}${structure?.patternTag && structure.patternTag !== 'NONE' ? ` · ${structure.patternTag}` : ''})`
+      : reasons.join(' · '),
+    checks: { microBreakout, vwapReclaim, emaReclaim, ema9FibBull, reversalTrigger, aboveVwap, aboveEma20, candleOk, volOk, rsiOk, diOk, spreadOk, patternBearBlock },
   };
 }
 
@@ -457,9 +529,14 @@ function evaluateParentIndex(bars = [], liveLtpPaise = null) {
   const bearBreak = ltpPaise < priorLowPaise;
   const aboveEma = ema9 != null ? ltpPaise >= ema9 : true;
   const greenBar = bar.close >= bar.open;
+  const range = Math.max(1, bar.high - bar.low);
+  const lowerWick = Math.min(bar.open, bar.close) - bar.low;
+  const upperWick = bar.high - Math.max(bar.open, bar.close);
+  const spotBuyDip = bar.low <= priorLowPaise * 1.001 && greenBar && lowerWick >= range * 0.3;
+  const spotSellRise = bar.high >= priorHighPaise * 0.999 && !greenBar && upperWick >= range * 0.3;
   let bias = 'NEUTRAL';
-  if (bullBreak || (aboveEma && greenBar && !bearBreak)) bias = 'BULLISH';
-  else if (bearBreak || (!aboveEma && !greenBar && !bullBreak)) bias = 'BEARISH';
+  if (bullBreak || spotBuyDip || (aboveEma && greenBar && !bearBreak)) bias = 'BULLISH';
+  else if (bearBreak || spotSellRise || (!aboveEma && !greenBar && !bullBreak)) bias = 'BEARISH';
   return {
     ready: true,
     bias,
@@ -469,7 +546,8 @@ function evaluateParentIndex(bars = [], liveLtpPaise = null) {
     priorLowPaise,
     bullBreak,
     bearBreak,
-    reason: `${bias} · Spot ₹${(ltpPaise / 100).toFixed(1)} vs EMA9 ₹${ema9 ? (ema9 / 100).toFixed(1) : '—'}`,
+    spotAction: spotBuyDip ? 'BUY_ON_DIP' : spotSellRise ? 'SELL_ON_RISE' : 'NEUTRAL',
+    reason: `${bias}${spotBuyDip ? ' · Spot Buy-on-Dip' : spotSellRise ? ' · Spot Sell-on-Rise' : ''} · Spot ₹${(ltpPaise / 100).toFixed(1)} vs EMA9 ₹${ema9 ? (ema9 / 100).toFixed(1) : '—'}`,
   };
 }
 
@@ -498,7 +576,7 @@ function checkParentFlipExit(position, parentInfo, cfg) {
 
 function evaluateScalpEntry(ceBars, peBars, cfg, opts = {}) {
   const now = opts.now ?? (ceBars?.at(-1)?.timestamp || peBars?.at(-1)?.timestamp || Date.now());
-  const timeOk = isAllowedSessionTime(now, cfg);
+  const timeOk = isAllowedSessionTime(now);
   const ce = scoreSide(ceBars, cfg, opts.ceSpreadPaise ?? null);
   const pe = scoreSide(peBars, cfg, opts.peSpreadPaise ?? null);
   const parent = opts.parentInfo || null;
@@ -513,13 +591,13 @@ function evaluateScalpEntry(ceBars, peBars, cfg, opts = {}) {
     if (cfg.useParentIndex && parent?.ready && parent.bias !== 'BULLISH') {
       return { side: null, reason: `CE blocked by Parent NIFTY (${parent.bias})`, ce, pe, parent };
     }
-    return { side: 'CE', score: ce.score, triggerType: ce.triggerType, reason: ce.reason, ce, pe, parent };
+    return { side: 'CE', score: ce.score, triggerType: ce.triggerType, patternTag: ce.patternTag, reason: ce.reason, ce, pe, parent };
   }
   if (pe.qualified) {
     if (cfg.useParentIndex && parent?.ready && parent.bias !== 'BEARISH') {
       return { side: null, reason: `PE blocked by Parent NIFTY (${parent.bias})`, ce, pe, parent };
     }
-    return { side: 'PE', score: pe.score, triggerType: pe.triggerType, reason: pe.reason, ce, pe, parent };
+    return { side: 'PE', score: pe.score, triggerType: pe.triggerType, patternTag: pe.patternTag, reason: pe.reason, ce, pe, parent };
   }
   return {
     side: null,
@@ -528,6 +606,53 @@ function evaluateScalpEntry(ceBars, peBars, cfg, opts = {}) {
     pe,
     parent,
   };
+}
+
+// Reversal Roll-Over (CE <-> PE flip) shared by Live Scalper and Backtest.
+// Fires when holding one side and the opposite leg confirms a reversal pattern,
+// 9 EMA + Fib Pivot break, or strong breakout while the held leg stalls/reverses.
+function evaluateRolloverSignal(position, ceBars, peBars, cfg, opts = {}) {
+  if (!cfg.enableRollover || !position) return { rollover: false };
+  const rolloversCount = Number(opts.rolloversCount || 0);
+  if (rolloversCount >= Number(cfg.maxRolloversPerDay || 0)) return { rollover: false };
+  const now = opts.now ?? (ceBars?.at(-1)?.timestamp || peBars?.at(-1)?.timestamp || Date.now());
+  if (!isAllowedSessionTime(now).ok) return { rollover: false };
+  const heldSide = position.side;
+  const targetSide = heldSide === 'CE' ? 'PE' : 'CE';
+  const heldSpread = heldSide === 'CE' ? opts.ceSpreadPaise ?? null : opts.peSpreadPaise ?? null;
+  const targetSpread = targetSide === 'CE' ? opts.ceSpreadPaise ?? null : opts.peSpreadPaise ?? null;
+  const heldEval = scoreSide(heldSide === 'CE' ? ceBars : peBars, cfg, heldSpread);
+  const targetEval = scoreSide(targetSide === 'CE' ? ceBars : peBars, cfg, targetSpread);
+  if (!targetEval.qualified) return { rollover: false, heldEval, targetEval };
+
+  const parent = opts.parentInfo || null;
+  if (cfg.useParentIndex && parent?.ready) {
+    if (targetSide === 'CE' && parent.bias === 'BEARISH') return { rollover: false, heldEval, targetEval };
+    if (targetSide === 'PE' && parent.bias === 'BULLISH') return { rollover: false, heldEval, targetEval };
+  }
+
+  const currentLtp = Number(opts.currentLtpPaise ?? (heldSide === 'CE' ? ceBars?.at(-1)?.close : peBars?.at(-1)?.close) ?? position.entryPaise);
+  const currentGainPts = (currentLtp - Number(position.entryPaise)) / 100;
+  const heldReversing = Boolean(heldEval.reversalBearish || heldEval.ema9FibBreak?.direction === 'BEAR');
+  const strongOpposite = Boolean(
+    targetEval.reversalBullish ||
+    targetEval.ema9FibBreak?.direction === 'BULL' ||
+    targetEval.score >= targetEval.threshold + 5,
+  );
+  if (heldReversing || (strongOpposite && currentGainPts <= 2)) {
+    return {
+      rollover: true,
+      fromSide: heldSide,
+      targetSide,
+      triggerType: `ROLLOVER_${targetEval.triggerType}`,
+      patternTag: targetEval.patternTag,
+      score: targetEval.score,
+      reason: `Roll-over ${heldSide}→${targetSide} (${heldReversing ? 'held reversal' : targetEval.triggerType} · ${targetEval.patternTag})`,
+      heldEval,
+      targetEval,
+    };
+  }
+  return { rollover: false, heldEval, targetEval };
 }
 
 function computeScalpStopPaise(currentStopPaise, entryPaise, highWatermarkPaise, cfg) {
@@ -627,8 +752,8 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
   let lastTuning = null;
   let stoppedBy = null;
   let stoppedReason = '';
-  let lunchSignalsBlocked = 0;
-  let lunchTradesTaken = 0;
+  let rolloversCount = 0;
+  let patternTradesCount = 0;
   const trades = [];
   const equityCurve = [];
   const exitReasons = {};
@@ -657,6 +782,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
       // Check protective stop first (conservative intra-bar assumption)
       const beforeHigh = pos.highWatermarkPaise;
       let exitRes = null;
+      let pendingRollover = null;
       const parentFlip = checkParentFlipExit(pos, parentInfo, pCfg);
       if (heldBar.low <= pos.stopPaise) {
         const fillPx = Math.min(pos.stopPaise, heldBar.open > 0 ? heldBar.open : pos.stopPaise);
@@ -669,6 +795,29 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
           exitRes = { exit: true, reason: 'TARGET_HIT', exitPaise: pos.entryPaise + Math.round(pCfg.targetPts * 100) };
         } else {
           exitRes = evaluateScalpExit(pos, heldBar, pCfg, barCloseMs, oppBreakout);
+        }
+        // Sell-on-Rise profit bank when holding a solid gain and premium spikes into resistance w/ rejection
+        if (!exitRes.exit && pCfg.usePatterns !== false && barCloseMs > pos.openedAt) {
+          const curGainPts = (heldBar.close - Number(pos.entryPaise)) / 100;
+          if (curGainPts >= Math.max(5, pCfg.breakevenPts * 0.75)) {
+            const heldScore = scoreSide(pos.side === 'CE' ? ceHistory : peHistory, pCfg);
+            if (heldScore.dipRise?.action === 'SELL_ON_RISE') {
+              exitRes = { exit: true, reason: 'SELL_ON_RISE_EXIT', exitPaise: heldBar.close };
+            }
+          }
+        }
+        // Check Roll-Over (CE <-> PE reversal flip) when trade didn't already hit stop/target
+        if (!exitRes.exit && barCloseMs > pos.openedAt) {
+          const ro = evaluateRolloverSignal(pos, ceHistory, peHistory, pCfg, {
+            now: ts,
+            parentInfo,
+            rolloversCount,
+            currentLtpPaise: heldBar.close,
+          });
+          if (ro.rollover) {
+            exitRes = { exit: true, reason: 'ROLLOVER_FLIP_EXIT', exitPaise: heldBar.close };
+            pendingRollover = ro;
+          }
         }
       }
 
@@ -688,16 +837,18 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
           const pauseMs = state.consecutiveLosses >= cfg.lossPauseAfter
             ? Math.max(cfg.lossCooldownSeconds * 1000, cfg.lossPauseMinutes * 60 * 1000)
             : cfg.lossCooldownSeconds * 1000;
-          state.pausedUntil = barCloseMs + pauseMs;
+          state.pausedUntil = pendingRollover ? 0 : barCloseMs + pauseMs;
         } else {
           state.consecutiveLosses = 0;
-          state.pausedUntil = barCloseMs + cfg.winCooldownSeconds * 1000;
+          state.pausedUntil = pendingRollover ? 0 : barCloseMs + cfg.winCooldownSeconds * 1000;
         }
         exitReasons[exitRes.reason] = (exitReasons[exitRes.reason] || 0) + 1;
         trades.push({
           index: trades.length + 1,
           side: pos.side,
           triggerType: pos.triggerType,
+          patternTag: pos.patternTag || 'NONE',
+          isRollover: Boolean(pos.isRollover),
           entryTime: pos.openedAt,
           exitTime: barCloseMs,
           holdSeconds: Math.round((barCloseMs - pos.openedAt) / 1000),
@@ -713,6 +864,42 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
         });
         equityCurve.push({ timestamp: barCloseMs, netPnlInr: state.dayNetPnlInr });
         pos = null;
+
+        // Immediately execute Roll-Over entry into opposite leg if daily locks & risk budget allow
+        if (pendingRollover && istMinutesOfDay(ts) < 15 * 60 + 5) {
+          const roLock = checkScalpLocks(state, pCfg, ts);
+          if (roLock.allowed) {
+            const roCfg = capTradeConfigToBudget(pCfg, state);
+            if (roCfg) {
+              const roBar = pendingRollover.targetSide === 'CE' ? row.ce : row.pe;
+              const tick = Math.max(1, roCfg.tickSizePaise || 5);
+              const entryPaise = Math.ceil(roBar.close / tick) * tick;
+              let slPts = roCfg.stopLossPts;
+              if (roCfg.useBreakoutCandleSl && roBar.low > 0 && roBar.low < entryPaise) {
+                const candleSl = (entryPaise - (roBar.low - 50)) / 100;
+                slPts = Math.max(3, Math.min(roCfg.stopLossPts, Math.round(candleSl * 2) / 2));
+              }
+              const stopPaise = Math.floor((entryPaise - Math.round(slPts * 100)) / tick) * tick;
+              rolloversCount += 1;
+              if (pendingRollover.patternTag && pendingRollover.patternTag !== 'NONE') patternTradesCount += 1;
+              pos = {
+                side: pendingRollover.targetSide,
+                triggerType: pendingRollover.triggerType,
+                patternTag: pendingRollover.patternTag || 'NONE',
+                isRollover: true,
+                openedAt: barCloseMs,
+                entryPaise,
+                entryIndexPaise: parentInfo?.ltpPaise || null,
+                highWatermarkPaise: entryPaise,
+                stopPaise,
+                tradeConfig: roCfg,
+              };
+            }
+          } else if (roLock.code !== 'COOLDOWN' && !stoppedBy) {
+            stoppedBy = roLock.code;
+            stoppedReason = roLock.reason;
+          }
+        }
       } else {
         pos.highWatermarkPaise = exitRes.highWatermarkPaise;
         pos.stopPaise = Math.max(pos.stopPaise, exitRes.nextStopPaise);
@@ -737,13 +924,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
       continue;
     }
 
-    const mins = istMinutesOfDay(ts);
-    const inLunch = mins >= 12 * 60 + 15 && mins < 13 * 60 + 15;
     const signal = evaluateScalpEntry(ceHistory, peHistory, stepCfg, { now: ts, parentInfo });
-    if (!signal.side && inLunch && stepCfg.skipLunchChop) {
-      const noLunchSignal = evaluateScalpEntry(ceHistory, peHistory, { ...stepCfg, skipLunchChop: false }, { now: ts, parentInfo });
-      if (noLunchSignal.side) lunchSignalsBlocked += 1;
-    }
     if (signal.side) {
       const entryBar = signal.side === 'CE' ? row.ce : row.pe;
       const tradeTune = signal.side === 'CE' ? ceTune : peTune;
@@ -756,13 +937,20 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
         }
         continue;
       }
-      if (inLunch) lunchTradesTaken += 1;
       const tick = Math.max(1, tradeCfg.tickSizePaise || 5);
       const entryPaise = Math.ceil(entryBar.close / tick) * tick;
-      const stopPaise = Math.floor((entryPaise - Math.round(tradeCfg.stopLossPts * 100)) / tick) * tick;
+      let slPts = tradeCfg.stopLossPts;
+      if (tradeCfg.useBreakoutCandleSl && entryBar.low > 0 && entryBar.low < entryPaise) {
+        const candleSl = (entryPaise - (entryBar.low - 50)) / 100;
+        slPts = Math.max(3, Math.min(tradeCfg.stopLossPts, Math.round(candleSl * 2) / 2));
+      }
+      const stopPaise = Math.floor((entryPaise - Math.round(slPts * 100)) / tick) * tick;
+      if (signal.patternTag && signal.patternTag !== 'NONE') patternTradesCount += 1;
       pos = {
         side: signal.side,
         triggerType: signal.triggerType,
+        patternTag: signal.patternTag || 'NONE',
+        isRollover: false,
         openedAt: barCloseMs,
         entryPaise,
         entryIndexPaise: parentInfo?.ltpPaise || null,
@@ -790,6 +978,8 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
       index: trades.length + 1,
       side: pos.side,
       triggerType: pos.triggerType,
+      patternTag: pos.patternTag || 'NONE',
+      isRollover: Boolean(pos.isRollover),
       entryTime: pos.openedAt,
       exitTime: last.timestamp,
       holdSeconds: Math.max(0, Math.round((last.timestamp - pos.openedAt) / 1000)),
@@ -838,11 +1028,13 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     diagnostics: {
       maxDailyLossInr: cfg.maxDailyLossInr,
       maxConsecutiveLosses: cfg.maxConsecutiveLosses,
-      skipLunchChop: cfg.skipLunchChop,
+      enableRollover: cfg.enableRollover,
+      maxRolloversPerDay: cfg.maxRolloversPerDay,
+      rolloversCount,
+      patternTradesCount,
+      usePatterns: cfg.usePatterns,
       stoppedBy: stoppedBy || 'NONE',
       stoppedReason,
-      lunchSignalsBlocked,
-      lunchTradesTaken,
     },
     equityCurve,
     trades,
@@ -865,6 +1057,8 @@ module.exports = {
   evaluateParentIndex,
   checkParentFlipExit,
   evaluateScalpEntry,
+  evaluateRolloverSignal,
+  scoreSide,
   computeScalpStopPaise,
   evaluateScalpExit,
   runScalperBacktest,

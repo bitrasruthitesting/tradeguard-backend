@@ -390,11 +390,11 @@ app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) 
     }
     const result = await scalperLive.backtest({ ...payload, config: effectiveCfg });
     const mlTag = payload.config?.maxDailyLossInr > 0 ? `ML ₹${Math.round(effectiveCfg.maxDailyLossInr / 1000 * 10) / 10}k` : `ML auto ₹${effectiveCfg.maxDailyLossInr}`;
-    const lunchTag = effectiveCfg.skipLunchChop ? 'Lunch skip' : 'Lunch ON';
+    const roTag = effectiveCfg.enableRollover ? `RO:${effectiveCfg.maxRolloversPerDay}` : 'RO:OFF';
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER',
       keyDate,
-      label: `Scalper ${keyDate} · ${strike || '—'} · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${lunchTag}`,
+      label: `Scalper ${keyDate} · ${strike || '—'} · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${roTag}`,
       paramsHash,
       params: cacheParams,
       metrics: result.metrics || null,
@@ -421,11 +421,11 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
     }
     const result = await scalperLive.backtestExpiryDays({ ...payload, config: effectiveCfg });
     const mlTag = payload.config?.maxDailyLossInr > 0 ? `ML ₹${Math.round(effectiveCfg.maxDailyLossInr / 1000 * 10) / 10}k` : `ML auto ₹${effectiveCfg.maxDailyLossInr}`;
-    const lunchTag = effectiveCfg.skipLunchChop ? 'Lunch skip' : 'Lunch ON';
+    const roTag = effectiveCfg.enableRollover ? `RO:${effectiveCfg.maxRolloversPerDay}` : 'RO:OFF';
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER_EXPIRY',
       keyDate,
-      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${lunchTag}`,
+      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${roTag}`,
       paramsHash,
       params: cacheParams,
       metrics: result.summary || null,

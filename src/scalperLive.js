@@ -13,6 +13,8 @@ const {
   evaluateParentIndex,
   checkParentFlipExit,
   evaluateScalpEntry,
+  evaluateRolloverSignal,
+  scoreSide,
   computeScalpStopPaise,
   evaluateScalpExit,
   runScalperBacktest,
@@ -303,6 +305,8 @@ function recordClosedTrade(state, pos, exitPaise, exitReason) {
     side: pos.side,
     symbol: pos.symbol,
     triggerType: pos.triggerType,
+    patternTag: pos.patternTag || 'NONE',
+    isRollover: Boolean(pos.isRollover),
     entryTime: pos.openedAt,
     exitTime: now,
     holdSeconds: Math.round((now - pos.openedAt) / 1000),
@@ -321,7 +325,7 @@ function recordClosedTrade(state, pos, exitPaise, exitReason) {
   logEvent(state, net >= 0 ? 'WIN' : 'LOSS', `${pos.side} closed (${exitReason}) @ ₹${toRs(exitPaise).toFixed(2)} · Net ${net >= 0 ? '+' : ''}₹${net.toFixed(0)}`);
 }
 
-async function openLivePosition(state, side, triggerType, quote, tradeCfgOverride = null) {
+async function openLivePosition(state, side, triggerType, quote, tradeCfgOverride = null, meta = {}) {
   const tradeCfg = tradeCfgOverride || state.config;
   const inst = state.contract[side];
   const ask = Number(quote?.best_sells?.[0]?.price || 0);
@@ -353,7 +357,12 @@ async function openLivePosition(state, side, triggerType, quote, tradeCfgOverrid
   }
   const avgPaise = Number(filledCheck.order?.avg_price || filledCheck.order?.average_price || refPaise);
   const tickRs = toRs(tickPaise);
-  const stopTriggerPaise = Math.floor((avgPaise - paise(tradeCfg.stopLossPts)) / tickPaise) * tickPaise;
+  let effSlPts = tradeCfg.stopLossPts;
+  if (tradeCfg.useBreakoutCandleSl && meta.candleLowPaise > 0 && meta.candleLowPaise < avgPaise) {
+    const candleSl = (avgPaise - (meta.candleLowPaise - 50)) / 100;
+    effSlPts = Math.max(3, Math.min(tradeCfg.stopLossPts, Math.round(candleSl * 2) / 2));
+  }
+  const stopTriggerPaise = Math.floor((avgPaise - paise(effSlPts)) / tickPaise) * tickPaise;
   const stopLimitPaise = paise(sellStopLimitPrice({ price: toRs(stopTriggerPaise) }, tickRs));
   const stopRes = await sahiOrders.placeOrder({
     exchange_segment: 'NFO',
@@ -384,6 +393,8 @@ async function openLivePosition(state, side, triggerType, quote, tradeCfgOverrid
     side,
     symbol: inst.symbol,
     triggerType,
+    patternTag: meta.patternTag || 'NONE',
+    isRollover: Boolean(meta.isRollover),
     qty: filledQty,
     product,
     entryOrderId: buyId,
@@ -474,6 +485,50 @@ async function pollTick() {
         state.lastPollAt = now;
         return;
       }
+      // Live Sell-on-Rise profit bank when holding a solid gain and premium hits resistance with rejection
+      if (pCfg.usePatterns !== false && now - Number(pos.openedAt || 0) >= 45_000) {
+        const curGainPts = (ltp - Number(pos.entryPaise)) / 100;
+        if (curGainPts >= Math.max(5, pCfg.breakevenPts * 0.75)) {
+          const heldScore = scoreSide(pos.side === 'CE' ? state.bars.CE : state.bars.PE, pCfg);
+          if (heldScore.dipRise?.action === 'SELL_ON_RISE') {
+            await closeLivePosition(state, 'SELL_ON_RISE_EXIT', sideQ);
+            state.lastPollAt = now;
+            return;
+          }
+        }
+      }
+      // Check live Roll-Over (CE <-> PE reversal flip) when trade held >= 60s
+      if (pCfg.enableRollover && now - Number(pos.openedAt || 0) >= 60_000) {
+        const ro = evaluateRolloverSignal(pos, state.bars.CE, state.bars.PE, pCfg, {
+          now,
+          parentInfo,
+          ceSpreadPaise: state.liveQuotes.CE.spreadPaise,
+          peSpreadPaise: state.liveQuotes.PE.spreadPaise,
+          rolloversCount: state.rolloversCount || 0,
+          currentLtpPaise: ltp,
+        });
+        if (ro.rollover) {
+          logEvent(state, 'ROLLOVER', ro.reason);
+          await closeLivePosition(state, 'ROLLOVER_FLIP_EXIT', sideQ);
+          state.pausedUntil = 0; // bypass normal cooldown for immediate flip
+          const roLock = checkScalpLocks(state, pCfg, Date.now());
+          const roCfg = roLock.allowed ? capTradeConfigToBudget(pCfg, state) : null;
+          if (roCfg) {
+            state.rolloversCount = Number(state.rolloversCount || 0) + 1;
+            const targetQ = ro.targetSide === 'CE' ? ceQ : peQ;
+            const targetBar = (ro.targetSide === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
+            await openLivePosition(state, ro.targetSide, ro.triggerType, targetQ, roCfg, {
+              patternTag: ro.patternTag,
+              isRollover: true,
+              candleLowPaise: targetBar?.low || 0,
+            });
+          } else {
+            logEvent(state, 'LOCK', `Roll-over exit complete; flip entry blocked (${roLock.reason || 'budget'}).`);
+          }
+          state.lastPollAt = now;
+          return;
+        }
+      }
       const canMod = now - Number(pos.lastStopModifyAt || 0) >= 1500;
       if (exitCheck.nextStopPaise > pos.stopPaise && exitCheck.nextStopPaise < ltp && canMod) {
         await modifyStopOrReplace(state, exitCheck.nextStopPaise);
@@ -517,7 +572,11 @@ async function pollTick() {
         state.phase = 'DAILY_LOSS_LOCK';
         logEvent(state, 'LOCK', 'Remaining daily risk budget too small for a safe stop; skipping entry.');
       } else {
-        await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg);
+        const sideBar = (evaluation.side === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
+        await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg, {
+          patternTag: evaluation.patternTag,
+          candleLowPaise: sideBar?.low || 0,
+        });
       }
     }
     state.lastPollAt = now;
@@ -593,6 +652,7 @@ async function arm({ contract = null, expiry = null, dynamicStrike = false, conf
     dayNetPnlInr: 0,
     dayPeakNetPnlInr: 0,
     tradesCount: 0,
+    rolloversCount: 0,
     consecutiveLosses: 0,
     pausedUntil: 0,
     bars: { CE: [], PE: [], INDEX: [] },
@@ -756,6 +816,7 @@ function status() {
     dayNetPnlInr: active.dayNetPnlInr,
     dayPeakNetPnlInr: active.dayPeakNetPnlInr,
     tradesCount: active.tradesCount,
+    rolloversCount: active.rolloversCount || 0,
     consecutiveLosses: active.consecutiveLosses,
     locks: active.locks,
     autoTuning: active.autoTuning || null,

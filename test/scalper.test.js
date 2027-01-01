@@ -24,14 +24,13 @@ function makeBar(ts, o, h, l, c, v = 1000) {
   return [ts, o, h, l, c, v];
 }
 
-test('scalper session window skips opening 5m, lunch chop and post-15:05 IST', () => {
-  const cfg = normalizeConfig({ skipLunchChop: true });
+test('scalper session window skips opening 5m and post-15:05 IST with no lunch block', () => {
+  const cfg = normalizeConfig({});
   assert.equal(isAllowedSessionTime(ist('09:17'), cfg).ok, false);
   assert.equal(isAllowedSessionTime(ist('09:20'), cfg).ok, true);
-  assert.equal(isAllowedSessionTime(ist('12:30'), cfg).ok, false);
+  assert.equal(isAllowedSessionTime(ist('12:30'), cfg).ok, true);
   assert.equal(isAllowedSessionTime(ist('13:15'), cfg).ok, true);
   assert.equal(isAllowedSessionTime(ist('15:05'), cfg).ok, false);
-  assert.equal(isAllowedSessionTime(ist('12:30'), normalizeConfig({ skipLunchChop: false })).ok, true);
 });
 
 test('scalper entry catches clean micro-breakout, rejects long upper wick and simultaneous both-leg surge', () => {
@@ -329,7 +328,7 @@ test('risk defaults override scalper auto max loss and maxConsecutiveLosses=0 di
   assert.equal(locked.allowed, false);
   assert.equal(locked.code, 'CONSECUTIVE_LOSS_LOCK');
 
-  // Verify backtest returns diagnostics block including lunch counts & stoppedBy
+  // Verify backtest returns diagnostics block including rollover & pattern counts
   const base = Date.parse('2027-01-01T09:15:00+05:30');
   const ce = [];
   const pe = [];
@@ -338,9 +337,171 @@ test('risk defaults override scalper auto max loss and maxConsecutiveLosses=0 di
     ce.push([ts, 10000, 10100, 9950, 10050, 1000, 50000]);
     pe.push([ts, 10000, 10100, 9950, 10000, 1000, 50000]);
   }
-  const bt = runScalperBacktest({ ceCandles: ce, peCandles: pe, config: { candleSize: '5m', lots: 1, skipLunchChop: true, autoTune: false }, date: '2027-01-01' });
+  const bt = runScalperBacktest({ ceCandles: ce, peCandles: pe, config: { candleSize: '5m', lots: 1, enableRollover: true, maxRolloversPerDay: 2, autoTune: false }, date: '2027-01-01' });
   assert.ok(bt.diagnostics);
-  assert.equal(bt.diagnostics.skipLunchChop, true);
-  assert.equal(typeof bt.diagnostics.lunchSignalsBlocked, 'number');
+  assert.equal(bt.diagnostics.enableRollover, true);
+  assert.equal(bt.diagnostics.maxRolloversPerDay, 2);
+  assert.equal(typeof bt.diagnostics.rolloversCount, 'number');
   assert.equal(typeof bt.diagnostics.stoppedBy, 'string');
+});
+
+test('scalperPatterns detects Hammer, Engulfing, Double Bottom, Fib Pivots, MTF and Roll-Over flip', () => {
+  const { detectCandlePatterns, computeFibPivots, detectChartPatterns, analyzeScalperStructure } = require('../src/scalperPatterns');
+  const { evaluateRolloverSignal } = require('../src/scalperEngine');
+  const base = ist('10:00');
+  const mk = (i, o, h, l, c, v = 1000) => ({ timestamp: base + i * 60000, open: o, high: h, low: l, close: c, volume: v });
+
+  // Bullish engulfing
+  const eng = detectCandlePatterns([mk(0, 10500, 10550, 10100, 10150), mk(1, 10100, 10650, 10080, 10600)]);
+  assert.ok(eng.patterns.includes('BULL_ENGULFING'));
+  assert.equal(eng.bullish, true);
+
+  // Hammer
+  const ham = detectCandlePatterns([mk(0, 10200, 10250, 9600, 10230)]);
+  assert.ok(ham.patterns.includes('HAMMER'));
+
+  // Fibonacci Pivots ordering S3 < S2 < S1 < PP < R1 < R2 < R3
+  const fib = computeFibPivots(null, { high: 15000, low: 10000, close: 13000 });
+  assert.ok(fib.s3 < fib.s2 && fib.s2 < fib.s1 && fib.s1 < fib.pp && fib.pp < fib.r1 && fib.r1 < fib.r2 && fib.r2 < fib.r3);
+
+  // Double Bottom
+  const dbBars = [
+    mk(0, 11000, 11050, 10800, 10850),
+    mk(1, 10850, 10900, 10100, 10200),
+    mk(2, 10200, 10250, 10000, 10100), // L1
+    mk(3, 10100, 10600, 10080, 10550),
+    mk(4, 10550, 10800, 10500, 10700), // bounce
+    mk(5, 10700, 10720, 10200, 10250),
+    mk(6, 10250, 10280, 10040, 10120), // L2
+    mk(7, 10120, 10650, 10100, 10620), // reclaim
+  ];
+  const cp = detectChartPatterns(dbBars);
+  assert.ok(cp.patterns.includes('DOUBLE_BOTTOM'));
+
+  // Unified structure analyzer returns MTF + Fib + patterns cleanly
+  const struct = analyzeScalperStructure(dbBars);
+  assert.ok(['UPTREND', 'DOWNTREND', 'SIDEWAYS'].includes(struct.mtf.h1Trend));
+  assert.ok(struct.fibPivots);
+
+  // Roll-Over CE -> PE when PE breaks out strongly with volume & pattern while CE stalls
+  const cfg = normalizeConfig({ enableRollover: true, maxRolloversPerDay: 2, useParentIndex: false, usePatterns: true });
+  const ceStall = Array.from({ length: 10 }, (_, i) => mk(i, 12000, 12100, 11900, 11950, 900));
+  const peFlat = Array.from({ length: 9 }, (_, i) => mk(i, 10000, 10150, 9950, 10050, 1000));
+  const peSurge = [...peFlat, mk(9, 10040, 10750, 10020, 10700, 2200)];
+  const ro = evaluateRolloverSignal({ side: 'CE', entryPaise: 12000 }, ceStall, peSurge, cfg, { now: ist('11:00'), rolloversCount: 0, currentLtpPaise: 11950 });
+  assert.equal(ro.rollover, true);
+  assert.equal(ro.targetSide, 'PE');
+});
+
+test('detectSmcConcepts identifies Institutional Candle, BOS/CHoCH, Liquidity Sweep, Order Block and FVG', () => {
+  const { detectSmcConcepts } = require('../src/scalperPatterns');
+  const base = ist('10:00');
+  const mk = (i, o, h, l, c, v = 1000) => ({ timestamp: base + i * 60000, open: o, high: h, low: l, close: c, volume: v });
+
+  // Downtrend making lower highs/lows, then big institutional green candle breaks last lower high -> BULL_CHOCH + INST_BULL
+  const bars = [
+    mk(0, 11000, 11100, 10800, 10900, 900),
+    mk(1, 10900, 11300, 10850, 11200, 900), // H1=11300
+    mk(2, 11200, 11250, 10600, 10650, 900),
+    mk(3, 10650, 10700, 10400, 10500, 900), // L1=10400
+    mk(4, 10500, 10900, 10480, 10800, 900), // H2=10900 (< H1)
+    mk(5, 10800, 10820, 10200, 10250, 900),
+    mk(6, 10250, 10300, 10100, 10150, 900), // L2=10100 (< L1)
+    mk(7, 10150, 10400, 10120, 10350, 900),
+    mk(8, 10350, 11150, 10340, 11100, 2600), // institutional break > H2 (10900)
+  ];
+  const smc = detectSmcConcepts(bars);
+  assert.equal(smc.institutionalCandle, 'BULL');
+  assert.equal(smc.choch, 'BULL');
+  assert.ok(smc.bullTags.includes('INST_BULL'));
+  assert.ok(smc.bullTags.includes('BULL_CHOCH'));
+
+  // Liquidity sweep below swing low (10100) snapping back up with long lower wick
+  const sweepBars = [
+    ...bars.slice(0, 8),
+    mk(8, 10150, 10350, 9950, 10320, 2000),
+  ];
+  const sweep = detectSmcConcepts(sweepBars);
+  assert.equal(sweep.liquiditySweep, 'BULL_SWEEP');
+
+  // Bullish Order Block retest: red OB candle -> big impulsive green displacement -> pullback retest
+  const obBars = [
+    mk(0, 10000, 10080, 9960, 10020, 900),
+    mk(1, 10020, 10070, 9950, 10010, 900),
+    mk(2, 10010, 10060, 9940, 10000, 900),
+    mk(3, 10000, 10050, 9920, 9950, 900), // OB red candle [9920, 10050]
+    mk(4, 9950, 10600, 9940, 10550, 2400), // impulse displacement
+    mk(5, 10550, 10620, 10300, 10380, 900),
+    mk(6, 10380, 10400, 10100, 10150, 900),
+    mk(7, 10150, 10200, 9980, 10180, 1200), // retest inside OB [9920, 10050] & close green
+  ];
+  const ob = detectSmcConcepts(obBars);
+  assert.equal(ob.orderBlock?.type, 'BULL_OB');
+  assert.equal(ob.orderBlock?.retest, true);
+  assert.ok(ob.bullTags.includes('BULL_OB_RETEST'));
+});
+
+test('detectBuyDipSellRise and detectEmaRibbon identify dip bounces, overextension and 9/21/50 alignment', () => {
+  const { detectBuyDipSellRise, detectEmaRibbon } = require('../src/scalperPatterns');
+  const base = ist('10:00');
+  const mk = (i, o, h, l, c, v = 1000, oi = 50000) => ({ timestamp: base + i * 60000, open: o, high: h, low: l, close: c, volume: v, openInterest: oi });
+
+  // Steady uptrend -> controlled dip back to EMA9/21 -> green bounce with rising OI
+  const dipBars = [
+    mk(0, 10000, 10150, 9980, 10120, 1000, 50000),
+    mk(1, 10120, 10300, 10100, 10280, 1100, 50500),
+    mk(2, 10280, 10450, 10250, 10420, 1200, 51000),
+    mk(3, 10420, 10600, 10400, 10580, 1200, 51500),
+    mk(4, 10580, 10750, 10550, 10720, 1300, 52000),
+    mk(5, 10720, 10850, 10700, 10800, 1300, 52500),
+    mk(6, 10800, 10820, 10520, 10560, 950, 52400),
+    mk(7, 10560, 10610, 10420, 10480, 900, 52600),
+    mk(8, 10480, 10680, 10440, 10650, 1500, 53500), // bounce off EMA9/21
+  ];
+  const dipRes = detectBuyDipSellRise(dipBars);
+  assert.equal(dipRes.action, 'BUY_ON_DIP');
+  assert.equal(dipRes.zone, 'DISCOUNT_DIP');
+
+  // Stretched spike well above EMA9 with shooting star rejection -> SELL_ON_RISE
+  const riseBars = [
+    ...dipBars.slice(0, 8),
+    mk(8, 11400, 12100, 11350, 11520, 2200, 52000), // stretched + upper wick rejection
+  ];
+  const riseRes = detectBuyDipSellRise(riseBars);
+  assert.equal(riseRes.action, 'SELL_ON_RISE');
+  assert.equal(riseRes.blockChase, true);
+
+  // EMA 9/21/50 ribbon full bull alignment across rising bars
+  const upBars = Array.from({ length: 30 }, (_, i) => mk(i, 10000 + i * 50, 10080 + i * 50, 9990 + i * 50, 10045 + i * 50));
+  const rib = detectEmaRibbon(upBars);
+  assert.equal(rib.alignment, 'FULL_BULL');
+  assert.ok(rib.ema9Paise > rib.ema21Paise && rib.ema21Paise > rib.ema50Paise);
+
+  // Parabolic SAR tracks trend cleanly and detects bullish/bearish flips
+  const { computeParabolicSar } = require('../src/scalperPatterns');
+  const sarUp = computeParabolicSar(upBars);
+  assert.equal(sarUp.trend, 'BULL');
+  assert.ok(sarUp.sarPaise > 0 && sarUp.sarPaise < upBars[upBars.length - 1].close);
+
+  // Order Flow Delta & Volume Profile (POC / VAL / VAH)
+  const { computeOrderFlow, computeVolumeProfile } = require('../src/scalperPatterns');
+  const of = computeOrderFlow(upBars);
+  assert.equal(of.cvdSlope, 'BULL');
+  assert.ok(of.buyPressurePct >= 50 && of.buyPressurePct <= 100);
+  const vp = computeVolumeProfile(upBars);
+  assert.ok(vp.valPaise <= vp.pocPaise && vp.pocPaise <= vp.vahPaise);
+
+  // VWAP Pullback (impulse -> calm retrace to VWAP/EMA 9-15 -> bullish confirmation candle)
+  const { detectVwapPullback } = require('../src/scalperPatterns');
+  const pbBars = [
+    mk(0, 10000, 10060, 9980, 10020, 1000),
+    mk(1, 10020, 10080, 10000, 10040, 1000),
+    mk(2, 10040, 10550, 10030, 10500, 2600), // high-vol impulse above VWAP
+    mk(3, 10500, 10680, 10480, 10620, 1800),
+    mk(4, 10620, 10640, 10420, 10460, 900),
+    mk(5, 10460, 10480, 10280, 10330, 850),  // calm retrace toward VWAP/EMA9-15
+    mk(6, 10330, 10520, 10300, 10490, 1400), // first bullish confirmation candle
+  ];
+  const pb = detectVwapPullback(pbBars);
+  assert.equal(pb.qualified, true);
 });
