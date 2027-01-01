@@ -20,6 +20,7 @@ const {
   runScalperBacktest,
 } = require('./scalperEngine');
 const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
+const { normalizeS1Config, runStrategy1Day } = require('./scalperStrategy1');
 
 const POLL_MS = Math.max(3000, Number(process.env.SCALPER_POLL_MS || 4000));
 const CANDLE_REFRESH_MS = 10_000;
@@ -1073,6 +1074,110 @@ async function backtestExpiryDays({ expiry = null, days = 5, fromDate = null, to
   };
 }
 
+async function backtestStrategy1({ expiry = null, days = 5, fromDate = null, toDate = null, config = {} } = {}) {
+  const cfg = normalizeS1Config(config);
+  const useCustom = Boolean(fromDate && toDate);
+  const count = Math.max(1, Math.min(35, Math.round(Number(days) || 5)));
+  const meta = await marketData.contracts('NIFTY', null, true);
+  const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
+  if (!targetExpiry) {
+    throw Object.assign(new Error('No active NIFTY expiry available.'), { status: 400 });
+  }
+  const rows = (meta.contracts || [])
+    .filter((x) => x.expiry === targetExpiry && x.CE && x.PE)
+    .sort((a, b) => Number(a.strike) - Number(b.strike));
+  if (!rows.length) {
+    throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
+  }
+  if (!meta.indexId) {
+    throw Object.assign(new Error('NIFTY Spot Index instrument unavailable from SAHI.'), { status: 503 });
+  }
+  const dates = useCustom
+    ? weekdaysBetweenIST(String(fromDate), String(toDate), 35)
+    : recentWeekdaysIST(mongoStore.todayIST(), count);
+
+  // Pull 7 extra prior calendar days of 15m Spot candles so EMA 20 & SMA 20 are fully warmed up on day 1
+  const warmFrom = Date.parse(`${dates[0]}T00:00:00+05:30`) - 7 * 24 * 60 * 60 * 1000;
+  const rangeTo = Math.min(Date.now(), Date.parse(`${dates[dates.length - 1]}T16:00:00+05:30`));
+  const spotRes = await marketData.candles({ instrumentId: meta.indexId, size: '15m', from: warmFrom, to: rangeTo });
+  const allSpot15m = spotRes.candles || [];
+  const spotByDate = new Map();
+  for (const bar of allSpot15m) {
+    const dk = istDateOf(Array.isArray(bar) ? bar[0] : bar?.timestamp);
+    if (!spotByDate.has(dk)) spotByDate.set(dk, []);
+    spotByDate.get(dk).push(bar);
+  }
+
+  const fetchWithRetry = async (opts) => {
+    try {
+      return await marketData.candles(opts);
+    } catch (err) {
+      if (err?.status === 429 || /rate limit/i.test(String(err?.message || ''))) {
+        await new Promise((r) => setTimeout(r, 1500));
+        return marketData.candles(opts);
+      }
+      throw err;
+    }
+  };
+
+  const dayResults = [];
+  const skippedDates = [];
+  for (let i = 0; i < dates.length; i += 1) {
+    const d = dates[i];
+    const daySpot = spotByDate.get(d) || [];
+    if (!daySpot.length) {
+      skippedDates.push({ date: d, reason: 'No 15m Spot candles (holiday)' });
+      continue;
+    }
+    const first = daySpot[0];
+    const rawOpen = Number(Array.isArray(first) ? first[1] : first?.open);
+    const spotOpenRs = rawOpen > 0 ? rawOpen / 100 : Number(meta.atmReference || 0);
+    const chosen = pickDayAtmStrike(rows, spotOpenRs);
+    if (!chosen) {
+      skippedDates.push({ date: d, reason: 'No strike found' });
+      continue;
+    }
+    const from = Date.parse(`${d}T00:00:00+05:30`);
+    const to = Math.min(Date.now(), Date.parse(`${d}T16:00:00+05:30`));
+    if (i > 0) await new Promise((r) => setTimeout(r, dates.length > 10 ? 220 : 150));
+    try {
+      const ce = await fetchWithRetry({ instrumentId: chosen.CE.id, size: '15m', from, to, oi: true });
+      const pe = await fetchWithRetry({ instrumentId: chosen.PE.id, size: '15m', from, to, oi: true });
+      if (!(ce.candles?.length) || !(pe.candles?.length)) {
+        skippedDates.push({ date: d, reason: 'No 15m option candles' });
+        continue;
+      }
+      const res = runStrategy1Day({ date: d, allSpot15m, ce15m: ce.candles, pe15m: pe.candles, config: cfg });
+      const weekday = new Date(`${d}T12:00:00+05:30`).toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' });
+      dayResults.push({
+        ...res,
+        weekday,
+        selectedStrike: chosen.strike,
+        symbolCE: chosen.CE.symbol,
+        symbolPE: chosen.PE.symbol,
+        dayOpenSpot: spotOpenRs > 0 ? Number(spotOpenRs.toFixed(1)) : null,
+      });
+    } catch (err) {
+      skippedDates.push({ date: d, reason: err.message });
+    }
+  }
+
+  return {
+    strategy: 'S1_ALL_TOUCH_15M',
+    expiry: targetExpiry,
+    candleSize: '15m',
+    requestedDays: dates.length,
+    fromDate: dates[0] || null,
+    toDate: dates[dates.length - 1] || null,
+    customRange: useCustom,
+    datesChecked: dates,
+    skippedDates,
+    config: cfg,
+    summary: aggregateExpiryDays(dayResults),
+    days: dayResults,
+  };
+}
+
 module.exports = {
   arm,
   disarm,
@@ -1081,6 +1186,7 @@ module.exports = {
   status,
   backtest,
   backtestExpiryDays,
+  backtestStrategy1,
   recentWeekdaysIST,
   weekdaysBetweenIST,
   pickDayAtmStrike,

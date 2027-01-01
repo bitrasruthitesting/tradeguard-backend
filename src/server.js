@@ -11,6 +11,7 @@ const liveArm = require('./liveArm');
 const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
 const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
+const { normalizeS1Config } = require('./scalperStrategy1');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -431,6 +432,41 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
       kind: 'SCALPER_EXPIRY',
       keyDate: toDate || keyDate,
       label: `Expiry ${result.expiry} · ${rangeTag} · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${roTag}`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.summary || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
+
+app.post('/api/scalper/backtest-s1', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const keyDate = mongoStore.todayIST();
+    const expiry = String(payload.expiry || '');
+    const days = Number(payload.days || 5);
+    const fromDate = payload.fromDate ? String(payload.fromDate) : null;
+    const toDate = payload.toDate ? String(payload.toDate) : null;
+    const effectiveCfg = normalizeS1Config(payload.config || {});
+    const cacheParams = fromDate && toDate
+      ? { fromDate, toDate, expiry, config: effectiveCfg }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg };
+    const paramsHash = mongoStore.hashReportParams('SCALPER_S1', cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('SCALPER_S1', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = await scalperLive.backtestStrategy1({ ...payload, fromDate, toDate, config: effectiveCfg });
+    const rangeTag = fromDate && toDate ? `${fromDate}..${toDate}` : `${days}d`;
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'SCALPER_S1',
+      keyDate: toDate || keyDate,
+      label: `S1 15m ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · T+${effectiveCfg.targetPts}`,
       paramsHash,
       params: cacheParams,
       metrics: result.summary || null,

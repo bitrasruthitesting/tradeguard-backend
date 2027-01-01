@@ -522,3 +522,51 @@ test('weekdaysBetweenIST returns Mon-Fri dates in custom range including a full 
   assert.throws(() => weekdaysBetweenIST('2026-12-30', '2026-12-24', 35), /before/i);
   assert.throws(() => weekdaysBetweenIST('2026-12-01', '2026-12-31', 10), /10 weekdays/i);
 });
+
+test('Strategy 1 (15m All-Touch) enforces 09:15-10:00 window, all-4 touch, 50pt half SL, min 15pt SL and 10-20pt option target', () => {
+  const { normalizeS1Config, computeS1SpotStop, evaluateS1Candle, runStrategy1Day } = require('../src/scalperStrategy1');
+  const cfg = normalizeS1Config({ lots: 2, targetPts: 15, minSlPts: 15, largeCandlePts: 50, maxTradesPerDay: 3 });
+  assert.equal(cfg.targetPts, 15);
+  assert.equal(cfg.minSlPts, 15);
+
+  // Small 8pt candle -> SL raised to minimum 15 pts
+  const smallSl = computeS1SpotStop('CE', { high: 2508000, low: 2507200, close: 2507900 }, cfg);
+  assert.equal(smallSl.effectiveSlPts, 15);
+  assert.equal(smallSl.slRule, 'MIN_15PT_FLOOR');
+
+  // Huge 60pt candle -> SL cut at 50% = 30 pts
+  const bigSl = computeS1SpotStop('CE', { high: 2510000, low: 2504000, close: 2509500 }, cfg);
+  assert.equal(bigSl.effectiveSlPts, 30);
+  assert.equal(bigSl.slRule, 'HALF_50PT_CANDLE');
+
+  // Window check: 10:00 AM rejected, 09:15 AM accepted when touching all 4 lines & strong close above
+  const ind = { ema5: 2500500, ema9: 2500200, ema20: 2500000, sma20: 2499800 };
+  assert.equal(evaluateS1Candle({ timestamp: ist('10:00'), open: 2499500, high: 2502000, low: 2499400, close: 2501800 }, ind, cfg).side, null);
+  assert.equal(evaluateS1Candle({ timestamp: ist('09:15'), open: 2499600, high: 2502000, low: 2499500, close: 2501800 }, ind, cfg).side, 'CE');
+  // Misses SMA 20 -> rejected
+  assert.equal(evaluateS1Candle({ timestamp: ist('09:15'), open: 2500000, high: 2502000, low: 2499900, close: 2501800 }, ind, cfg).side, null);
+
+  // Full day replay with 25 warmup bars + 09:15 All-Touch CE hit -> exits at +15pt option target
+  const spotBars = [];
+  const prevBase = Date.parse('2026-12-31T09:15:00+05:30');
+  for (let i = 0; i < 25; i += 1) {
+    const p = 2500000;
+    spotBars.push([prevBase + i * 900000, p, p + 400, p - 400, p, 1000]);
+  }
+  spotBars.push([ist('09:15'), 2499000, 2502500, 2498800, 2502200, 2000]); // touches all 4 at 25000 & closes strongly above
+  spotBars.push([ist('09:30'), 2502200, 2504000, 2502000, 2503800, 1800]);
+  const ceBars = [
+    [ist('09:15'), 12000, 13000, 11800, 12800, 5000],
+    [ist('09:30'), 12800, 14600, 12700, 14400, 5000], // hits +15pt target (128 -> 143)
+  ];
+  const peBars = [
+    [ist('09:15'), 12000, 12200, 11000, 11200, 5000],
+    [ist('09:30'), 11200, 11400, 9800, 10000, 5000],
+  ];
+  const dayRes = runStrategy1Day({ date: '2027-01-01', allSpot15m: spotBars, ce15m: ceBars, pe15m: peBars, config: cfg });
+  assert.equal(dayRes.trades.length, 1);
+  assert.equal(dayRes.trades[0].side, 'CE');
+  assert.equal(dayRes.trades[0].exitReason, 'PREMIUM_TARGET_HIT');
+  assert.equal(dayRes.trades[0].optionPts, 15);
+  assert.equal(dayRes.trades[0].spotSlPts, 34); // candle 24988..25022 = 34pt < 50pt, > 15pt
+});
