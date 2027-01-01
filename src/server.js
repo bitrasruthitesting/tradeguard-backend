@@ -477,6 +477,41 @@ app.post('/api/scalper/backtest-s1', appAuth.requireOwnerSession, async (req, re
   } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 
+app.post('/api/scalper/backtest-donchian10', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const keyDate = mongoStore.todayIST();
+    const expiry = String(payload.expiry || '');
+    const days = Number(payload.days || 5);
+    const fromDate = payload.fromDate ? String(payload.fromDate) : null;
+    const toDate = payload.toDate ? String(payload.toDate) : null;
+    const effectiveCfg = normalizeLabConfig(payload.config || {});
+    const cacheParams = fromDate && toDate
+      ? { fromDate, toDate, expiry, config: effectiveCfg }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg };
+    const paramsHash = mongoStore.hashReportParams('SCALPER_DONCHIAN10', cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('SCALPER_DONCHIAN10', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = await scalperLive.backtestDonchian10({ ...payload, fromDate, toDate, config: effectiveCfg });
+    const rangeTag = fromDate && toDate ? `${fromDate}..${toDate}` : `${days}d`;
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'SCALPER_DONCHIAN10',
+      keyDate: toDate || keyDate,
+      label: `Donchian-10 ${result.expiry} · ${rangeTag} · ${effectiveCfg.lots}L · SL ${effectiveCfg.stopLossPts}`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.summary || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
+
 app.post('/api/scalper/backtest-lab', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const payload = req.body || {};

@@ -655,9 +655,111 @@ function runStrategyLab({ allSpot5m = [], allSpot15m = [], dayBundles = [], conf
   };
 }
 
+// Shared pure evaluator for the champion strategy: Donchian 10-Bar Fast Break.
+// Used identically by BOTH Live Scalper and Donchian 10 Backtest.
+function evaluateDonchian10(spotBars = [], opts = {}) {
+  const minBodyRatio = Number.isFinite(Number(opts.minBodyRatio)) ? Number(opts.minBodyRatio) : 0.45;
+  if (!Array.isArray(spotBars) || spotBars.length < 11) {
+    return {
+      ready: false,
+      side: null,
+      barTimestamp: null,
+      channelHighPaise: null,
+      channelLowPaise: null,
+      spotClosePaise: spotBars?.at(-1)?.close || null,
+      bodyRatio: 0,
+      reason: `Warming up Spot 5m bars (${spotBars?.length || 0}/11)`,
+    };
+  }
+  const bar = spotBars[spotBars.length - 1];
+  const ch = spotBars.slice(-11, -1);
+  const hi = Math.max(...ch.map((x) => x.high));
+  const lo = Math.min(...ch.map((x) => x.low));
+  const br = bodyRatioOf(bar);
+  const mins = istMinutesOfDay(bar.timestamp);
+  const inWindow = mins >= 9 * 60 + 30 && mins < 14 * 60 + 45;
+  if (!inWindow) {
+    return {
+      ready: true,
+      side: null,
+      barTimestamp: bar.timestamp,
+      channelHighPaise: hi,
+      channelLowPaise: lo,
+      spotClosePaise: bar.close,
+      bodyRatio: Number(br.toFixed(2)),
+      reason: 'Outside Donchian-10 window (09:30–14:45 IST)',
+    };
+  }
+  if (bar.close > hi && bar.close > bar.open && br >= minBodyRatio) {
+    return {
+      ready: true,
+      side: 'CE',
+      barTimestamp: bar.timestamp,
+      channelHighPaise: hi,
+      channelLowPaise: lo,
+      spotClosePaise: bar.close,
+      bodyRatio: Number(br.toFixed(2)),
+      reason: `Spot closed ₹${(bar.close / 100).toFixed(1)} > 10-bar High ₹${(hi / 100).toFixed(1)} (body ${(br * 100).toFixed(0)}%)`,
+    };
+  }
+  if (bar.close < lo && bar.close < bar.open && br >= minBodyRatio) {
+    return {
+      ready: true,
+      side: 'PE',
+      barTimestamp: bar.timestamp,
+      channelHighPaise: hi,
+      channelLowPaise: lo,
+      spotClosePaise: bar.close,
+      bodyRatio: Number(br.toFixed(2)),
+      reason: `Spot closed ₹${(bar.close / 100).toFixed(1)} < 10-bar Low ₹${(lo / 100).toFixed(1)} (body ${(br * 100).toFixed(0)}%)`,
+    };
+  }
+  return {
+    ready: true,
+    side: null,
+    barTimestamp: bar.timestamp,
+    channelHighPaise: hi,
+    channelLowPaise: lo,
+    spotClosePaise: bar.close,
+    bodyRatio: Number(br.toFixed(2)),
+    reason: `Watching Spot ₹${(bar.close / 100).toFixed(1)} inside 10-bar channel ₹${(lo / 100).toFixed(1)}–₹${(hi / 100).toFixed(1)}`,
+  };
+}
+
+function runDonchian10Backtest({ allSpot5m = [], dayBundles = [], config = {} }) {
+  const cfg = normalizeLabConfig(config);
+  const spot5 = normalizeBars(allSpot5m);
+  const strat = LAB_STRATEGIES.find((s) => s.id === 'DONCHIAN_10') || {
+    id: 'DONCHIAN_10',
+    name: 'Donchian 10-Bar Fast Break',
+    tf: '5m',
+    window: '09:30–14:45',
+    style: 'Breakout',
+  };
+  const dayResults = [];
+  for (const bundle of dayBundles) {
+    const { date, weekday, selectedStrike, dayOpenSpot, ce5m, pe5m } = bundle;
+    const daySpot = spot5.filter((b) => istDateKey(b.timestamp) === date);
+    const priorDay = computePriorDayOHLC(spot5, date);
+    const res = runSingle5mStrategy({
+      strategy: strat,
+      date,
+      daySpot,
+      dayCe: normalizeBars(ce5m || []),
+      dayPe: normalizeBars(pe5m || []),
+      priorDay,
+      cfg,
+    });
+    dayResults.push({ ...res, weekday, selectedStrike, dayOpenSpot });
+  }
+  return summarizeStrategyDays(strat, dayResults);
+}
+
 module.exports = {
   LAB_STRATEGIES,
   normalizeLabConfig,
   computePriorDayOHLC,
+  evaluateDonchian10,
+  runDonchian10Backtest,
   runStrategyLab,
 };

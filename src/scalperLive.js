@@ -21,7 +21,7 @@ const {
 } = require('./scalperEngine');
 const { sellStopLimitPrice, sellExitLimitPrice } = require('./liveOrderPricing');
 const { normalizeS1Config, runStrategy1Day } = require('./scalperStrategy1');
-const { normalizeLabConfig, runStrategyLab } = require('./scalperLab');
+const { normalizeLabConfig, evaluateDonchian10, runDonchian10Backtest, runStrategyLab } = require('./scalperLab');
 const { resampleCandles } = require('./scalperPatterns');
 
 const POLL_MS = Math.max(3000, Number(process.env.SCALPER_POLL_MS || 4000));
@@ -549,35 +549,39 @@ async function pollTick() {
     const stepCfg = activeTune.applied ? activeTune.config : state.config;
     const locks = checkScalpLocks(state, stepCfg, now);
     state.locks = locks;
-    const evaluation = evaluateScalpEntry(state.bars.CE, state.bars.PE, stepCfg, {
-      now,
-      ceSpreadPaise: state.liveQuotes.CE.spreadPaise,
-      peSpreadPaise: state.liveQuotes.PE.spreadPaise,
-      parentInfo,
-    });
-    state.lastEvaluation = evaluation;
+
+    // Champion Live Strategy: Donchian 10-Bar Fast Break on NIFTY Spot 5m candles
+    const d10 = evaluateDonchian10(state.bars.INDEX || [], { minBodyRatio: 0.45 });
+    state.donchian10 = d10;
+    const spreadOkFor = (side) => {
+      const sp = side === 'CE' ? state.liveQuotes.CE?.spreadPaise : state.liveQuotes.PE?.spreadPaise;
+      return sp == null || sp <= Math.round((stepCfg.maxSpreadPts || 1) * 100);
+    };
+    const isFreshBar = d10.barTimestamp && d10.barTimestamp !== state.lastDonchianBarTs;
+    const sideTriggered = d10.side && isFreshBar && spreadOkFor(d10.side) ? d10.side : null;
+    state.lastEvaluation = {
+      side: sideTriggered,
+      reason: d10.side && !isFreshBar ? `Already traded bar ${new Date(d10.barTimestamp).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata' })}` : d10.side && !spreadOkFor(d10.side) ? `${d10.side} blocked: wide spread > ₹${(stepCfg.maxSpreadPts || 1).toFixed(2)}` : d10.reason,
+      ce: { score: d10.side === 'CE' ? 100 : 0, qualified: sideTriggered === 'CE', reason: d10.side === 'CE' ? d10.reason : `Wait close > ₹${d10.channelHighPaise ? (d10.channelHighPaise / 100).toFixed(1) : '—'}` },
+      pe: { score: d10.side === 'PE' ? 100 : 0, qualified: sideTriggered === 'PE', reason: d10.side === 'PE' ? d10.reason : `Wait close < ₹${d10.channelLowPaise ? (d10.channelLowPaise / 100).toFixed(1) : '—'}` },
+      parent: parentInfo,
+    };
     if (!locks.allowed) {
       state.phase = locks.code;
       state.lastPollAt = now;
       return;
     }
-    if (activeTune.applied && activeTune.deadChop) {
-      state.phase = 'DEAD_CHOP';
-      state.lastPollAt = now;
-      return;
-    }
     state.phase = 'WATCHING';
-    if (evaluation.side) {
-      const sideTune = evaluation.side === 'CE' ? ceTune : peTune;
-      const baseSideCfg = sideTune.applied ? sideTune.config : stepCfg;
-      const sideCfg = capTradeConfigToBudget(baseSideCfg, state);
+    if (sideTriggered) {
+      const sideCfg = capTradeConfigToBudget(stepCfg, state);
       if (!sideCfg) {
         state.phase = 'DAILY_LOSS_LOCK';
         logEvent(state, 'LOCK', 'Remaining daily risk budget too small for a safe stop; skipping entry.');
       } else {
-        const sideBar = (evaluation.side === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
-        await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg, {
-          patternTag: evaluation.patternTag,
+        state.lastDonchianBarTs = d10.barTimestamp;
+        const sideBar = (sideTriggered === 'CE' ? state.bars.CE : state.bars.PE)?.at(-1);
+        await openLivePosition(state, sideTriggered, 'DONCHIAN_10', sideTriggered === 'CE' ? ceQ : peQ, sideCfg, {
+          patternTag: 'DONCHIAN_10',
           candleLowPaise: sideBar?.low || 0,
         });
       }
@@ -661,6 +665,8 @@ async function arm({ contract = null, expiry = null, dynamicStrike = false, conf
     bars: { CE: [], PE: [], INDEX: [] },
     liveQuotes: { CE: null, PE: null },
     lastCandleFetchAt: 0,
+    lastDonchianBarTs: 0,
+    donchian10: null,
     lastEvaluation: null,
     locks: checkScalpLocks({}, normalized, Date.now()),
     trades: [],
@@ -823,6 +829,7 @@ function status() {
     consecutiveLosses: active.consecutiveLosses,
     locks: active.locks,
     autoTuning: active.autoTuning || null,
+    donchian10: active.donchian10 || null,
     parentInfo: active.parentInfo || null,
     liveQuotes: active.liveQuotes,
     lastEvaluation: active.lastEvaluation,
@@ -1284,6 +1291,108 @@ async function backtestAllStrategies({ expiry = null, days = 5, fromDate = null,
   };
 }
 
+async function backtestDonchian10({ expiry = null, days = 5, fromDate = null, toDate = null, config = {} } = {}) {
+  const cfg = normalizeLabConfig(config);
+  const useCustom = Boolean(fromDate && toDate);
+  const count = Math.max(1, Math.min(35, Math.round(Number(days) || 5)));
+  const meta = await marketData.contracts('NIFTY', null, true);
+  const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
+  if (!targetExpiry) {
+    throw Object.assign(new Error('No active NIFTY expiry available.'), { status: 400 });
+  }
+  const rows = (meta.contracts || [])
+    .filter((x) => x.expiry === targetExpiry && x.CE && x.PE)
+    .sort((a, b) => Number(a.strike) - Number(b.strike));
+  if (!rows.length) {
+    throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
+  }
+  if (!meta.indexId) {
+    throw Object.assign(new Error('NIFTY Spot Index instrument unavailable from SAHI.'), { status: 503 });
+  }
+  const dates = useCustom
+    ? weekdaysBetweenIST(String(fromDate), String(toDate), 35)
+    : recentWeekdaysIST(mongoStore.todayIST(), count);
+
+  const warmFrom = Date.parse(`${dates[0]}T00:00:00+05:30`) - 7 * 24 * 60 * 60 * 1000;
+  const rangeTo = Math.min(Date.now(), Date.parse(`${dates[dates.length - 1]}T16:00:00+05:30`));
+
+  const fetchWithRetry = async (opts) => {
+    try {
+      return await marketData.candles(opts);
+    } catch (err) {
+      if (err?.status === 429 || /rate limit/i.test(String(err?.message || ''))) {
+        await new Promise((r) => setTimeout(r, 1500));
+        return marketData.candles(opts);
+      }
+      throw err;
+    }
+  };
+
+  const spot5Res = await fetchWithRetry({ instrumentId: meta.indexId, size: '5m', from: warmFrom, to: rangeTo });
+  const allSpot5m = normalizeBars(spot5Res.candles || []);
+  const spot5ByDate = new Map();
+  for (const bar of allSpot5m) {
+    const dk = istDateOf(bar.timestamp);
+    if (!spot5ByDate.has(dk)) spot5ByDate.set(dk, []);
+    spot5ByDate.get(dk).push(bar);
+  }
+
+  const dayBundles = [];
+  const skippedDates = [];
+  for (let i = 0; i < dates.length; i += 1) {
+    const d = dates[i];
+    const daySpot = spot5ByDate.get(d) || [];
+    if (!daySpot.length) {
+      skippedDates.push({ date: d, reason: 'No Spot candles (holiday)' });
+      continue;
+    }
+    const spotOpenRs = daySpot[0].open > 0 ? daySpot[0].open / 100 : Number(meta.atmReference || 0);
+    const chosen = pickDayAtmStrike(rows, spotOpenRs);
+    if (!chosen) {
+      skippedDates.push({ date: d, reason: 'No strike found' });
+      continue;
+    }
+    const from = Date.parse(`${d}T00:00:00+05:30`);
+    const to = Math.min(Date.now(), Date.parse(`${d}T16:00:00+05:30`));
+    if (i > 0) await new Promise((r) => setTimeout(r, dates.length > 10 ? 220 : 150));
+    try {
+      const ce = await fetchWithRetry({ instrumentId: chosen.CE.id, size: '5m', from, to, oi: true });
+      const pe = await fetchWithRetry({ instrumentId: chosen.PE.id, size: '5m', from, to, oi: true });
+      const ce5m = normalizeBars(ce.candles || []);
+      const pe5m = normalizeBars(pe.candles || []);
+      if (!ce5m.length || !pe5m.length) {
+        skippedDates.push({ date: d, reason: 'No 5m option candles' });
+        continue;
+      }
+      const weekday = new Date(`${d}T12:00:00+05:30`).toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' });
+      dayBundles.push({
+        date: d,
+        weekday,
+        selectedStrike: chosen.strike,
+        dayOpenSpot: spotOpenRs > 0 ? Number(spotOpenRs.toFixed(1)) : null,
+        ce5m,
+        pe5m,
+      });
+    } catch (err) {
+      skippedDates.push({ date: d, reason: err.message });
+    }
+  }
+
+  const res = runDonchian10Backtest({ allSpot5m, dayBundles, config: cfg });
+  return {
+    strategy: 'DONCHIAN_10',
+    expiry: targetExpiry,
+    candleSize: '5m',
+    fromDate: dates[0] || null,
+    toDate: dates[dates.length - 1] || null,
+    customRange: useCustom,
+    datesChecked: dates,
+    skippedDates,
+    config: cfg,
+    ...res,
+  };
+}
+
 module.exports = {
   arm,
   disarm,
@@ -1293,6 +1402,7 @@ module.exports = {
   backtest,
   backtestExpiryDays,
   backtestStrategy1,
+  backtestDonchian10,
   backtestAllStrategies,
   recentWeekdaysIST,
   weekdaysBetweenIST,

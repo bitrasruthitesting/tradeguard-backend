@@ -615,3 +615,28 @@ test('runStrategyLab executes all 10 strategies side-by-side and ranks leaderboa
     assert.ok(res.leaderboard[i - 1].summary.totalNetPnlInr >= res.leaderboard[i].summary.totalNetPnlInr);
   }
 });
+
+test('evaluateDonchian10 breaks cleanly above/below 10-bar Spot channel and rejects weak body', () => {
+  const { evaluateDonchian10 } = require('../src/scalperLab');
+  const base = ist('09:30');
+  const flat10 = Array.from({ length: 10 }, (_, i) => ({
+    timestamp: base + i * 300000,
+    open: 2500000,
+    high: 2502000,
+    low: 2498000,
+    close: 2500500,
+    volume: 0,
+  }));
+  // Strong close above 25020 -> CE
+  const up = evaluateDonchian10([...flat10, { timestamp: ist('10:20'), open: 2500500, high: 2504000, low: 2500300, close: 2503800, volume: 0 }]);
+  assert.equal(up.side, 'CE');
+  // Strong close below 24980 -> PE
+  const dn = evaluateDonchian10([...flat10, { timestamp: ist('10:20'), open: 2499500, high: 2499700, low: 2496000, close: 2496200, volume: 0 }]);
+  assert.equal(dn.side, 'PE');
+  // Weak tiny body wick above 25020 -> ignored
+  const weak = evaluateDonchian10([...flat10, { timestamp: ist('10:20'), open: 2502200, high: 2505000, low: 2500000, close: 2502500, volume: 0 }]);
+  assert.equal(weak.side, null);
+  // Outside window (15:00) -> ignored
+  const late = evaluateDonchian10([...flat10, { timestamp: ist('15:00'), open: 2500500, high: 2504000, low: 2500300, close: 2503800, volume: 0 }]);
+  assert.equal(late.side, null);
+});
