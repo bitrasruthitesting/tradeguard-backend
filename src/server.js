@@ -410,8 +410,12 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
     const keyDate = mongoStore.todayIST();
     const expiry = String(payload.expiry || '');
     const days = Number(payload.days || 5);
+    const fromDate = payload.fromDate ? String(payload.fromDate) : null;
+    const toDate = payload.toDate ? String(payload.toDate) : null;
     const effectiveCfg = normalizeScalperConfig(payload.config || {});
-    const cacheParams = { asOfDate: keyDate, expiry, days, config: effectiveCfg };
+    const cacheParams = fromDate && toDate
+      ? { fromDate, toDate, expiry, config: effectiveCfg }
+      : { asOfDate: keyDate, expiry, days, config: effectiveCfg };
     const paramsHash = mongoStore.hashReportParams('SCALPER_EXPIRY', cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport('SCALPER_EXPIRY', paramsHash);
@@ -419,13 +423,14 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
         return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
       }
     }
-    const result = await scalperLive.backtestExpiryDays({ ...payload, config: effectiveCfg });
+    const result = await scalperLive.backtestExpiryDays({ ...payload, fromDate, toDate, config: effectiveCfg });
     const mlTag = payload.config?.maxDailyLossInr > 0 ? `ML ₹${Math.round(effectiveCfg.maxDailyLossInr / 1000 * 10) / 10}k` : `ML auto ₹${effectiveCfg.maxDailyLossInr}`;
     const roTag = effectiveCfg.enableRollover ? `RO:${effectiveCfg.maxRolloversPerDay}` : 'RO:OFF';
+    const rangeTag = fromDate && toDate ? `${fromDate}..${toDate}` : `${days}d`;
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER_EXPIRY',
-      keyDate,
-      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${roTag}`,
+      keyDate: toDate || keyDate,
+      label: `Expiry ${result.expiry} · ${rangeTag} · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${roTag}`,
       paramsHash,
       params: cacheParams,
       metrics: result.summary || null,

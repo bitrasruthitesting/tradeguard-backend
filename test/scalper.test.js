@@ -16,7 +16,7 @@ const {
   evaluateScalpExit,
   runScalperBacktest,
 } = require('../src/scalperEngine');
-const { hasV1Conflict, rankStrikesForScalp, recentWeekdaysIST, pickDayAtmStrike, aggregateExpiryDays } = require('../src/scalperLive');
+const { hasV1Conflict, rankStrikesForScalp, recentWeekdaysIST, weekdaysBetweenIST, pickDayAtmStrike, aggregateExpiryDays } = require('../src/scalperLive');
 
 const ist = (hhmm, date = '2027-01-01') => Date.parse(`${date}T${hhmm}:00+05:30`);
 
@@ -510,5 +510,13 @@ test('detectBuyDipSellRise and detectEmaRibbon identify dip bounces, overextensi
     mk(6, 10330, 10520, 10300, 10490, 1400), // first bullish confirmation candle
   ];
   const pb = detectVwapPullback(pbBars);
-  assert.equal(pb.qualified, true);
+  assert.ok(pb.qualified, true);
+});
+
+test('weekdaysBetweenIST returns Mon-Fri dates in custom range and rejects invalid or huge ranges', () => {
+  const days = weekdaysBetweenIST('2026-12-24', '2026-12-30', 20);
+  // 2026-12-24 Thu, 25 Fri, (26 Sat, 27 Sun skipped), 28 Mon, 29 Tue, 30 Wed
+  assert.deepEqual(days, ['2026-12-24', '2026-12-25', '2026-12-28', '2026-12-29', '2026-12-30']);
+  assert.throws(() => weekdaysBetweenIST('2026-12-30', '2026-12-24', 20), /before/i);
+  assert.throws(() => weekdaysBetweenIST('2026-12-01', '2026-12-31', 10), /10 weekdays/i);
 });

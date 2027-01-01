@@ -867,6 +867,32 @@ function recentWeekdaysIST(todayDate, count = 5) {
   return out.reverse();
 }
 
+function weekdaysBetweenIST(fromDate, toDate, maxDays = 20) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(toDate || ''))) {
+    throw Object.assign(new Error('Provide valid From and To dates (YYYY-MM-DD).'), { status: 400 });
+  }
+  const today = mongoStore.todayIST();
+  const endStr = toDate > today ? today : toDate;
+  if (fromDate > endStr) {
+    throw Object.assign(new Error('From date must be on or before To date (and not in the future).'), { status: 400 });
+  }
+  const out = [];
+  const d = new Date(`${fromDate}T12:00:00+05:30`);
+  const end = new Date(`${endStr}T12:00:00+05:30`);
+  while (d <= end) {
+    const day = d.getUTCDay();
+    if (day !== 0 && day !== 6) out.push(d.toISOString().slice(0, 10));
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  if (!out.length) {
+    throw Object.assign(new Error('No weekdays (Mon–Fri) found in the selected date range.'), { status: 400 });
+  }
+  if (out.length > maxDays) {
+    throw Object.assign(new Error(`Custom range has ${out.length} trading days; keep it to ${maxDays} weekdays or fewer per run.`), { status: 400 });
+  }
+  return out;
+}
+
 function istDateOf(timestampMs) {
   const d = new Date(Number(timestampMs) + 5.5 * 60 * 60 * 1000);
   return d.toISOString().slice(0, 10);
@@ -941,9 +967,10 @@ function aggregateExpiryDays(dayResults = []) {
   };
 }
 
-async function backtestExpiryDays({ expiry = null, days = 5, config = {} } = {}) {
+async function backtestExpiryDays({ expiry = null, days = 5, fromDate = null, toDate = null, config = {} } = {}) {
   const normalized = normalizeConfig(config);
-  const count = Math.max(1, Math.min(10, Math.round(Number(days) || 5)));
+  const useCustom = Boolean(fromDate && toDate);
+  const count = Math.max(1, Math.min(20, Math.round(Number(days) || 5)));
   const meta = await marketData.contracts('NIFTY', null, true);
   const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
   if (!targetExpiry) {
@@ -955,7 +982,9 @@ async function backtestExpiryDays({ expiry = null, days = 5, config = {} } = {})
   if (!rows.length) {
     throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
   }
-  const dates = recentWeekdaysIST(mongoStore.todayIST(), count);
+  const dates = useCustom
+    ? weekdaysBetweenIST(String(fromDate), String(toDate), 20)
+    : recentWeekdaysIST(mongoStore.todayIST(), count);
   const rangeFrom = Date.parse(`${dates[0]}T00:00:00+05:30`);
   const rangeTo = Math.min(Date.now(), Date.parse(`${dates[dates.length - 1]}T16:00:00+05:30`));
 
@@ -1021,7 +1050,10 @@ async function backtestExpiryDays({ expiry = null, days = 5, config = {} } = {})
   return {
     expiry: targetExpiry,
     candleSize: normalized.candleSize,
-    requestedDays: count,
+    requestedDays: dates.length,
+    fromDate: dates[0] || null,
+    toDate: dates[dates.length - 1] || null,
+    customRange: useCustom,
     datesChecked: dates,
     skippedDates,
     config: normalized,
@@ -1039,6 +1071,7 @@ module.exports = {
   backtest,
   backtestExpiryDays,
   recentWeekdaysIST,
+  weekdaysBetweenIST,
   pickDayAtmStrike,
   aggregateExpiryDays,
   hasV1Conflict,
