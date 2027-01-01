@@ -349,7 +349,7 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   const ema20 = computeEma(bars.slice(-40).map((b) => b.close), 20);
   const ind = computeIndicators(bars);
   const bearDiv = hasBearishDivergence(bars);
-  const structure = cfg.usePatterns !== false ? analyzeScalperStructure(bars) : null;
+  const structure = cfg.usePatterns !== false ? analyzeScalperStructure(bars, { useAdvancedExtras: false }) : null;
 
   const recentVols = bars.slice(-6, -1).map((b) => b.volume).filter((v) => Number.isFinite(v) && v > 0);
   const avgVol = recentVols.length >= 3 ? recentVols.reduce((s, v) => s + v, 0) / recentVols.length : 0;

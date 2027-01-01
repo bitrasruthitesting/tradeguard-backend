@@ -946,45 +946,53 @@ function detectVwapPullback(bars = []) {
 }
 
 function analyzeScalperStructure(bars = [], opts = {}) {
+  const advanced = opts.useAdvancedExtras === true;
   const mtf = analyzeMtf(bars);
-  const fibPivots = computeFibPivots(bars, opts.priorDay || null);
   const candleInfo = detectCandlePatterns(bars);
   const keyLevels = {
-    supportPaise: mtf.m15Levels.supportPaise || fibPivots?.s1 || null,
-    resistancePaise: mtf.m15Levels.resistancePaise || fibPivots?.r1 || null,
+    supportPaise: mtf.m15Levels.supportPaise || null,
+    resistancePaise: mtf.m15Levels.resistancePaise || null,
   };
   const chartInfo = detectChartPatterns(bars, keyLevels, candleInfo);
-  const ema9FibBreak = detectEma9FibBreak(bars, fibPivots);
-  const smc = detectSmcConcepts(bars);
   const emaRibbon = detectEmaRibbon(bars);
-  const parabolicSar = computeParabolicSar(bars);
-  const orderFlow = computeOrderFlow(bars);
-  const volumeProfile = computeVolumeProfile(bars);
   const vwapPullback = detectVwapPullback(bars);
-  const dipRise = detectBuyDipSellRise(bars, {
-    keyLevels,
-    fibPivots,
-    orderBlock: smc.orderBlock,
-    h1Trend: mtf.h1Trend,
-  });
+
+  // Advanced extras (SMC, Fib Pivots, SAR, Order Flow, Volume Profile, Buy/Sell-on-Dip)
+  // are OFF by default so scalper stays lean on: EMA, VWAP, Volume, Trend, Chart Patterns, Candle Types.
+  const fibPivots = advanced ? computeFibPivots(bars, opts.priorDay || null) : null;
+  const ema9FibBreak = advanced ? detectEma9FibBreak(bars, fibPivots) : { direction: 'NONE', ema9Paise: null, levelName: null, levelPaise: null };
+  const smc = advanced ? detectSmcConcepts(bars) : null;
+  const parabolicSar = advanced ? computeParabolicSar(bars) : null;
+  const orderFlow = advanced ? computeOrderFlow(bars) : null;
+  const volumeProfile = advanced ? computeVolumeProfile(bars) : null;
+  const dipRise = advanced
+    ? detectBuyDipSellRise(bars, {
+        keyLevels,
+        fibPivots,
+        orderBlock: smc?.orderBlock,
+        h1Trend: mtf.h1Trend,
+      })
+    : null;
 
   const bullTags = [];
   const bearTags = [];
-  for (const t of smc.bullTags) bullTags.push(t);
-  for (const t of smc.bearTags) bearTags.push(t);
+  if (smc) {
+    for (const t of smc.bullTags) bullTags.push(t);
+    for (const t of smc.bearTags) bearTags.push(t);
+  }
   if (emaRibbon.cross === 'BULL_CROSS') bullTags.push('EMA_9_21_UP');
   if (emaRibbon.cross === 'BEAR_CROSS') bearTags.push('EMA_9_21_DN');
   if (emaRibbon.dipToEma21) bullTags.push('EMA21_DIP');
-  if (parabolicSar.flipped === 'BULL_FLIP') bullTags.push('SAR_BULL_FLIP');
-  if (parabolicSar.flipped === 'BEAR_FLIP') bearTags.push('SAR_BEAR_FLIP');
-  if (volumeProfile.signal === 'VP_VAL_BOUNCE' || volumeProfile.signal === 'VP_POC_RECLAIM') bullTags.push(volumeProfile.signal);
-  if (volumeProfile.signal === 'VP_VAH_REJECT') bearTags.push('VP_VAH_REJECT');
-  if (orderFlow.absorption === 'BULL_ABSORB') bullTags.push('BULL_ABSORB');
-  if (orderFlow.absorption === 'BEAR_ABSORB') bearTags.push('BEAR_ABSORB');
-  if (orderFlow.divergence === 'BEAR_DIV') bearTags.push('OF_BEAR_DIV');
   if (vwapPullback.qualified) bullTags.push('VWAP_PULLBACK');
-  if (dipRise.action === 'BUY_ON_DIP') bullTags.push('BUY_ON_DIP');
-  if (dipRise.action === 'SELL_ON_RISE') bearTags.push('SELL_ON_RISE');
+  if (parabolicSar?.flipped === 'BULL_FLIP') bullTags.push('SAR_BULL_FLIP');
+  if (parabolicSar?.flipped === 'BEAR_FLIP') bearTags.push('SAR_BEAR_FLIP');
+  if (volumeProfile?.signal === 'VP_VAL_BOUNCE' || volumeProfile?.signal === 'VP_POC_RECLAIM') bullTags.push(volumeProfile.signal);
+  if (volumeProfile?.signal === 'VP_VAH_REJECT') bearTags.push('VP_VAH_REJECT');
+  if (orderFlow?.absorption === 'BULL_ABSORB') bullTags.push('BULL_ABSORB');
+  if (orderFlow?.absorption === 'BEAR_ABSORB') bearTags.push('BEAR_ABSORB');
+  if (orderFlow?.divergence === 'BEAR_DIV') bearTags.push('OF_BEAR_DIV');
+  if (dipRise?.action === 'BUY_ON_DIP') bullTags.push('BUY_ON_DIP');
+  if (dipRise?.action === 'SELL_ON_RISE') bearTags.push('SELL_ON_RISE');
   if (ema9FibBreak.direction === 'BULL') bullTags.push(`EMA9+${ema9FibBreak.levelName}`);
   if (ema9FibBreak.direction === 'BEAR') bearTags.push(`EMA9-${ema9FibBreak.levelName}`);
   for (const p of candleInfo.patterns) {
@@ -996,10 +1004,9 @@ function analyzeScalperStructure(bars = [], opts = {}) {
     if (['DOUBLE_TOP', 'LOWER_HIGHS', 'RESISTANCE_REJECT'].includes(p)) bearTags.push(p);
   }
 
-  // Reversal setup (Image 1 + SMC): CHoCH, Liquidity Sweep, OB Retest, Engulfing, Morning Star, Double Bottom, Hammer
+  // Reversal setup from core candle + chart patterns (plus SMC when advanced mode enabled)
   const reversalBullish =
-    smc.choch === 'BULL' ||
-    smc.liquiditySweep === 'BULL_SWEEP' ||
+    Boolean(smc && (smc.choch === 'BULL' || smc.liquiditySweep === 'BULL_SWEEP')) ||
     bullTags.includes('BULL_OB_RETEST') ||
     bullTags.includes('BULL_ENGULFING') ||
     bullTags.includes('MORNING_STAR') ||
@@ -1007,8 +1014,7 @@ function analyzeScalperStructure(bars = [], opts = {}) {
     (bullTags.includes('HAMMER') && (bullTags.includes('SUPPORT_BOUNCE') || mtf.m5Confirm === 'BULLISH'));
 
   const reversalBearish =
-    smc.choch === 'BEAR' ||
-    smc.liquiditySweep === 'BEAR_SWEEP' ||
+    Boolean(smc && (smc.choch === 'BEAR' || smc.liquiditySweep === 'BEAR_SWEEP')) ||
     bearTags.includes('BEAR_OB_REJECT') ||
     bearTags.includes('INST_BEAR') ||
     bearTags.includes('BEAR_ENGULFING') ||
@@ -1019,33 +1025,38 @@ function analyzeScalperStructure(bars = [], opts = {}) {
   let bullScoreBonus = 0;
   if (mtf.h1Trend === 'UPTREND') bullScoreBonus += 8;
   if (mtf.m5Confirm === 'BULLISH') bullScoreBonus += 5;
-  if (smc.choch === 'BULL' || smc.liquiditySweep === 'BULL_SWEEP') bullScoreBonus += 14;
-  else if (smc.bos === 'BULL' || smc.institutionalCandle === 'BULL' || bullTags.includes('BULL_OB_RETEST')) bullScoreBonus += 10;
-  if (reversalBullish) bullScoreBonus += 10;
-  else if (candleInfo.bullish || chartInfo.bullish) bullScoreBonus += 6;
-  if (ema9FibBreak.direction === 'BULL') bullScoreBonus += 10;
   if (emaRibbon.alignment === 'FULL_BULL') bullScoreBonus += 8;
   else if (emaRibbon.alignment === 'BULL') bullScoreBonus += 4;
   if (emaRibbon.cross === 'BULL_CROSS' || emaRibbon.dipToEma21) bullScoreBonus += 8;
-  if (parabolicSar.flipped === 'BULL_FLIP') bullScoreBonus += 8;
-  else if (parabolicSar.trend === 'BULL') bullScoreBonus += 4;
-  if (volumeProfile.signal === 'VP_VAL_BOUNCE' || volumeProfile.signal === 'VP_POC_RECLAIM') bullScoreBonus += 8;
-  if (orderFlow.cvdSlope === 'BULL' && orderFlow.buyPressurePct >= 60) bullScoreBonus += 6;
-  if (orderFlow.absorption === 'BULL_ABSORB') bullScoreBonus += 6;
   if (vwapPullback.qualified) bullScoreBonus += 12;
-  if (dipRise.action === 'BUY_ON_DIP') bullScoreBonus += 12;
-  if (dipRise.oiBias === 'LONG_BUILDUP') bullScoreBonus += 5;
-  if (smc.fvg === 'BULL_FVG') bullScoreBonus += 4;
+  if (reversalBullish) bullScoreBonus += 10;
+  else if (candleInfo.bullish || chartInfo.bullish) bullScoreBonus += 6;
+  if (smc) {
+    if (smc.choch === 'BULL' || smc.liquiditySweep === 'BULL_SWEEP') bullScoreBonus += 14;
+    else if (smc.bos === 'BULL' || smc.institutionalCandle === 'BULL' || bullTags.includes('BULL_OB_RETEST')) bullScoreBonus += 10;
+    if (smc.fvg === 'BULL_FVG') bullScoreBonus += 4;
+  }
+  if (parabolicSar) {
+    if (parabolicSar.flipped === 'BULL_FLIP') bullScoreBonus += 8;
+    else if (parabolicSar.trend === 'BULL') bullScoreBonus += 4;
+  }
+  if (volumeProfile && (volumeProfile.signal === 'VP_VAL_BOUNCE' || volumeProfile.signal === 'VP_POC_RECLAIM')) bullScoreBonus += 8;
+  if (orderFlow?.cvdSlope === 'BULL' && orderFlow.buyPressurePct >= 60) bullScoreBonus += 6;
+  if (orderFlow?.absorption === 'BULL_ABSORB') bullScoreBonus += 6;
+  if (dipRise?.action === 'BUY_ON_DIP') bullScoreBonus += 12;
+  if (dipRise?.oiBias === 'LONG_BUILDUP') bullScoreBonus += 5;
+  if (ema9FibBreak.direction === 'BULL') bullScoreBonus += 10;
   bullScoreBonus = Math.min(25, bullScoreBonus);
 
   const patternTag = bullTags[0] || bearTags[0] || candleInfo.candleType || 'NONE';
   const summaryParts = [
     `H1:${mtf.h1Trend}`,
     `M5:${mtf.m5Confirm}`,
-    dipRise.action !== 'NEUTRAL' ? dipRise.action : null,
+    emaRibbon.alignment !== 'WARMUP' ? `EMA:${emaRibbon.alignment}` : null,
+    vwapPullback.qualified ? 'VWAP_PULLBACK' : null,
     candleInfo.candleType !== 'NONE' ? candleInfo.candleType : null,
-    ...bullTags.slice(0, 3),
-    ...bearTags.slice(0, 2),
+    ...bullTags.slice(0, 2),
+    ...bearTags.slice(0, 1),
   ].filter(Boolean);
 
   return {
@@ -1065,9 +1076,20 @@ function analyzeScalperStructure(bars = [], opts = {}) {
     bullTags,
     bearTags,
     reversalBullish,
-    reversalBullish,
-    reversalBearish: reversalBearish || dipRise.action === 'SELL_ON_RISE' || parabolicSar.flipped === 'BEAR_FLIP' || volumeProfile.signal === 'VP_VAH_REJECT',
-    bearWarning: reversalBearish || dipRise.blockChase || volumeProfile.signal === 'VP_VAH_REJECT' || orderFlow.divergence === 'BEAR_DIV' || orderFlow.absorption === 'BEAR_ABSORB' || bearTags.includes('SHOOTING_STAR') || bearTags.includes('DOUBLE_TOP') || bearTags.includes('BEAR_BOS'),
+    reversalBearish:
+      reversalBearish ||
+      Boolean(dipRise?.action === 'SELL_ON_RISE') ||
+      Boolean(parabolicSar?.flipped === 'BEAR_FLIP') ||
+      Boolean(volumeProfile?.signal === 'VP_VAH_REJECT'),
+    bearWarning:
+      reversalBearish ||
+      Boolean(dipRise?.blockChase) ||
+      Boolean(volumeProfile?.signal === 'VP_VAH_REJECT') ||
+      Boolean(orderFlow?.divergence === 'BEAR_DIV') ||
+      Boolean(orderFlow?.absorption === 'BEAR_ABSORB') ||
+      bearTags.includes('SHOOTING_STAR') ||
+      bearTags.includes('DOUBLE_TOP') ||
+      bearTags.includes('BEAR_BOS'),
     bullScoreBonus,
     patternTag,
     summary: summaryParts.join(' · '),

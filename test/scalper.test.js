@@ -378,10 +378,17 @@ test('scalperPatterns detects Hammer, Engulfing, Double Bottom, Fib Pivots, MTF 
   const cp = detectChartPatterns(dbBars);
   assert.ok(cp.patterns.includes('DOUBLE_BOTTOM'));
 
-  // Unified structure analyzer returns MTF + Fib + patterns cleanly
-  const struct = analyzeScalperStructure(dbBars);
-  assert.ok(['UPTREND', 'DOWNTREND', 'SIDEWAYS'].includes(struct.mtf.h1Trend));
-  assert.ok(struct.fibPivots);
+  // Default lean mode uses ONLY EMA, VWAP, Volume, Trend, Chart Patterns & Candle Types
+  const leanStruct = analyzeScalperStructure(dbBars);
+  assert.ok(['UPTREND', 'DOWNTREND', 'SIDEWAYS'].includes(leanStruct.mtf.h1Trend));
+  assert.equal(leanStruct.fibPivots, null);
+  assert.equal(leanStruct.smc, null);
+  assert.equal(leanStruct.parabolicSar, null);
+  assert.equal(leanStruct.orderFlow, null);
+  assert.equal(leanStruct.volumeProfile, null);
+  // Advanced extras still work cleanly when opted in
+  const fullStruct = analyzeScalperStructure(dbBars, { useAdvancedExtras: true });
+  assert.ok(fullStruct.fibPivots);
 
   // Roll-Over CE -> PE when PE breaks out strongly with volume & pattern while CE stalls
   const cfg = normalizeConfig({ enableRollover: true, maxRolloversPerDay: 2, useParentIndex: false, usePatterns: true });
