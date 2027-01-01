@@ -40,6 +40,8 @@ const DEFAULT_CONFIG = Object.freeze({
   roundTripChargesPerTradeInr: 75,
   spikeExhaustPeakPts: 12,
   spikeExhaustDropPts: 3,
+  useParentIndex: true,
+  parentFlipPts: 15,
 });
 
 function normalizeConfig(input = {}) {
@@ -95,6 +97,8 @@ function normalizeConfig(input = {}) {
     roundTripChargesPerTradeInr: num(input.roundTripChargesPerTradeInr, DEFAULT_CONFIG.roundTripChargesPerTradeInr, 0, 2000),
     spikeExhaustPeakPts: num(input.spikeExhaustPeakPts, DEFAULT_CONFIG.spikeExhaustPeakPts, 3, 100),
     spikeExhaustDropPts: num(input.spikeExhaustDropPts, DEFAULT_CONFIG.spikeExhaustDropPts, 1, 30),
+    useParentIndex: input.useParentIndex !== false,
+    parentFlipPts: num(input.parentFlipPts, DEFAULT_CONFIG.parentFlipPts, 5, 100),
   };
 }
 
@@ -260,25 +264,111 @@ function scoreSide(bars, cfg, spreadPaise = null) {
   };
 }
 
+function computeEma(values, period = 9) {
+  if (!Array.isArray(values) || !values.length) return null;
+  const k = 2 / (period + 1);
+  let ema = Number(values[0]);
+  for (let i = 1; i < values.length; i += 1) {
+    ema = Number(values[i]) * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+// Evaluates the parent NIFTY Spot Index (faster & zero-lag compared to offshore GIFT Nifty
+// during live NSE hours; uses EMA-9 + 3-bar structure since Spot index has no volume).
+function evaluateParentIndex(bars = [], liveLtpPaise = null) {
+  if (!Array.isArray(bars) || bars.length < 4) {
+    const ltp = Number(liveLtpPaise || 0);
+    return {
+      ready: false,
+      bias: 'NEUTRAL',
+      ltpPaise: ltp > 0 ? ltp : null,
+      ema9Paise: null,
+      priorHighPaise: null,
+      priorLowPaise: null,
+      reason: `Warming up NIFTY Spot (${bars?.length || 0}/4)`,
+    };
+  }
+  const bar = bars[bars.length - 1];
+  const prior = bars.slice(-4, -1);
+  const priorHighPaise = Math.max(...prior.map((b) => b.high));
+  const priorLowPaise = Math.min(...prior.map((b) => b.low));
+  const ema9 = computeEma(bars.slice(-30).map((b) => b.close), 9);
+  const ltpPaise = Number(liveLtpPaise || 0) > 0 ? Number(liveLtpPaise) : bar.close;
+  const bullBreak = ltpPaise > priorHighPaise;
+  const bearBreak = ltpPaise < priorLowPaise;
+  const aboveEma = ema9 != null ? ltpPaise >= ema9 : true;
+  const greenBar = bar.close >= bar.open;
+  let bias = 'NEUTRAL';
+  if (bullBreak || (aboveEma && greenBar && !bearBreak)) bias = 'BULLISH';
+  else if (bearBreak || (!aboveEma && !greenBar && !bullBreak)) bias = 'BEARISH';
+  return {
+    ready: true,
+    bias,
+    ltpPaise,
+    ema9Paise: ema9 != null ? Math.round(ema9) : null,
+    priorHighPaise,
+    priorLowPaise,
+    bullBreak,
+    bearBreak,
+    reason: `${bias} · Spot ₹${(ltpPaise / 100).toFixed(1)} vs EMA9 ₹${ema9 ? (ema9 / 100).toFixed(1) : '—'}`,
+  };
+}
+
+function checkParentFlipExit(position, parentInfo, cfg) {
+  if (!cfg.useParentIndex || !parentInfo?.ready || !position) return { exit: false };
+  const ltp = Number(parentInfo.ltpPaise || 0);
+  const entryIdx = Number(position.entryIndexPaise || 0);
+  if (!(ltp > 0)) return { exit: false };
+  if (position.side === 'CE') {
+    if (parentInfo.bearBreak && parentInfo.bias === 'BEARISH') {
+      return { exit: true, reason: 'PARENT_INDEX_FLIP_EXIT' };
+    }
+    if (entryIdx > 0 && (entryIdx - ltp) / 100 >= cfg.parentFlipPts) {
+      return { exit: true, reason: 'PARENT_INDEX_DROP_EXIT' };
+    }
+  } else if (position.side === 'PE') {
+    if (parentInfo.bullBreak && parentInfo.bias === 'BULLISH') {
+      return { exit: true, reason: 'PARENT_INDEX_FLIP_EXIT' };
+    }
+    if (entryIdx > 0 && (ltp - entryIdx) / 100 >= cfg.parentFlipPts) {
+      return { exit: true, reason: 'PARENT_INDEX_SPIKE_EXIT' };
+    }
+  }
+  return { exit: false };
+}
+
 function evaluateScalpEntry(ceBars, peBars, cfg, opts = {}) {
   const now = opts.now ?? (ceBars?.at(-1)?.timestamp || peBars?.at(-1)?.timestamp || Date.now());
   const timeOk = isAllowedSessionTime(now, cfg);
   const ce = scoreSide(ceBars, cfg, opts.ceSpreadPaise ?? null);
   const pe = scoreSide(peBars, cfg, opts.peSpreadPaise ?? null);
+  const parent = opts.parentInfo || null;
   if (!timeOk.ok) {
-    return { side: null, reason: timeOk.reason, ce, pe };
+    return { side: null, reason: timeOk.reason, ce, pe, parent };
   }
   // Never enter when both CE and PE surge simultaneously (volatility/IV chop spike)
   if (ce.qualified && pe.qualified) {
-    return { side: null, reason: 'Both CE and PE surged together (IV chop spike); skipping.', ce, pe };
+    return { side: null, reason: 'Both CE and PE surged together (IV chop spike); skipping.', ce, pe, parent };
   }
-  if (ce.qualified) return { side: 'CE', score: ce.score, triggerType: ce.triggerType, reason: ce.reason, ce, pe };
-  if (pe.qualified) return { side: 'PE', score: pe.score, triggerType: pe.triggerType, reason: pe.reason, ce, pe };
+  if (ce.qualified) {
+    if (cfg.useParentIndex && parent?.ready && parent.bias !== 'BULLISH') {
+      return { side: null, reason: `CE blocked by Parent NIFTY (${parent.bias})`, ce, pe, parent };
+    }
+    return { side: 'CE', score: ce.score, triggerType: ce.triggerType, reason: ce.reason, ce, pe, parent };
+  }
+  if (pe.qualified) {
+    if (cfg.useParentIndex && parent?.ready && parent.bias !== 'BEARISH') {
+      return { side: null, reason: `PE blocked by Parent NIFTY (${parent.bias})`, ce, pe, parent };
+    }
+    return { side: 'PE', score: pe.score, triggerType: pe.triggerType, reason: pe.reason, ce, pe, parent };
+  }
   return {
     side: null,
     reason: ce.score >= pe.score ? `CE: ${ce.reason}` : `PE: ${pe.reason}`,
     ce,
     pe,
+    parent,
   };
 }
 
@@ -349,14 +439,16 @@ function evaluateScalpExit(position, barOrPrice, cfg, now, oppBreakout = false) 
   return { exit: false, highWatermarkPaise: high, nextStopPaise: computeScalpStopPaise(stop, entry, high, cfg) };
 }
 
-function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date = '' }) {
+function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [], config = {}, date = '' }) {
   const cfg = normalizeConfig(config);
   const ceAll = normalizeBars(ceCandles);
   const peAll = normalizeBars(peCandles);
+  const idxAll = normalizeBars(indexCandles);
+  const idxMap = new Map(idxAll.map((b) => [b.timestamp, b]));
   const peMap = new Map(peAll.map((b) => [b.timestamp, b]));
   const paired = ceAll
     .filter((b) => peMap.has(b.timestamp))
-    .map((ce) => ({ timestamp: ce.timestamp, ce, pe: peMap.get(ce.timestamp) }));
+    .map((ce) => ({ timestamp: ce.timestamp, ce, pe: peMap.get(ce.timestamp), idx: idxMap.get(ce.timestamp) || null }));
 
   if (!paired.length) {
     throw new Error('No overlapping CE and PE candles found for the selected date/timeframe.');
@@ -379,10 +471,13 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date 
   const exitReasons = {};
   const ceHistory = [];
   const peHistory = [];
+  const idxHistory = [];
 
   for (const row of paired) {
     ceHistory.push(row.ce);
     peHistory.push(row.pe);
+    if (row.idx) idxHistory.push(row.idx);
+    const parentInfo = idxHistory.length ? evaluateParentIndex(idxHistory) : null;
     const ts = row.timestamp;
     const barCloseMs = ts + (cfg.candleSize === '5m' ? 300000 : 60000);
 
@@ -398,9 +493,12 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date 
       // Check protective stop first (conservative intra-bar assumption)
       const beforeHigh = pos.highWatermarkPaise;
       let exitRes = null;
+      const parentFlip = checkParentFlipExit(pos, parentInfo, cfg);
       if (heldBar.low <= pos.stopPaise) {
         const fillPx = Math.min(pos.stopPaise, heldBar.open > 0 ? heldBar.open : pos.stopPaise);
         exitRes = { exit: true, reason: pos.stopPaise > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', exitPaise: fillPx };
+      } else if (parentFlip.exit) {
+        exitRes = { exit: true, reason: parentFlip.reason, exitPaise: heldBar.close };
       } else {
         // Check target hit intra-bar
         if (cfg.targetPts > 0 && heldBar.high >= pos.entryPaise + Math.round(cfg.targetPts * 100)) {
@@ -463,7 +561,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date 
     const lock = checkScalpLocks(state, cfg, ts);
     if (!lock.allowed) continue;
 
-    const signal = evaluateScalpEntry(ceHistory, peHistory, cfg, { now: ts });
+    const signal = evaluateScalpEntry(ceHistory, peHistory, cfg, { now: ts, parentInfo });
     if (signal.side) {
       const entryBar = signal.side === 'CE' ? row.ce : row.pe;
       const tick = Math.max(1, cfg.tickSizePaise || 5);
@@ -474,6 +572,7 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date 
         triggerType: signal.triggerType,
         openedAt: barCloseMs,
         entryPaise,
+        entryIndexPaise: parentInfo?.ltpPaise || null,
         highWatermarkPaise: entryPaise,
         stopPaise,
       };
@@ -554,6 +653,9 @@ module.exports = {
   isAllowedSessionTime,
   checkScalpLocks,
   scoreSide,
+  computeEma,
+  evaluateParentIndex,
+  checkParentFlipExit,
   evaluateScalpEntry,
   computeScalpStopPaise,
   evaluateScalpExit,

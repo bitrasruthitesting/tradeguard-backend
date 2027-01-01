@@ -224,6 +224,17 @@ app.get('/api/scalper/status', appAuth.requireOwnerSession, (_req, res) => {
     globalArmed: liveArm.status(mongoStore.todayIST()).armed,
   });
 });
+app.get('/api/scalper/recommend', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const rec = await scalperLive.recommendDynamicStrike({
+      expiry: req.query.expiry || null,
+      v1Plans: liveExecution.status(),
+    });
+    res.json(rec);
+  } catch (error) {
+    res.status(Number(error.status) || 400).json({ error: error.message });
+  }
+});
 app.post('/api/scalper/arm', appAuth.requireOwnerSession, async (req, res) => {
   try {
     if (!sahiOrders.status().writeEnabled) {
@@ -233,7 +244,9 @@ app.post('/api/scalper/arm', appAuth.requireOwnerSession, async (req, res) => {
       liveArm.arm(mongoStore.todayIST(), req.body?.key);
     }
     const status = await scalperLive.arm({
-      contract: req.body?.contract,
+      contract: req.body?.contract || null,
+      expiry: req.body?.expiry || null,
+      dynamicStrike: Boolean(req.body?.dynamicStrike),
       config: req.body?.config || {},
       v1Plans: liveExecution.status(),
     });
@@ -248,6 +261,10 @@ app.delete('/api/scalper/arm', appAuth.requireOwnerSession, async (_req, res) =>
 });
 app.post('/api/scalper/exit', appAuth.requireOwnerSession, async (_req, res) => {
   try { res.json(await scalperLive.exitNow()); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
+app.post('/api/scalper/sync', appAuth.requireOwnerSession, async (req, res) => {
+  try { res.json(await scalperLive.sync(req.body || {})); }
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) => {

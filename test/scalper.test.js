@@ -6,12 +6,14 @@ const {
   normalizeConfig,
   isAllowedSessionTime,
   checkScalpLocks,
+  evaluateParentIndex,
+  checkParentFlipExit,
   evaluateScalpEntry,
   computeScalpStopPaise,
   evaluateScalpExit,
   runScalperBacktest,
 } = require('../src/scalperEngine');
-const { hasV1Conflict } = require('../src/scalperLive');
+const { hasV1Conflict, rankStrikesForScalp } = require('../src/scalperLive');
 
 const ist = (hhmm, date = '2027-01-01') => Date.parse(`${date}T${hhmm}:00+05:30`);
 
@@ -124,4 +126,71 @@ test('runScalperBacktest computes trades, charges, equity curve and mutual exclu
   const contract = { CE: { symbol: 'NIFTY05JAN27C25200' }, PE: { symbol: 'NIFTY05JAN27P25200' } };
   assert.equal(hasV1Conflict(contract, [{ monitoredPair: contract }]), true);
   assert.equal(hasV1Conflict(contract, [{ monitoredPair: { CE: { symbol: 'NIFTY05JAN27C25400' }, PE: { symbol: 'NIFTY05JAN27P25400' } } }]), false);
+});
+
+test('parent NIFTY index filter blocks counter-trend entries and triggers early flip exit', () => {
+  const cfg = normalizeConfig({ useParentIndex: true, parentFlipPts: 15, breakoutLookback: 3, minVolRatio: 1.25 });
+  const baseTs = ist('10:00');
+  const bearIdx = [
+    { timestamp: baseTs, open: 2520000, high: 2521000, low: 2519000, close: 2519500 },
+    { timestamp: baseTs + 60000, open: 2519500, high: 2520000, low: 2518000, close: 2518500 },
+    { timestamp: baseTs + 120000, open: 2518500, high: 2519000, low: 2517000, close: 2517500 },
+    { timestamp: baseTs + 180000, open: 2517500, high: 2517800, low: 2515000, close: 2515500 },
+  ];
+  const bearParent = evaluateParentIndex(bearIdx);
+  assert.equal(bearParent.ready, true);
+  assert.equal(bearParent.bias, 'BEARISH');
+  assert.equal(bearParent.bearBreak, true);
+
+  // Even a strong CE option bar is blocked when Parent NIFTY Spot is BEARISH
+  const flat = (n) => Array.from({ length: n }, (_, i) => ({
+    timestamp: baseTs + i * 60000, open: 10000, high: 10200, low: 9900, close: 10100, volume: 1000,
+  }));
+  const ceGood = [...flat(6), { timestamp: baseTs + 6 * 60000, open: 10100, high: 10600, low: 10080, close: 10550, volume: 1800 }];
+  const peWeak = [...flat(6), { timestamp: baseTs + 6 * 60000, open: 10100, high: 10150, low: 9800, close: 9850, volume: 900 }];
+  const blocked = evaluateScalpEntry(ceGood, peWeak, cfg, { now: baseTs + 6 * 60000, parentInfo: bearParent });
+  assert.equal(blocked.side, null);
+  assert.match(blocked.reason, /Parent NIFTY \(BEARISH\)/);
+
+  // Holding CE gets immediate early exit on bearish parent break
+  assert.equal(checkParentFlipExit({ side: 'CE', entryIndexPaise: 2518000 }, bearParent, cfg).exit, true);
+  // Drop >= 15 pts from entry index triggers exit even without bearBreak
+  assert.equal(checkParentFlipExit(
+    { side: 'CE', entryIndexPaise: 2520000 },
+    { ready: true, bias: 'NEUTRAL', ltpPaise: 2518400, bearBreak: false, bullBreak: false },
+    cfg,
+  ).reason, 'PARENT_INDEX_DROP_EXIT');
+});
+
+test('rankStrikesForScalp picks sweet-spot delta Greeks and skips V1-armed strike automatically', () => {
+  const mkPair = (strike, ceId, peId) => ({
+    strike,
+    expiry: '2027-01-05',
+    CE: { id: ceId, symbol: `NIFTY05JAN27C${strike}` },
+    PE: { id: peId, symbol: `NIFTY05JAN27P${strike}` },
+  });
+  const candidates = [mkPair(25150, 1, 2), mkPair(25200, 3, 4), mkPair(25250, 5, 6)];
+  const quotes = {
+    data: {
+      1: { last_trade_price: 17000, top_bid_price: 16990, top_ask_price: 17010, greeks: { delta: 0.56, gamma: 0.001, theta: -5 } },
+      2: { last_trade_price: 9000, top_bid_price: 8990, top_ask_price: 9010, greeks: { delta: -0.44, gamma: 0.001, theta: -4 } },
+      // 25200 is the #1 textbook ATM strike (delta 0.50/-0.50)
+      3: { last_trade_price: 13000, top_bid_price: 12995, top_ask_price: 13005, greeks: { delta: 0.50, gamma: 0.0012, theta: -5 } },
+      4: { last_trade_price: 12500, top_bid_price: 12495, top_ask_price: 12505, greeks: { delta: -0.50, gamma: 0.0012, theta: -5 } },
+      // 25250 is slightly OTM with wider spread
+      5: { last_trade_price: 9500, top_bid_price: 9480, top_ask_price: 9520, greeks: { delta: 0.39, gamma: 0.0009, theta: -5 } },
+      6: { last_trade_price: 16000, top_bid_price: 15980, top_ask_price: 16020, greeks: { delta: -0.61, gamma: 0.0009, theta: -5 } },
+    },
+  };
+  // Without V1 conflict -> picks 25200
+  const noV1 = rankStrikesForScalp(candidates, quotes, 25200, []);
+  assert.equal(noV1.selected.strike, 25200);
+  assert.deepEqual(noV1.skippedV1, []);
+  // With V1 armed on 25200 -> skips 25200 and automatically picks next best (25150)!
+  const withV1 = rankStrikesForScalp(candidates, quotes, 25200, [
+    { monitoredPair: candidates[1] },
+  ]);
+  assert.equal(withV1.selected.strike, 25150);
+  assert.deepEqual(withV1.skippedV1, [25200]);
+  assert.equal(withV1.selected.hasGreeks, true);
 });

@@ -8,6 +8,8 @@ const {
   normalizeConfig,
   normalizeBars,
   checkScalpLocks,
+  evaluateParentIndex,
+  checkParentFlipExit,
   evaluateScalpEntry,
   computeScalpStopPaise,
   evaluateScalpExit,
@@ -41,10 +43,136 @@ const quoteFor = (quotes, id) => {
 };
 const ltpOf = (q) => Number(q?.last_trade_price ?? q?.last_price ?? q?.ltp ?? 0);
 const spreadOf = (q) => {
-  const bid = Number(q?.best_buys?.[0]?.price || 0);
-  const ask = Number(q?.best_sells?.[0]?.price || 0);
+  const bid = Number(q?.best_buys?.[0]?.price ?? q?.top_bid_price ?? 0);
+  const ask = Number(q?.best_sells?.[0]?.price ?? q?.top_ask_price ?? 0);
   return bid > 0 && ask > bid ? ask - bid : null;
 };
+
+// Scores a paired CE/PE strike specifically for fast NIFTY option scalping:
+//   - Sweet-spot Delta near 0.50 (45 pts)
+//   - Higher Gamma for fast acceleration (20 pts)
+//   - Lower Theta bleed relative to premium (15 pts)
+//   - Tight bid-ask spread (20 pts)
+// Falls back cleanly to ATM proximity + spread if SAHI omits Greeks on a quote.
+function scoreStrikeForScalp(pair, ceQ, peQ, atmReference = null) {
+  const ceLtp = ltpOf(ceQ);
+  const peLtp = ltpOf(peQ);
+  if (!(ceLtp > 0 && peLtp > 0)) return null;
+  const ceSpread = spreadOf(ceQ);
+  const peSpread = spreadOf(peQ);
+  const avgSpreadPaise =
+    ceSpread != null && peSpread != null
+      ? (ceSpread + peSpread) / 2
+      : ceSpread ?? peSpread ?? 50;
+  const spreadScore = Math.max(0, 20 - Math.max(0, avgSpreadPaise - 10) * 0.2);
+
+  const ceG = ceQ?.greeks;
+  const peG = peQ?.greeks;
+  const ceDelta = ceG?.delta != null ? Number(ceG.delta) : null;
+  const peDelta = peG?.delta != null ? Number(peG.delta) : null;
+  const hasGreeks =
+    Number.isFinite(ceDelta) && Number.isFinite(peDelta);
+
+  if (hasGreeks) {
+    const avgAbsDelta = (Math.abs(ceDelta) + Math.abs(peDelta)) / 2;
+    const deltaScore = Math.max(0, 45 - Math.abs(avgAbsDelta - 0.5) * 180);
+    const avgGamma = (Number(ceG?.gamma || 0) + Number(peG?.gamma || 0)) / 2;
+    const gammaScore = Math.min(20, Math.max(0, avgGamma * 20000));
+    const ceThetaRatio = ceLtp > 0 ? Math.abs(Number(ceG?.theta || 0)) / (ceLtp / 100) : 0.1;
+    const peThetaRatio = peLtp > 0 ? Math.abs(Number(peG?.theta || 0)) / (peLtp / 100) : 0.1;
+    const avgThetaRatio = (ceThetaRatio + peThetaRatio) / 2;
+    const thetaScore = Math.max(0, 15 - avgThetaRatio * 100);
+    const score = Math.round(deltaScore + gammaScore + thetaScore + spreadScore);
+    return {
+      strike: pair.strike,
+      pair,
+      score,
+      hasGreeks: true,
+      ceDelta: Number(ceDelta.toFixed(2)),
+      peDelta: Number(peDelta.toFixed(2)),
+      ceGamma: ceG?.gamma != null ? Number(Number(ceG.gamma).toFixed(4)) : null,
+      ceTheta: ceG?.theta != null ? Number(Number(ceG.theta).toFixed(2)) : null,
+      avgSpreadRs: Number((avgSpreadPaise / 100).toFixed(2)),
+      ceLtpRs: Number((ceLtp / 100).toFixed(2)),
+      peLtpRs: Number((peLtp / 100).toFixed(2)),
+      reason: `Δ ${ceDelta.toFixed(2)}/${peDelta.toFixed(2)} · Spread ₹${(avgSpreadPaise / 100).toFixed(2)}`,
+    };
+  }
+
+  // Fallback when Greeks are omitted: ATM proximity + tight spread + balanced premium
+  const atmDist = atmReference > 0 ? Math.abs(Number(pair.strike) - Number(atmReference)) : 0;
+  const atmScore = Math.max(0, 50 - atmDist * 0.25);
+  const premDiffRatio = Math.abs(ceLtp - peLtp) / Math.max(ceLtp, peLtp);
+  const balanceScore = Math.max(0, 30 - premDiffRatio * 40);
+  const score = Math.round(atmScore + balanceScore + spreadScore);
+  return {
+    strike: pair.strike,
+    pair,
+    score,
+    hasGreeks: false,
+    ceDelta: null,
+    peDelta: null,
+    ceGamma: null,
+    ceTheta: null,
+    avgSpreadRs: Number((avgSpreadPaise / 100).toFixed(2)),
+    ceLtpRs: Number((ceLtp / 100).toFixed(2)),
+    peLtpRs: Number((peLtp / 100).toFixed(2)),
+    reason: `ATM+balance+spread (Greeks n/a) · Spread ₹${(avgSpreadPaise / 100).toFixed(2)}`,
+  };
+}
+
+function rankStrikesForScalp(candidates, quotes, atmReference = null, v1Plans = []) {
+  const skippedV1 = [];
+  const ranked = [];
+  for (const pair of candidates) {
+    if (hasV1Conflict(pair, v1Plans)) {
+      skippedV1.push(pair.strike);
+      continue;
+    }
+    const ceQ = quoteFor(quotes, pair.CE.id);
+    const peQ = quoteFor(quotes, pair.PE.id);
+    const scored = scoreStrikeForScalp(pair, ceQ, peQ, atmReference);
+    if (scored) ranked.push(scored);
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return { selected: ranked[0] || null, ranked, skippedV1 };
+}
+
+async function recommendDynamicStrike({ expiry, v1Plans = [] } = {}) {
+  const meta = await marketData.contracts('NIFTY', null, true);
+  const targetExpiry = expiry && meta.expiries?.includes(expiry) ? expiry : meta.expiries?.[0];
+  if (!targetExpiry) {
+    throw Object.assign(new Error('No active NIFTY expiry available.'), { status: 400 });
+  }
+  const rows = (meta.contracts || [])
+    .filter((x) => x.expiry === targetExpiry && x.CE && x.PE)
+    .sort((a, b) => Number(a.strike) - Number(b.strike));
+  if (!rows.length) {
+    throw Object.assign(new Error(`No paired NIFTY strikes found for ${targetExpiry}.`), { status: 400 });
+  }
+  const ref = Number(meta.atmReference || 0);
+  let centerIdx = Math.floor(rows.length / 2);
+  if (ref > 0) {
+    let bestDist = Infinity;
+    rows.forEach((r, idx) => {
+      const d = Math.abs(Number(r.strike) - ref);
+      if (d < bestDist) { bestDist = d; centerIdx = idx; }
+    });
+  }
+  const start = Math.max(0, centerIdx - 3);
+  const candidates = rows.slice(start, Math.min(rows.length, centerIdx + 4));
+  const ids = candidates.flatMap((p) => [p.CE.id, p.PE.id]);
+  const quotes = await marketData.quotes(ids);
+  const { selected, ranked, skippedV1 } = rankStrikesForScalp(candidates, quotes, ref, v1Plans);
+  return {
+    expiry: targetExpiry,
+    indexId: meta.indexId || null,
+    atmReference: ref || null,
+    selected,
+    ranked: ranked.map((r) => ({ ...r, pair: undefined, symbolCE: r.pair.CE.symbol, symbolPE: r.pair.PE.symbol })),
+    skippedV1,
+  };
+}
 
 function logEvent(state, kind, message) {
   state.logs.unshift({ at: Date.now(), kind, message });
@@ -258,6 +386,7 @@ async function openLivePosition(state, side, triggerType, quote) {
     entryOrderId: buyId,
     stopOrderId: stopId,
     entryPaise: avgPaise,
+    entryIndexPaise: state.parentInfo?.ltpPaise || null,
     stopPaise: stopTriggerPaise,
     highWatermarkPaise: avgPaise,
     openedAt: Date.now(),
@@ -278,9 +407,11 @@ async function pollTick() {
       return;
     }
     const ids = [state.contract.CE.id, state.contract.PE.id];
-    const quotes = await marketData.quotes(ids);
+    const quoteIds = state.indexId ? [...ids, state.indexId] : ids;
+    const quotes = await marketData.quotes(quoteIds);
     const ceQ = quoteFor(quotes, ids[0]);
     const peQ = quoteFor(quotes, ids[1]);
+    const idxQ = state.indexId ? quoteFor(quotes, state.indexId) : null;
     state.liveQuotes = {
       CE: { ltpPaise: ltpOf(ceQ), spreadPaise: spreadOf(ceQ), at: now },
       PE: { ltpPaise: ltpOf(peQ), spreadPaise: spreadOf(peQ), at: now },
@@ -290,13 +421,21 @@ async function pollTick() {
       const from = Date.parse(`${state.date}T00:00:00+05:30`);
       const ceRaw = await marketData.candles({ instrumentId: ids[0], size: state.config.candleSize, from, to: now, oi: true });
       const peRaw = await marketData.candles({ instrumentId: ids[1], size: state.config.candleSize, from, to: now, oi: true });
+      const idxRaw = state.indexId
+        ? await marketData.candles({ instrumentId: state.indexId, size: state.config.candleSize, from, to: now }).catch(() => null)
+        : null;
       const dur = state.config.candleSize === '5m' ? 300000 : 60000;
       state.bars = {
         CE: normalizeBars(ceRaw.candles).filter((b) => b.timestamp + dur <= now),
         PE: normalizeBars(peRaw.candles).filter((b) => b.timestamp + dur <= now),
+        INDEX: idxRaw ? normalizeBars(idxRaw.candles).filter((b) => b.timestamp + dur <= now) : (state.bars.INDEX || []),
       };
       state.lastCandleFetchAt = now;
     }
+    const parentInfo = state.indexId
+      ? evaluateParentIndex(state.bars.INDEX || [], ltpOf(idxQ))
+      : null;
+    state.parentInfo = parentInfo;
 
     if (state.position) {
       const pos = state.position;
@@ -315,6 +454,12 @@ async function pollTick() {
         const stopRow = ordBook.find((o) => String(o.order_id) === String(pos.stopOrderId));
         const exitPx = Number(stopRow?.avg_price || stopRow?.average_price || pos.stopPaise || ltp);
         recordClosedTrade(state, pos, exitPx, exitPx > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS');
+        state.lastPollAt = now;
+        return;
+      }
+      const parentFlip = checkParentFlipExit(pos, parentInfo, state.config);
+      if (parentFlip.exit) {
+        await closeLivePosition(state, parentFlip.reason, sideQ);
         state.lastPollAt = now;
         return;
       }
@@ -340,6 +485,7 @@ async function pollTick() {
       now,
       ceSpreadPaise: state.liveQuotes.CE.spreadPaise,
       peSpreadPaise: state.liveQuotes.PE.spreadPaise,
+      parentInfo,
     });
     state.lastEvaluation = evaluation;
     if (!locks.allowed) {
@@ -369,15 +515,42 @@ function hasV1Conflict(contract, v1Plans = []) {
   });
 }
 
-async function arm({ contract, config = {}, v1Plans = [] }) {
-  if (!contract?.CE?.symbol || !contract?.PE?.symbol) {
-    throw Object.assign(new Error('Select a valid NIFTY expiry and strike before arming Scalper.'), { status: 400 });
-  }
-  if (hasV1Conflict(contract, v1Plans)) {
-    throw Object.assign(new Error('V1 Live Monitor is already armed on this same strike. Use a different strike or disarm V1 first to avoid conflicting SAHI orders.'), { status: 409 });
-  }
+async function arm({ contract = null, expiry = null, dynamicStrike = false, config = {}, v1Plans = [] }) {
   if (active) {
     throw Object.assign(new Error('Live Scalper is already armed. Disarm it first before changing settings.'), { status: 409 });
+  }
+  let chosenContract = contract;
+  let strikeSelection = null;
+  let indexId = null;
+
+  if (dynamicStrike || !chosenContract?.CE?.symbol) {
+    const rec = await recommendDynamicStrike({ expiry: expiry || contract?.expiry || null, v1Plans });
+    indexId = rec.indexId || null;
+    if (!rec.selected?.pair) {
+      throw Object.assign(new Error('No eligible non-V1 NIFTY strike found with valid quotes for dynamic selection.'), { status: 409 });
+    }
+    chosenContract = rec.selected.pair;
+    strikeSelection = {
+      dynamic: true,
+      strike: rec.selected.strike,
+      score: rec.selected.score,
+      hasGreeks: rec.selected.hasGreeks,
+      ceDelta: rec.selected.ceDelta,
+      peDelta: rec.selected.peDelta,
+      avgSpreadRs: rec.selected.avgSpreadRs,
+      skippedV1: rec.skippedV1,
+      reason: rec.selected.reason,
+    };
+  } else {
+    if (hasV1Conflict(chosenContract, v1Plans)) {
+      throw Object.assign(new Error('V1 Live Monitor is already armed on this same strike. Enable Dynamic Strike or pick a different strike.'), { status: 409 });
+    }
+    try {
+      const meta = await marketData.contracts('NIFTY', null, true);
+      indexId = meta?.indexId || null;
+    } catch {
+      indexId = null;
+    }
   }
   const normalized = normalizeConfig(config);
   const date = mongoStore.todayIST();
@@ -385,7 +558,10 @@ async function arm({ contract, config = {}, v1Plans = [] }) {
     armed: true,
     mode: 'LIVE',
     date,
-    contract,
+    contract: chosenContract,
+    strikeSelection,
+    indexId,
+    parentInfo: null,
     config: normalized,
     phase: 'WATCHING',
     position: null,
@@ -396,7 +572,7 @@ async function arm({ contract, config = {}, v1Plans = [] }) {
     tradesCount: 0,
     consecutiveLosses: 0,
     pausedUntil: 0,
-    bars: { CE: [], PE: [] },
+    bars: { CE: [], PE: [], INDEX: [] },
     liveQuotes: { CE: null, PE: null },
     lastCandleFetchAt: 0,
     lastEvaluation: null,
@@ -406,7 +582,14 @@ async function arm({ contract, config = {}, v1Plans = [] }) {
     lastPollAt: 0,
     lastError: '',
   };
-  logEvent(active, 'ARMED', `LIVE Scalper armed on ${contract.CE.symbol} / ${contract.PE.symbol} (${normalized.lots}L · SL ${normalized.stopLossPts}pt · ${normalized.candleSize})`);
+  if (strikeSelection) {
+    logEvent(
+      active,
+      'STRIKE',
+      `Auto-selected ${chosenContract.strike} (score ${strikeSelection.score} · ${strikeSelection.reason})${strikeSelection.skippedV1.length ? ` · skipped V1 strike(s): ${strikeSelection.skippedV1.join(', ')}` : ''}`,
+    );
+  }
+  logEvent(active, 'ARMED', `LIVE Scalper armed on ${chosenContract.CE.symbol} / ${chosenContract.PE.symbol} (${normalized.lots}L · SL ${normalized.stopLossPts}pt · ${normalized.candleSize})`);
   if (timer) clearInterval(timer);
   timer = setInterval(() => { void pollTick(); }, POLL_MS);
   void pollTick();
@@ -436,6 +619,92 @@ async function exitNow() {
   return { trade, status: status() };
 }
 
+async function sync({ contract = null } = {}) {
+  const target = active?.contract || contract;
+  if (!target?.CE?.symbol || !target?.PE?.symbol) {
+    throw Object.assign(new Error('Arm Live Scalper or select a strike first to sync.'), { status: 400 });
+  }
+  const ceSym = String(target.CE.symbol).toUpperCase();
+  const peSym = String(target.PE.symbol).toUpperCase();
+  const posBook = extractPositions(await sahiOrders.positions());
+  const ordBook = extractOrders(await sahiOrders.orders());
+  const openPos = posBook.filter((p) => {
+    const s = String(p.symbol || p.trading_symbol || '').toUpperCase();
+    return (s === ceSym || s === peSym) && Math.abs(Number(p.net_qty ?? p.quantity ?? p.qty ?? 0)) > 0;
+  });
+  if (openPos.length > 1) {
+    throw Object.assign(new Error('Both CE and PE have open positions in SAHI; reconcile manually first.'), { status: 409 });
+  }
+  if (!openPos.length) {
+    if (active?.position) {
+      const p = active.position;
+      const stopRow = ordBook.find((o) => String(o.order_id) === String(p.stopOrderId));
+      const exitPx = Number(stopRow?.avg_price || stopRow?.average_price || p.stopPaise || p.currentLtpPaise || p.entryPaise);
+      recordClosedTrade(active, p, exitPx, 'SYNC_FLAT');
+      return { synced: true, message: `SAHI is flat; closed tracked ${p.side} position in Scalper.`, status: status() };
+    }
+    return { synced: true, message: `No open position in SAHI for ${ceSym} / ${peSym}.`, status: status() };
+  }
+  const row = openPos[0];
+  const sym = String(row.symbol || row.trading_symbol || '').toUpperCase();
+  const side = sym === ceSym ? 'CE' : 'PE';
+  const qty = Math.abs(Number(row.net_qty ?? row.quantity ?? row.qty ?? 0));
+  const avgPaise = Math.round(Number(row.net_avg_price ?? row.avg_price ?? row.buy_price ?? 0));
+  const product = orderProduct(row.product);
+  const existingStop = ordBook.find((o) =>
+    String(o.symbol || o.trading_symbol || '').toUpperCase() === sym &&
+    String(o.txn_type || o.transaction_type || '').toUpperCase() === 'S' &&
+    isActiveOrder(o) &&
+    Number(o.trigger_price ?? o.triggerPrice ?? 0) > 0
+  );
+  if (!active) {
+    throw Object.assign(new Error('Arm Live Scalper on this strike first, then click Sync SAHI to adopt the position.'), { status: 409 });
+  }
+  let stopId = existingStop ? String(existingStop.order_id) : null;
+  let stopPaise = existingStop ? Number(existingStop.trigger_price ?? existingStop.triggerPrice ?? 0) : 0;
+  if (!stopId) {
+    const tickPaise = active.config.tickSizePaise || 5;
+    const tickRs = toRs(tickPaise);
+    stopPaise = Math.floor((avgPaise - paise(active.config.stopLossPts)) / tickPaise) * tickPaise;
+    const limitPaise = paise(sellStopLimitPrice({ price: toRs(stopPaise) }, tickRs));
+    const placed = await sahiOrders.placeOrder({
+      exchange_segment: 'NFO',
+      symbol: sym,
+      txn_type: 'S',
+      qty,
+      order_type: 'SL-LMT',
+      product,
+      validity: 'DAY',
+      price: limitPaise,
+      trigger_price: stopPaise,
+    });
+    stopId = Array.isArray(placed?.order_ids) ? String(placed.order_ids[0]) : placed?.order_id ? String(placed.order_id) : null;
+    if (!stopId) throw new Error('Sync placed a stop but SAHI returned no order ID. Check SAHI immediately.');
+    const ok = await confirmOrderState(stopId, (o) => isActiveOrder(o));
+    if (!ok.ok) throw new Error(`Sync could not confirm protective stop ${stopId}. Check SAHI immediately.`);
+  }
+  active.position = {
+    side,
+    symbol: sym,
+    triggerType: 'SYNCED',
+    qty,
+    product,
+    entryOrderId: null,
+    stopOrderId: stopId,
+    entryPaise: avgPaise,
+    entryIndexPaise: active.parentInfo?.ltpPaise || null,
+    stopPaise,
+    highWatermarkPaise: avgPaise,
+    openedAt: Date.now(),
+    lastStopModifyAt: 0,
+  };
+  active.phase = 'IN_SCALP';
+  active.lastError = '';
+  const msg = `Synced ${side} ${sym} × ${qty} @ ₹${toRs(avgPaise).toFixed(2)} with stop ${stopId} (₹${toRs(stopPaise).toFixed(2)}).`;
+  logEvent(active, 'SYNC', msg);
+  return { synced: true, message: msg, status: status() };
+}
+
 function status() {
   if (!active) return { armed: false, mode: 'LIVE', phase: 'STOPPED', position: null, trades: [], logs: [] };
   const pos = active.position;
@@ -456,6 +725,7 @@ function status() {
     date: active.date,
     phase: active.phase,
     contract: active.contract,
+    strikeSelection: active.strikeSelection || null,
     config: active.config,
     position: pos ? { ...pos, runningPnl } : null,
     dayGrossPnlInr: active.dayGrossPnlInr,
@@ -465,6 +735,7 @@ function status() {
     tradesCount: active.tradesCount,
     consecutiveLosses: active.consecutiveLosses,
     locks: active.locks,
+    parentInfo: active.parentInfo || null,
     liveQuotes: active.liveQuotes,
     lastEvaluation: active.lastEvaluation,
     trades: active.trades,
@@ -483,7 +754,30 @@ async function backtest({ contract, date, config = {} }) {
   const to = Math.min(Date.now(), Date.parse(`${date}T16:00:00+05:30`));
   const ce = await marketData.candles({ instrumentId: contract.CE.id, size: normalized.candleSize, from, to, oi: true });
   const pe = await marketData.candles({ instrumentId: contract.PE.id, size: normalized.candleSize, from, to, oi: true });
-  return runScalperBacktest({ ceCandles: ce.candles || [], peCandles: pe.candles || [], config: normalized, date });
+  let indexCandles = [];
+  if (normalized.useParentIndex) {
+    try {
+      const meta = await marketData.contracts('NIFTY', null, true);
+      if (meta?.indexId) {
+        const idx = await marketData.candles({ instrumentId: meta.indexId, size: normalized.candleSize, from, to });
+        indexCandles = idx.candles || [];
+      }
+    } catch {
+      indexCandles = [];
+    }
+  }
+  return runScalperBacktest({ ceCandles: ce.candles || [], peCandles: pe.candles || [], indexCandles, config: normalized, date });
 }
 
-module.exports = { arm, disarm, exitNow, status, backtest, hasV1Conflict };
+module.exports = {
+  arm,
+  disarm,
+  exitNow,
+  sync,
+  status,
+  backtest,
+  hasV1Conflict,
+  scoreStrikeForScalp,
+  rankStrikesForScalp,
+  recommendDynamicStrike,
+};
