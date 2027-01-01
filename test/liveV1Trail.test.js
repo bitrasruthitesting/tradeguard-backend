@@ -444,3 +444,25 @@ test('fixed-strike freeze limit, broker product matching, LTP pre-stop check and
   assert.equal(placed[1].qty,65);
   assert.equal(cPlan.state,'POSITION_PROTECTED');
 });
+
+test('protectFilled accepts an existing broker profit-locking stop above entry price',async t=>{
+  const {protectFilled}=require('../src/liveExecution');
+  t.mock.method(store,'saveLivePlan',async()=>{});
+  t.mock.method(orders,'orders',async()=>({orders:[
+    {order_id:'s-profit',symbol:'NIFTYCE',txn_type:'S',order_type:'SL-LMT',status:'Open',qty:195,filled_qty:0,trigger_price:16550}
+  ]}));
+  const plan={market:'NIFTY',state:'BROKER_POSITION_SYNC',entryOrderSymbol:'NIFTYCE',entrySide:'CE',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:3,lotSize:65,tickSizePaise:5,highPaise:15900,lowPaise:10690,
+      targetsPaise:[18500,21100,23700,26300,28900,30000,33000]},
+    entryHistory:{CE:[],PE:[]}};
+  await protectFilled(
+    plan,
+    {filled_qty:195,average_price:15900},
+    {stop:{order_id:'s-profit',qty:195,filled_qty:0,trigger_price:16550},imported:true},
+    {symbol:'NIFTYCE',qty:195,net_avg_price:15900,product:'I'}
+  );
+  assert.equal(plan.state,'POSITION_PROTECTED');
+  assert.equal(plan.activeStopPaise,16550);
+  assert.equal(plan.stopOrderId,'s-profit');
+});

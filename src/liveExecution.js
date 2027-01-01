@@ -819,7 +819,10 @@ async function protectFilled(
     Math.max(structuralStopPaise, brokerStopTrigger),
     plan.config.tickSizePaise,
   );
-  if (!(filledQty > 0 && avgPaise > stop.trigger && stop.limit > 0))
+  const validStopLevel = existingBracket.stop
+    ? stop.trigger > 0
+    : avgPaise > stop.trigger;
+  if (!(filledQty > 0 && validStopLevel && stop.limit > 0))
     throw new Error(
       "Entry fill is confirmed but a valid protective stop cannot be calculated. Reconcile and protect the position in SAHI now.",
     );
