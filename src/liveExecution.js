@@ -754,6 +754,10 @@ async function tryFastReentry(plan, tick = null) {
   return sendEntry(plan, candidate, quotes);
 }
 
+const placeSeparateTargetOrder = () =>
+  String(process.env.LIVE_PLACE_TARGET_ORDER || "false").toLowerCase() ===
+  "true";
+
 async function protectFilled(
   plan,
   order,
@@ -1007,7 +1011,7 @@ async function protectFilled(
   } else if (targetOrderId) {
     await cancelAndVerify(targetOrderId);
     targetOrderId = null;
-  } else if (finalTargetPaise) {
+  } else if (finalTargetPaise && placeSeparateTargetOrder()) {
     try {
       const target = await sahiOrders.placeOrder({
         exchange_segment: plan.market === "NIFTY" ? "NFO" : "MCX",
@@ -1087,7 +1091,7 @@ async function protectFilled(
     entryOrderId: null,
     entryIsReentry: false,
     syncedFromBroker: Boolean(existingBracket.imported),
-    message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : " No configured target remains above the fill; protective stop remains active."}`,
+    message: `${existingBracket.imported ? `Synced existing SAHI position (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})` : `Entry fill confirmed (${filledQty} units at ₹${paiseToRupees(avgPaise).toFixed(2)})`}; protective SL-LMT ${stopOrderId} confirmed at ₹${paiseToRupees(stop.trigger).toFixed(2)}.${targetOrderId ? ` SAHI target ${targetOrderId} is active; remaining strategy targets trail the stop.` : finalTargetPaise ? ` Final target ₹${paiseToRupees(finalTargetPaise).toFixed(2)} is software-monitored (no extra short-option margin needed); remaining strategy targets trail the stop.` : " No configured target remains above the fill; protective stop remains active."}`,
   });
 }
 
@@ -2793,6 +2797,17 @@ async function pollPlan(plan, check) {
         currentPosition,
         entryQuote,
         "ENTRY_LEG_LOW_BREACH",
+        snapshot,
+      );
+      return;
+    }
+    const finalTargetPaise = plan.effectiveTargetsPaise?.at(-1) || null;
+    if (!plan.targetOrderId && finalTargetPaise && entryLtp >= finalTargetPaise) {
+      await closePosition(
+        plan,
+        currentPosition,
+        entryQuote,
+        "FINAL_TARGET",
         snapshot,
       );
       return;
