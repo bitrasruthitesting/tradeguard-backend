@@ -18,6 +18,67 @@ const midStepTrailEnabled = () =>
 const liveNearTargetWickEnabled = () =>
   String(process.env.LIVE_NEAR_TARGET_WICK_EXIT ?? "true").toLowerCase() !==
   "false";
+const profitGivebackEnabled = () =>
+  String(process.env.LIVE_PROFIT_GIVEBACK_TRAIL ?? "true").toLowerCase() !==
+  "false";
+
+// Tiered Peak-Profit Giveback trailing stop (Pro-Scalper rule):
+//   - Off below activation threshold (default +12 pts = 1200 paise)
+//   - +12 to <+23 pts: max 30% giveback (locks 70% of peak profit)
+//   - +23 to <+45 pts: max 25% giveback (locks 75% of peak profit)
+//   - >= +45 pts:      max 20% giveback (locks 80% of peak profit)
+// Always keeps >= minBufferPaise (default 4 pts) breathing room and strictly
+// ratchets UP only (floored to exchange tick).
+function profitGivebackTrailStop(
+  stopPaise,
+  fillPricePaise,
+  highWatermarkPaise,
+  tickSizePaise = 5,
+  opts = {},
+) {
+  const stop = Number(stopPaise || 0);
+  const fill = Number(fillPricePaise || 0);
+  const high = Number(highWatermarkPaise || 0);
+  const tick = Math.max(1, Number(tickSizePaise || 5));
+  const activation = Number(
+    opts.activationPaise ?? process.env.LIVE_GIVEBACK_ACTIVATION_PAISE ?? 1200,
+  );
+  const minBuffer = Number(
+    opts.minBufferPaise ?? process.env.LIVE_GIVEBACK_MIN_BUFFER_PAISE ?? 400,
+  );
+  if (!(fill > 0 && high > fill)) return stop;
+  const peakGain = high - fill;
+  if (peakGain < activation) return stop;
+  const givebackPct =
+    peakGain >= 4500 ? 0.2 : peakGain >= 2300 ? 0.25 : 0.3;
+  const allowedGiveback = Math.max(minBuffer, Math.round(peakGain * givebackPct));
+  const rawLock = high - allowedGiveback;
+  const locked = Math.floor(rawLock / tick) * tick;
+  return locked > stop ? locked : stop;
+}
+
+function recordLiveExitMeta(plan, exitPricePaise, now = Date.now()) {
+  const side = plan.entrySide || null;
+  if (!side) return {};
+  const fill = Number(plan.fillPricePaise || 0);
+  const exitPx = Number(exitPricePaise || 0);
+  const peak = Math.max(Number(plan.highWatermarkPaise || 0), fill, exitPx);
+  const rungIndex = Number(plan.targetHits || 0);
+  const rungKey = `${side}:${rungIndex}`;
+  const prevCounts =
+    plan.rungAttemptCounts && typeof plan.rungAttemptCounts === "object"
+      ? { ...plan.rungAttemptCounts }
+      : {};
+  prevCounts[rungKey] = Number(prevCounts[rungKey] || 0) + 1;
+  return {
+    lastExitSide: side,
+    lastExitAt: now,
+    lastExitPeakPaise: peak > 0 ? peak : null,
+    lastExitWasLoss: exitPx > 0 && fill > 0 && exitPx < fill,
+    lastExitRungIndex: rungIndex,
+    rungAttemptCounts: prevCounts,
+  };
+}
 
 // Progressive mid-step trailing stop between consecutive targets (T1->T2, T2->T3, ...):
 //   - At 50% progress toward T(n+1): lock T(n)
@@ -606,10 +667,58 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
     (value) => value > level.highPaise,
   );
   const nextTarget = targetsAboveHigh.find((value) => value > ltp) ?? null;
+  // Post-exit cooldown & rejection-rung guard (Pro-Scalper anti-churn rules)
+  const reclaimOffset = Number(
+    process.env.LIVE_PEAK_RECLAIM_OFFSET_PAISE ?? 200,
+  );
+  const baseCooldownMs = Number(
+    process.env.LIVE_POST_EXIT_COOLDOWN_MS ?? 300000,
+  );
+  const maxPerRung = Number(
+    process.env.LIVE_MAX_REENTRIES_PER_RUNG ?? 2,
+  );
+  const lastExitAt = Number(plan.lastExitAt || 0);
+  const lastExitPeak = Number(plan.lastExitPeakPaise || 0);
+  const sameSideAsLastExit =
+    lastExitAt > 0 && plan.lastExitSide === entrySide;
+  const requiredCooldownMs = plan.lastExitWasLoss
+    ? baseCooldownMs * 2
+    : baseCooldownMs;
+  const cleanBreakout =
+    lastExitPeak > 0 && ltp >= lastExitPeak + reclaimOffset;
+  if (
+    sameSideAsLastExit &&
+    baseCooldownMs > 0 &&
+    now - lastExitAt < requiredCooldownMs &&
+    !cleanBreakout &&
+    !(nextTarget && ltp >= nextTarget)
+  ) {
+    const waitSec = Math.ceil((requiredCooldownMs - (now - lastExitAt)) / 1000);
+    plan.reentryPauseReason = `Post-exit cooldown (${waitSec}s left) on ${entrySide}; resumes after breather or breakout above ₹${paiseToRupees(lastExitPeak + reclaimOffset).toFixed(2)}.`;
+    return null;
+  }
+  const currentRungIndex = targetsAboveHigh.filter((v) => ltp >= v).length;
+  const rungAttempts = Number(
+    plan.rungAttemptCounts?.[`${entrySide}:${currentRungIndex}`] || 0,
+  );
+  const rungBlockedForMidRange =
+    sameSideAsLastExit &&
+    maxPerRung > 0 &&
+    rungAttempts >= maxPerRung &&
+    ltp > level.highPaise &&
+    !cleanBreakout;
+  plan.reentryPauseReason = rungBlockedForMidRange
+    ? `Rung capped (${rungAttempts}/${maxPerRung} attempts on ${entrySide}); waiting for breakout above ₹${paiseToRupees(nextTarget || lastExitPeak + reclaimOffset).toFixed(2)} or High reset.`
+    : null;
   let rawTrigger = ltp < level.highPaise ? level.highPaise : nextTarget;
   let entryReason = "Broker-flat live breakout re-entry pre-armed at next configured rung";
   let midRange = null;
-  if (midRangeEnabled() && ltp > level.highPaise && nextTarget) {
+  if (
+    midRangeEnabled() &&
+    !rungBlockedForMidRange &&
+    ltp > level.highPaise &&
+    nextTarget
+  ) {
     const breakQuote = quoteFor(quotes, pair[breakSide].id);
     const entryQuote = quoteFor(quotes, pair[entrySide].id);
     const formingEntryBar = liveStreams.formingCandle(
@@ -631,8 +740,13 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
     });
     plan.lastMidRangeScore = { ...midRange, side: entrySide };
     const candidateTrigger = ltp + session.alreadyAboveHighOffsetPaise;
-    if (midRange.qualified && candidateTrigger < nextTarget) {
-      rawTrigger = candidateTrigger;
+    const minTriggerFloor =
+      sameSideAsLastExit && lastExitPeak > 0
+        ? lastExitPeak + reclaimOffset
+        : 0;
+    const effectiveTrigger = Math.max(candidateTrigger, minTriggerFloor);
+    if (midRange.qualified && effectiveTrigger < nextTarget) {
+      rawTrigger = effectiveTrigger;
       entryReason = `Mid-range momentum re-entry (score ${midRange.score}/${midRange.threshold}: ${midRange.notes.join(", ")})`;
     }
   }
@@ -1912,9 +2026,16 @@ async function closePosition(plan, position, quote, reason, snapshot) {
     const remainingQty = Math.abs(Number(postPos?.qty || 0));
     const exitRow = post.orders.find((row) => String(row.order_id) === exitOrderId);
     if (remainingQty === 0) {
+      const exitNow = Date.now();
+      const exitMeta = recordLiveExitMeta(
+        plan,
+        Number(exitRow?.avg_price || exitRow?.average_price || limit * 100 || 0),
+        exitNow,
+      );
       await persist(plan, {
+        ...exitMeta,
         state: "POSITION_CLOSED",
-        lastClosedAtSlot: Math.floor(Date.now() / 300000) * 300000,
+        lastClosedAtSlot: Math.floor(exitNow / 300000) * 300000,
         fastReentryContext: null,
         stopOrderId: null,
         targetOrderId: null,
@@ -2138,7 +2259,7 @@ async function trailStopOnLiveTick(plan, tick) {
     plan.config.firstTargetProtectPct,
     plan.config.tickSizePaise,
   );
-  const snapped = midStepTrailEnabled()
+  const withMidStep = midStepTrailEnabled()
     ? Math.max(
         baseSnapped,
         midStepTrailStop(
@@ -2149,6 +2270,17 @@ async function trailStopOnLiveTick(plan, tick) {
         ),
       )
     : baseSnapped;
+  const snapped = profitGivebackEnabled()
+    ? Math.max(
+        withMidStep,
+        profitGivebackTrailStop(
+          withMidStep,
+          Number(plan.fillPricePaise),
+          highWatermarkPaise,
+          plan.config.tickSizePaise,
+        ),
+      )
+    : withMidStep;
   const higherStop = snapped > Number(plan.activeStopPaise || 0);
   const canModify = Date.now() - Number(plan.lastStopModifyAt || 0) >= 1000;
   if (higherStop && snapped < ltp && canModify && plan.stopOrderId) {
@@ -2461,6 +2593,12 @@ function computeNextMove(plan, snap, session, now) {
         return {
           mode: "REENTRY_WATCH",
           nextMove: `SAHI is flat (replay still tracks an older trade). Live re-entry watch (T1–T7): pre-arming ${nextLive.entrySide} at ${label} ${fmtRs(nextLive.triggerPaise)} (limit ${fmtRs(nextLive.triggerPaise + Number(plan.config?.stopLimitOffsetPaise || 50))}) while ${nextLive.breakSide} stays below ${fmtRs(otherRec)}.`,
+        };
+      }
+      if (plan.reentryPauseReason) {
+        return {
+          mode: "REENTRY_WATCH",
+          nextMove: plan.reentryPauseReason,
         };
       }
       return {
@@ -3204,7 +3342,13 @@ async function pollPlan(plan, check) {
         if (target && isActive(target))
           await cancelAndVerify(plan.targetOrderId);
       }
+      const exitMeta = recordLiveExitMeta(
+        plan,
+        Number(plan.activeStopPaise || quoteLtpPaise(quoteFor(quotes, plan.contract[plan.entrySide]?.id)) || 0),
+        Date.now(),
+      );
       await persist(plan, {
+        ...exitMeta,
         state: "POSITION_CLOSED",
         lastClosedAtSlot: currentSlot,
         fastReentryContext: null,
@@ -4484,4 +4628,6 @@ if (process.env.NODE_TEST_CONTEXT)
     midStepTrailStop,
     evaluateLiveNearTargetWickRejection,
     confirmActiveStop,
+    profitGivebackTrailStop,
+    recordLiveExitMeta,
   });

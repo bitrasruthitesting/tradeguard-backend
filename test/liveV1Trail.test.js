@@ -24,19 +24,26 @@ test('NIFTY live uses V1 target steps only and leaves unresolved exits alone', a
     await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:price});
   }
   await tick(12010);
-  assert.deepEqual(triggers,[]);
+  // With default LIVE_PROFIT_GIVEBACK_TRAIL=true:
+  //   12010 (+20.10 pts) -> 30% giveback (603) -> 11405 (locks 70% profit even before T1!)
+  assert.deepEqual(triggers,[11405]);
   await tick(12015);
   await tick(14000);
   await tick(13000);
   await tick(22100);
-  assert.deepEqual(triggers,[10500,13005,21000]);
+  //   12015 (+20.15 pts) -> 30% giveback (605) -> 11410
+  //   14000 (+40.00 pts) -> mid-step locks 13005
+  //   22100 (+121.00 pts) -> mid-step locks 21000
+  assert.deepEqual(triggers,[11405,11410,13005,21000]);
   plan.state='BROKER_RECONCILIATION_REQUIRED';
   plan.activeStopPaise=9000;
   await tick(23000);
-  assert.equal(triggers.length,3);
-  // With LIVE_MID_STEP_TRAIL=false, legacy discrete V1 target steps apply.
-  const prevEnv=process.env.LIVE_MID_STEP_TRAIL;
+  assert.equal(triggers.length,4);
+  // With both LIVE_MID_STEP_TRAIL=false & LIVE_PROFIT_GIVEBACK_TRAIL=false, legacy discrete V1 steps apply.
+  const prevMid=process.env.LIVE_MID_STEP_TRAIL;
+  const prevGb=process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
   process.env.LIVE_MID_STEP_TRAIL='false';
+  process.env.LIVE_PROFIT_GIVEBACK_TRAIL='false';
   try {
     triggers.length=0;
     const legacyPlan={state:'POSITION_PROTECTED',market:'NIFTY',contract:{CE:{id:123}},entrySide:'CE',
@@ -48,8 +55,10 @@ test('NIFTY live uses V1 target steps only and leaves unresolved exits alone', a
     }
     assert.deepEqual(triggers,[10500,12015,20000]);
   } finally {
-    if(prevEnv===undefined) delete process.env.LIVE_MID_STEP_TRAIL;
-    else process.env.LIVE_MID_STEP_TRAIL=prevEnv;
+    if(prevMid===undefined) delete process.env.LIVE_MID_STEP_TRAIL;
+    else process.env.LIVE_MID_STEP_TRAIL=prevMid;
+    if(prevGb===undefined) delete process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
+    else process.env.LIVE_PROFIT_GIVEBACK_TRAIL=prevGb;
   }
 });
 test('only an idle plan can report nothing to sync without a conflict', () => {
@@ -274,13 +283,20 @@ test('sellStopLimitPrice uses ₹2 default gap, floors penny triggers and trail 
   const plan={enabled:true,state:'POSITION_PROTECTED',market:'NIFTY',contract:{CE:{id:123}},entrySide:'CE',
     stopOrderId:'stop',activeStopPaise:9000,fillPricePaise:10000,
     effectiveTargetsPaise:[12015,14000,16000,18000,20000,22000,24000],config:{tickSizePaise:5}};
-  await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:12100});
-  assert.equal(plan.state,'POSITION_PROTECTED');
-  assert.equal(plan.activeStopPaise,10510);
-  plan.enabled=false;
-  plan.lastStopModifyAt=0;
-  await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:14100});
-  assert.equal(plan.activeStopPaise,10510);
+  const prevGb=process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
+  process.env.LIVE_PROFIT_GIVEBACK_TRAIL='false';
+  try {
+    await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:12100});
+    assert.equal(plan.state,'POSITION_PROTECTED');
+    assert.equal(plan.activeStopPaise,10510);
+    plan.enabled=false;
+    plan.lastStopModifyAt=0;
+    await trailStopOnLiveTick(plan,{instrument_id:123,last_trade_price:14100});
+    assert.equal(plan.activeStopPaise,10510);
+  } finally {
+    if(prevGb===undefined) delete process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
+    else process.env.LIVE_PROFIT_GIVEBACK_TRAIL=prevGb;
+  }
 });
 
 test('re-entry pre-arms at next target T1-T7 without lagging candle/volume wait; optional filter still works',()=>{
@@ -558,15 +574,22 @@ test('trailing falls back to cancel-and-replace when SAHI reports order is not i
     contract:{CE:{id:1,symbol:'NIFTYCE'}},stopOrderId:'stop-old',filledQty:195,fillPricePaise:15900,
     activeStopPaise:10690,positionProduct:'I',
     effectiveTargetsPaise:[18500,21100,23700,26300,28900,30000,33000],config:{tickSizePaise:5}};
-  await trailStopOnLiveTick(plan,{instrument_id:1,last_trade_price:18705});
-  assert.equal(modCalls,2);
-  assert.equal(cancelled,'stop-old');
-  assert.equal(placed.order_type,'SL-LMT');
-  assert.equal(placed.trigger_price,16550);
-  assert.equal(placed.qty,195);
-  assert.equal(plan.stopOrderId,'stop-new');
-  assert.equal(plan.activeStopPaise,16550);
-  assert.equal(plan.state,'POSITION_PROTECTED');
+  const prevGb=process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
+  process.env.LIVE_PROFIT_GIVEBACK_TRAIL='false';
+  try {
+    await trailStopOnLiveTick(plan,{instrument_id:1,last_trade_price:18705});
+    assert.equal(modCalls,2);
+    assert.equal(cancelled,'stop-old');
+    assert.equal(placed.order_type,'SL-LMT');
+    assert.equal(placed.trigger_price,16550);
+    assert.equal(placed.qty,195);
+    assert.equal(plan.stopOrderId,'stop-new');
+    assert.equal(plan.activeStopPaise,16550);
+    assert.equal(plan.state,'POSITION_PROTECTED');
+  } finally {
+    if(prevGb===undefined) delete process.env.LIVE_PROFIT_GIVEBACK_TRAIL;
+    else process.env.LIVE_PROFIT_GIVEBACK_TRAIL=prevGb;
+  }
 });
 
 test('evaluatePendingEntryTrailDown lowers pending T1 order on near-High dip and resets below High',()=>{
@@ -768,4 +791,48 @@ test('confirmActiveStop retries across SAHI propagation lag and rate limits befo
   assert.equal(bad.ok,false);
   assert.match(bad.details,/status=Rejected/);
   assert.match(bad.details,/rej=Trigger above LTP/);
+});
+
+test('profitGivebackTrailStop locks 70%/75%/80% on tiered peak gains without choking small moves',()=>{
+  const {profitGivebackTrailStop}=require('../src/liveExecution');
+  // Below +12 pts activation: untouched
+  assert.equal(profitGivebackTrailStop(17850,17928,18900,5),17850);
+  // +20.50 pts (₹4,000 on 195 qty): 30% giveback (615) -> locks 19360 (70%!)
+  assert.equal(profitGivebackTrailStop(17850,17928,19978,5),19360);
+  // Today's exact trade: fill 179.28, peak 204.70 (+25.42 pts) -> 25% giveback -> locks 198.30 (75%!)
+  assert.equal(profitGivebackTrailStop(18500,17928,20470,5),19830);
+  // Big trend: +51.30 pts -> 20% giveback -> locks 220.30 (80%!)
+  assert.equal(profitGivebackTrailStop(18500,17928,23058,5),22030);
+  // Never lowers an already higher stop
+  assert.equal(profitGivebackTrailStop(20200,17928,20470,5),20200);
+});
+
+test('liveReentrySignal enforces post-exit cooldown and allows peak+2 breakout bypass',()=>{
+  const {liveReentrySignal,recordLiveExitMeta}=require('../src/liveExecution');
+  const now=Date.parse('2027-01-01T13:35:00+05:30');
+  const basePlan={
+    market:'NIFTY',state:'POSITION_CLOSED',
+    contract:{CE:{id:1,symbol:'NIFTYCE'},PE:{id:2,symbol:'NIFTYPE'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:3,lotSize:65,tickSizePaise:5,
+      highPaise:15900,lowPaise:10690,targetsPaise:[18500,21100,23700,26300,28900,30000,33000]},
+  };
+  const exitMeta=recordLiveExitMeta({...basePlan,entrySide:'CE',fillPricePaise:17928,highWatermarkPaise:20470,targetHits:1},19830,now-60000);
+  const cooledPlan={...basePlan,...exitMeta};
+  const q1={data:{1:{last_trade_price:19500,last_trade_time:now},2:{last_trade_price:5600,last_trade_time:now}}};
+  // 1 min after profit exit (needs 5 min): blocked below peak+2 (206.70)
+  assert.equal(liveReentrySignal(cooledPlan,cooledPlan.contract,q1,{CE:[],PE:[]},now),null);
+  assert.match(cooledPlan.reentryPauseReason,/Post-exit cooldown/);
+  // Clean breakout above peak+2 (206.70): allowed immediately!
+  const qBreak={data:{1:{last_trade_price:20700,last_trade_time:now},2:{last_trade_price:5600,last_trade_time:now}}};
+  const sigBreak=liveReentrySignal({...cooledPlan},cooledPlan.contract,qBreak,{CE:[],PE:[]},now);
+  assert.ok(sigBreak);
+  assert.equal(sigBreak.entrySide,'CE');
+  // Opposite leg (PE) reversal is never blocked by CE cooldown
+  const qOpp={data:{1:{last_trade_price:5600,last_trade_time:now},2:{last_trade_price:19500,last_trade_time:now}}};
+  const sigOpp=liveReentrySignal({...cooledPlan},cooledPlan.contract,qOpp,{CE:[],PE:[]},now);
+  assert.ok(sigOpp);
+  assert.equal(sigOpp.entrySide,'PE');
+  // After cooldown passes (6 min), resumes normally
+  const sigAfter=liveReentrySignal({...cooledPlan,lastExitAt:now-360000},cooledPlan.contract,q1,{CE:[],PE:[]},now);
+  assert.ok(sigAfter);
 });
