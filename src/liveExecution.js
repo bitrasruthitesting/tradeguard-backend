@@ -1613,6 +1613,33 @@ function effectiveTargetsFor(
     .filter((value) => Number.isSafeInteger(value) && value > entryPricePaise);
 }
 
+async function modifyStopSafe(orderId, prices) {
+  try {
+    return await sahiOrders.modifyOrder(orderId, {
+      order_type: "SL-LMT",
+      price: prices.limit,
+      trigger_price: prices.trigger,
+    });
+  } catch (err) {
+    if (!/not in a modifiable state/i.test(String(err?.message || ""))) throw err;
+    const book = extractOrders(await sahiOrders.orders());
+    const existing = book?.find((row) => String(row.order_id) === String(orderId));
+    if (!existing || !isActive(existing)) {
+      const st = existing ? `${existing.status || existing.order_status || "unknown"}` : "missing";
+      throw new Error(`Stop order ${orderId} is not modifiable (status: ${st}). Check SAHI order book.`);
+    }
+    try {
+      return await sahiOrders.modifyOrder(orderId, {
+        price: prices.limit,
+        trigger_price: prices.trigger,
+      });
+    } catch (retryErr) {
+      const details = `${existing.order_type || "?"}/${existing.status || "?"}, exchId=${existing.exchange_order_id ?? "null"}, trig=${existing.trigger_price ?? 0}`;
+      throw new Error(`${retryErr.message} (stop ${orderId}: ${details})`);
+    }
+  }
+}
+
 async function trailStopOnLiveTick(plan, tick) {
   if (
     plan.enabled === false ||
@@ -1659,11 +1686,7 @@ async function trailStopOnLiveTick(plan, tick) {
       highWatermarkPaise,
       message: `Live tick trail is advancing the SAHI stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
     });
-    await sahiOrders.modifyOrder(plan.stopOrderId, {
-      order_type: "SL-LMT",
-      price: prices.limit,
-      trigger_price: prices.trigger,
-    });
+    await modifyStopSafe(plan.stopOrderId, prices);
     const confirmedOrders = extractOrders(await sahiOrders.orders());
     const confirmedStop = confirmedOrders?.find(
       (item) => String(item.order_id) === String(plan.stopOrderId),
@@ -2511,11 +2534,7 @@ async function pollPlan(plan, check) {
       return;
     }
     const prices = stopPrices(requestedTriggerPaise, plan.config.tickSizePaise);
-    await sahiOrders.modifyOrder(plan.stopOrderId, {
-      order_type: "SL-LMT",
-      price: prices.limit,
-      trigger_price: prices.trigger,
-    });
+    await modifyStopSafe(plan.stopOrderId, prices);
     const confirmedOrders = extractOrders(await sahiOrders.orders());
     const confirmedStop = confirmedOrders?.find(
       (item) => String(item.order_id) === String(plan.stopOrderId),
@@ -2907,11 +2926,7 @@ async function pollPlan(plan, check) {
           highWatermarkPaise,
           message: `Modifying the SAHI protective stop to ₹${paiseToRupees(prices.trigger).toFixed(2)}.`,
         });
-        await sahiOrders.modifyOrder(plan.stopOrderId, {
-          order_type: "SL-LMT",
-          price: prices.limit,
-          trigger_price: prices.trigger,
-        });
+        await modifyStopSafe(plan.stopOrderId, prices);
         const confirmedOrders = extractOrders(await sahiOrders.orders());
         const confirmedStop = confirmedOrders?.find(
           (row) => String(row.order_id) === String(plan.stopOrderId),
