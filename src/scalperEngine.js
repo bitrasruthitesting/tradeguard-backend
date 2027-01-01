@@ -288,7 +288,33 @@ function checkScalpLocks(state, cfg, now) {
     const secs = Math.ceil((state.pausedUntil - now) / 1000);
     return { allowed: false, code: 'COOLDOWN', reason: `Cooldown active (${secs}s remaining).`, ...base };
   }
-  return { allowed: true, code: 'READY', reason: '', ...base };
+  const remainingRiskInr = Math.max(0, cfg.maxDailyLossInr + dayNet);
+  const minRiskNeeded = cfg.roundTripChargesPerTradeInr + cfg.quantity * 3; // need room for >= 3 pt SL + charges
+  if (remainingRiskInr < minRiskNeeded) {
+    return {
+      allowed: false,
+      code: 'DAILY_LOSS_LOCK',
+      reason: `Remaining daily risk budget (₹${remainingRiskInr.toFixed(0)}) is too small for a safe stop. Stopping before breaching −₹${cfg.maxDailyLossInr.toFixed(0)}.`,
+      ...base,
+      remainingRiskInr,
+    };
+  }
+  return { allowed: true, code: 'READY', reason: '', ...base, remainingRiskInr };
+}
+
+// Caps a new trade's SL (and adverse flip) so that even a full stop-out + charges
+// cannot push day Net P&L past -maxDailyLossInr.
+function capTradeConfigToBudget(tradeCfg, state) {
+  const remainingRiskInr = Math.max(0, tradeCfg.maxDailyLossInr + Number(state.dayNetPnlInr || 0));
+  const netRoomForPts = Math.max(0, remainingRiskInr - tradeCfg.roundTripChargesPerTradeInr);
+  const maxSlPts = Math.floor((netRoomForPts / tradeCfg.quantity) * 2) / 2;
+  if (maxSlPts < 3) return null; // skip trade — not enough room left
+  if (maxSlPts >= tradeCfg.stopLossPts) return tradeCfg;
+  return {
+    ...tradeCfg,
+    stopLossPts: maxSlPts,
+    adverseFlipPts: Math.min(tradeCfg.adverseFlipPts, Math.max(2, Math.round(maxSlPts * 0.85 * 2) / 2)),
+  };
 }
 
 function scoreSide(bars, cfg, spreadPaise = null) {
@@ -696,7 +722,9 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     if (signal.side) {
       const entryBar = signal.side === 'CE' ? row.ce : row.pe;
       const tradeTune = signal.side === 'CE' ? ceTune : peTune;
-      const tradeCfg = tradeTune.applied ? tradeTune.config : stepCfg;
+      const baseTradeCfg = tradeTune.applied ? tradeTune.config : stepCfg;
+      const tradeCfg = capTradeConfigToBudget(baseTradeCfg, state);
+      if (!tradeCfg) continue;
       const tick = Math.max(1, tradeCfg.tickSizePaise || 5);
       const entryPaise = Math.ceil(entryBar.close / tick) * tick;
       const stopPaise = Math.floor((entryPaise - Math.round(tradeCfg.stopLossPts * 100)) / tick) * tick;
@@ -790,6 +818,7 @@ module.exports = {
   istMinutesOfDay,
   isAllowedSessionTime,
   checkScalpLocks,
+  capTradeConfigToBudget,
   scoreSide,
   computeEma,
   evaluateParentIndex,

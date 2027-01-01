@@ -9,6 +9,7 @@ const {
   computeAdaptiveScalpParams,
   normalizeBars,
   checkScalpLocks,
+  capTradeConfigToBudget,
   evaluateParentIndex,
   checkParentFlipExit,
   evaluateScalpEntry,
@@ -510,8 +511,14 @@ async function pollTick() {
     state.phase = 'WATCHING';
     if (evaluation.side) {
       const sideTune = evaluation.side === 'CE' ? ceTune : peTune;
-      const sideCfg = sideTune.applied ? sideTune.config : stepCfg;
-      await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg);
+      const baseSideCfg = sideTune.applied ? sideTune.config : stepCfg;
+      const sideCfg = capTradeConfigToBudget(baseSideCfg, state);
+      if (!sideCfg) {
+        state.phase = 'DAILY_LOSS_LOCK';
+        logEvent(state, 'LOCK', 'Remaining daily risk budget too small for a safe stop; skipping entry.');
+      } else {
+        await openLivePosition(state, evaluation.side, evaluation.triggerType, evaluation.side === 'CE' ? ceQ : peQ, sideCfg);
+      }
     }
     state.lastPollAt = now;
     state.lastError = '';

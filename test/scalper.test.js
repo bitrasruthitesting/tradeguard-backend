@@ -8,6 +8,7 @@ const {
   computeAdaptiveScalpParams,
   isAllowedSessionTime,
   checkScalpLocks,
+  capTradeConfigToBudget,
   evaluateParentIndex,
   checkParentFlipExit,
   evaluateScalpEntry,
@@ -285,4 +286,18 @@ test('computeAdaptiveScalpParams scales SL/BE/Flip/Time/Cap automatically from A
   const manual = computeAdaptiveScalpParams(volBars, { candleSize: '5m', autoTune: false, stopLossPts: 5 });
   assert.equal(manual.applied, false);
   assert.equal(manual.config.stopLossPts, 5);
+});
+
+test('capTradeConfigToBudget prevents breaching Max Loss ₹12,000 on 10 lots', () => {
+  const cfg = normalizeConfig({ candleSize: '5m', lots: 10, stopLossPts: 10.5 }); // maxLoss=12000, charges=270, qty=650
+  // After losing ₹7,095, only ₹4,905 budget remains -> SL capped to 7.0 pts (4550 + 270 = ₹4,820 <= ₹4,905)
+  const capped = capTradeConfigToBudget(cfg, { dayNetPnlInr: -7095 });
+  assert.ok(capped);
+  assert.equal(capped.stopLossPts, 7);
+  assert.ok(capped.stopLossPts * capped.quantity + capped.roundTripChargesPerTradeInr <= 4905);
+  // After losing ₹10,500, only ₹1,500 remains -> checkScalpLocks blocks entry before breaching ₹12,000!
+  const blocked = checkScalpLocks({ dayNetPnlInr: -10500 }, cfg, 1000);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.code, 'DAILY_LOSS_LOCK');
+  assert.equal(capTradeConfigToBudget(cfg, { dayNetPnlInr: -10500 }), null);
 });
