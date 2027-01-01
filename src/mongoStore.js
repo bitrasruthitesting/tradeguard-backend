@@ -1,4 +1,5 @@
 const { MongoClient } = require('mongodb');
+const crypto = require('crypto');
 
 const IST = 'Asia/Kolkata';
 let client = null;
@@ -33,7 +34,10 @@ async function initialize() {
     db.collection('strategy_inputs').createIndex({ scope: 1, market: 1, date: 1 }, { unique: true }),
     db.collection('strategy_inputs').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.collection('paper_runs').createIndex({ createdAt: -1 }),
-    db.collection('live_plans').createIndex({ market: 1, date: 1 }, { unique: true })
+    db.collection('live_plans').createIndex({ market: 1, date: 1 }, { unique: true }),
+    db.collection('backtest_reports').createIndex({ kind: 1, paramsHash: 1, createdAt: -1 }),
+    db.collection('backtest_reports').createIndex({ kind: 1, keyDate: 1, createdAt: -1 }),
+    db.collection('backtest_reports').createIndex({ id: 1 }, { unique: true })
   ]);
   await strategyInputs.deleteMany({ scope: { $ne: 'paper' }, expiresAt: { $lte: new Date() } });
   await strategyInputs.updateMany({ scope: { $ne: 'paper' }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
@@ -145,9 +149,66 @@ async function disableLivePlans(date) {
   await c.updateMany({ date }, { $set: { enabled: false, updatedAt: new Date() } });
 }
 
+function canonicalJson(value) {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+}
+
+function hashReportParams(kind, params) {
+  return crypto.createHash('sha256').update(`${kind}:${canonicalJson(params)}`).digest('hex');
+}
+
+async function findBacktestReport(kind, paramsHash) {
+  const c = collection('backtest_reports');
+  if (!c) return null;
+  return c.findOne(
+    { kind: String(kind), paramsHash: String(paramsHash) },
+    { projection: { _id: 0 }, sort: { createdAt: -1 } },
+  );
+}
+
+// Always inserts a new record (never overwrites) so changed inputs keep full history.
+async function saveBacktestReport({ kind, keyDate, label, paramsHash, params, metrics, result }) {
+  const doc = {
+    id: crypto.randomUUID(),
+    kind: String(kind),
+    keyDate: String(keyDate || todayIST()),
+    label: String(label || ''),
+    paramsHash: String(paramsHash),
+    params,
+    metrics: metrics || null,
+    result,
+    createdAt: new Date(),
+  };
+  const c = collection('backtest_reports');
+  if (c) await c.insertOne({ ...doc });
+  return { ...doc, persisted: Boolean(c) };
+}
+
+async function listBacktestReports({ kind = null, keyDate = null, limit = 30 } = {}) {
+  const c = collection('backtest_reports');
+  if (!c) return [];
+  const query = {};
+  if (kind) query.kind = String(kind);
+  if (keyDate) query.keyDate = String(keyDate);
+  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 30));
+  return c.find(query, { projection: { _id: 0, result: 0 } }).sort({ createdAt: -1 }).limit(safeLimit).toArray();
+}
+
+async function getBacktestReportById(id) {
+  const c = collection('backtest_reports');
+  if (!c) return null;
+  return c.findOne({ id: String(id) }, { projection: { _id: 0 } });
+}
+
 async function close() { clearTimeout(inputCleanupTimer); if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput,
-  savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, saveLivePlan, getLivePlan, activeLivePlans, disableLivePlans, close
+  savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, saveLivePlan, getLivePlan, activeLivePlans, disableLivePlans,
+  hashReportParams, findBacktestReport, saveBacktestReport, listBacktestReports, getBacktestReportById,
+  close
 };

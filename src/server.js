@@ -121,16 +121,75 @@ app.post('/api/paper/runs', appAuth.requireOwnerSession, async (req, res) => {
   } catch (error) { res.status(503).json({ error: error.message }); }
 });
 
-app.post('/api/paper/nifty-v2', appAuth.requireOwnerSession, (req, res) => {
-  try { res.json(require('./niftyV2/replay').replay(req.body)); }
-  catch (error) { res.status(400).json({ error: error.message }); }
+app.get('/api/reports', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const reports = await mongoStore.listBacktestReports({
+      kind: req.query.kind ? String(req.query.kind) : null,
+      keyDate: req.query.date ? String(req.query.date) : null,
+      limit: Number(req.query.limit) || 30,
+    });
+    res.json({ reports, persisted: mongoStore.status().connected });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.get('/api/reports/:id', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const report = await mongoStore.getBacktestReportById(req.params.id);
+    if (!report) return res.status(404).json({ error: 'Saved report not found.' });
+    res.json({ report, cached: true });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.post('/api/paper/nifty-v2', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const cacheParams = { ...payload };
+    delete cacheParams.forceRefresh;
+    delete cacheParams.ceCandles;
+    delete cacheParams.peCandles;
+    const keyDate = String(payload.date || mongoStore.todayIST());
+    const paramsHash = mongoStore.hashReportParams('NIFTY_V2', {
+      ...cacheParams,
+      ceCount: Array.isArray(payload.ceCandles) ? payload.ceCandles.length : 0,
+      peCount: Array.isArray(payload.peCandles) ? payload.peCandles.length : 0,
+    });
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('NIFTY_V2', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = require('./niftyV2/replay').replay(payload);
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'NIFTY_V2',
+      keyDate,
+      label: `NIFTY V2 · ${keyDate}`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result?.metrics || result?.summary || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
 app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) => {
   try {
     const { runBacktest } = require('./backtestEngine');
     const requestBody = req.body || {};
+    const forceRefresh = Boolean(requestBody.forceRefresh);
     const market = String(requestBody.config?.market || '').toUpperCase();
+    const kind = market === 'GOLDM' ? 'GOLDM_V1' : 'NIFTY_V1';
+    const keyDate = String(requestBody.date || mongoStore.todayIST());
+    const cacheParams = { date: keyDate, market, config: requestBody.config || {}, source: requestBody.source || '' };
+    const paramsHash = mongoStore.hashReportParams(kind, cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport(kind, paramsHash);
+      if (cached?.result) {
+        return res.json({ result: cached.result, persisted: true, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
     const otherMarket = market === 'NIFTY' ? 'GOLDM' : market === 'GOLDM' ? 'NIFTY' : null;
     const otherRun = otherMarket ? await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket) : null;
     const otherLossInr = Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0));
@@ -140,7 +199,16 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
     if (otherLossInr > 0) result.assumptions.push(`Combined NIFTY/GOLDM daily loss budget counts ₹${otherLossInr.toFixed(2)} net loss from the latest ${otherMarket} replay saved for this date.`);
     const saved = { id: crypto.randomUUID(), ...result, configuration: effectiveRequest.config };
     await mongoStore.savePaperRun(saved);
-    res.json({ result: saved, persisted: mongoStore.status().connected });
+    const report = await mongoStore.saveBacktestReport({
+      kind,
+      keyDate,
+      label: `${market} V1 · ${keyDate} · Lots ${requestBody.config?.lots || 1}`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.metrics || null,
+      result: saved,
+    });
+    res.json({ result: saved, persisted: mongoStore.status().connected, cached: false, reportId: report.id, savedAt: report.createdAt });
   } catch (error) {
     res.status(400).json({ error: error.message });
   }
@@ -268,12 +336,60 @@ app.post('/api/scalper/sync', appAuth.requireOwnerSession, async (req, res) => {
   catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) => {
-  try { res.json(await scalperLive.backtest(req.body || {})); }
-  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const keyDate = String(payload.date || mongoStore.todayIST());
+    const strike = payload.contract?.strike ?? payload.contract?.CE?.strike ?? '';
+    const expiry = payload.contract?.expiry ?? payload.contract?.CE?.expiry ?? '';
+    const cacheParams = { date: keyDate, expiry, strike, config: payload.config || {} };
+    const paramsHash = mongoStore.hashReportParams('SCALPER', cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('SCALPER', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = await scalperLive.backtest(payload);
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'SCALPER',
+      keyDate,
+      label: `Scalper ${keyDate} · ${strike || '—'} · ${result.candleSize} · ${result.config?.lots || 1}L`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.metrics || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req, res) => {
-  try { res.json(await scalperLive.backtestExpiryDays(req.body || {})); }
-  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+  try {
+    const payload = req.body || {};
+    const forceRefresh = Boolean(payload.forceRefresh);
+    const keyDate = mongoStore.todayIST();
+    const expiry = String(payload.expiry || '');
+    const days = Number(payload.days || 5);
+    const cacheParams = { asOfDate: keyDate, expiry, days, config: payload.config || {} };
+    const paramsHash = mongoStore.hashReportParams('SCALPER_EXPIRY', cacheParams);
+    if (!forceRefresh) {
+      const cached = await mongoStore.findBacktestReport('SCALPER_EXPIRY', paramsHash);
+      if (cached?.result) {
+        return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
+      }
+    }
+    const result = await scalperLive.backtestExpiryDays(payload);
+    const saved = await mongoStore.saveBacktestReport({
+      kind: 'SCALPER_EXPIRY',
+      keyDate,
+      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${result.config?.lots || 1}L`,
+      paramsHash,
+      params: cacheParams,
+      metrics: result.summary || null,
+      result,
+    });
+    res.json({ ...result, cached: false, reportId: saved.id, savedAt: saved.createdAt, persisted: saved.persisted });
+  } catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 
 app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {

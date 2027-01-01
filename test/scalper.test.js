@@ -301,3 +301,14 @@ test('capTradeConfigToBudget prevents breaching Max Loss ₹12,000 on 10 lots', 
   assert.equal(blocked.code, 'DAILY_LOSS_LOCK');
   assert.equal(capTradeConfigToBudget(cfg, { dayNetPnlInr: -10500 }), null);
 });
+
+test('hashReportParams matches identical inputs regardless of key order and splits when any value changes', () => {
+  const { hashReportParams } = require('../src/mongoStore');
+  const h1 = hashReportParams('SCALPER', { date: '2027-01-01', config: { lots: 3, stopLossPts: 7 } });
+  const h2 = hashReportParams('SCALPER', { config: { stopLossPts: 7, lots: 3 }, date: '2027-01-01' });
+  const hChanged = hashReportParams('SCALPER', { date: '2027-01-01', config: { lots: 4, stopLossPts: 7 } });
+  const hKind = hashReportParams('NIFTY_V1', { date: '2027-01-01', config: { lots: 3, stopLossPts: 7 } });
+  assert.equal(h1, h2);
+  assert.notEqual(h1, hChanged);
+  assert.notEqual(h1, hKind);
+});
