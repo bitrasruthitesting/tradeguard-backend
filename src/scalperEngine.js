@@ -6,38 +6,65 @@ const {
   hasBearishDivergence,
 } = require('./midRangeReentry');
 
+const TIMEFRAME_PRESETS = Object.freeze({
+  '5m': Object.freeze({
+    stopLossPts: 7,
+    breakevenPts: 8,
+    breakevenOffsetPts: 1,
+    targetPts: 0,
+    adverseFlipPts: 5,
+    timeStopMinutes: 10,
+    minVolRatio: 1.35,
+    maxTradesPerDay: 5,
+    parentFlipPts: 15,
+  }),
+  '1m': Object.freeze({
+    stopLossPts: 6,
+    breakevenPts: 7,
+    breakevenOffsetPts: 1,
+    targetPts: 0,
+    adverseFlipPts: 5,
+    timeStopMinutes: 5,
+    minVolRatio: 1.35,
+    maxTradesPerDay: 6,
+    parentFlipPts: 12,
+  }),
+});
+
+const estimatedChargesInr = (lots) => Math.round(50 + Math.max(1, Number(lots || 1)) * 22);
+
 const DEFAULT_CONFIG = Object.freeze({
   market: 'NIFTY',
-  candleSize: '1m', // '1m' | '5m'
+  candleSize: '5m', // '5m' | '1m'
   lots: 1,
   lotSize: 65,
   tickSizePaise: 5,
-  stopLossPts: 5,
-  breakevenPts: 5,
+  stopLossPts: 7,
+  breakevenPts: 8,
   breakevenOffsetPts: 1, // covers charges once breakeven triggers
   targetPts: 0, // 0 = uncapped runner using giveback trail
-  givebackMinBufferPts: 3,
-  adverseFlipPts: 3,
-  timeStopMinutes: 3,
+  givebackMinBufferPts: 3.5,
+  adverseFlipPts: 5,
+  timeStopMinutes: 10,
   timeStopMinGainPts: 3,
   breakoutLookback: 3,
-  minVolRatio: 1.25,
+  minVolRatio: 1.35,
   maxSpreadPts: 1.0,
   minBodyRatio: 0.45,
   maxUpperWickRatio: 0.35,
   rsiMin: 52,
   rsiMax: 82,
   skipLunchChop: true,
-  maxTradesPerDay: 12,
+  maxTradesPerDay: 5,
   maxConsecutiveLosses: 3,
   lossPauseAfter: 2,
   lossPauseMinutes: 15,
   winCooldownSeconds: 60,
   lossCooldownSeconds: 180,
-  maxDailyLossInr: 0, // 0 = auto (lots * 2000)
-  profitFloorActivationInr: 0, // 0 = auto (lots * 2000)
+  maxDailyLossInr: 0, // 0 = auto (lots * 1200, min ₹2,000)
+  profitFloorActivationInr: 0, // 0 = auto (lots * 1500, min ₹2,000)
   profitFloorPct: 0.5,
-  roundTripChargesPerTradeInr: 75,
+  roundTripChargesPerTradeInr: 0, // 0 = auto (50 + lots * 22)
   spikeExhaustPeakPts: 12,
   spikeExhaustDropPts: 3,
   useParentIndex: true,
@@ -54,40 +81,46 @@ function normalizeConfig(input = {}) {
   };
   const lots = Math.round(num(input.lots, DEFAULT_CONFIG.lots, 1, 100));
   const lotSize = Math.round(num(input.lotSize, DEFAULT_CONFIG.lotSize, 1, 10000));
-  const candleSize = input.candleSize === '5m' ? '5m' : '1m';
+  const candleSize = input.candleSize === '1m' ? '1m' : '5m';
+  const preset = TIMEFRAME_PRESETS[candleSize];
   const maxDailyLossInr =
     num(input.maxDailyLossInr, 0, 0, 1e8) > 0
       ? num(input.maxDailyLossInr, 0, 0, 1e8)
-      : Math.max(2000, lots * 2000);
+      : Math.max(2000, lots * 1200);
   const profitFloorActivationInr =
     num(input.profitFloorActivationInr, 0, 0, 1e8) > 0
       ? num(input.profitFloorActivationInr, 0, 0, 1e8)
-      : Math.max(2000, lots * 2000);
+      : Math.max(2000, lots * 1500);
+  const roundTripChargesPerTradeInr =
+    num(input.roundTripChargesPerTradeInr, 0, 0, 5000) > 0
+      ? num(input.roundTripChargesPerTradeInr, 0, 0, 5000)
+      : estimatedChargesInr(lots);
   return {
     ...DEFAULT_CONFIG,
+    ...preset,
     market: 'NIFTY',
     candleSize,
     lots,
     lotSize,
     quantity: lots * lotSize,
     tickSizePaise: Math.round(num(input.tickSizePaise, DEFAULT_CONFIG.tickSizePaise, 1, 100)),
-    stopLossPts: num(input.stopLossPts, DEFAULT_CONFIG.stopLossPts, 1, 50),
-    breakevenPts: num(input.breakevenPts, DEFAULT_CONFIG.breakevenPts, 1, 50),
-    breakevenOffsetPts: num(input.breakevenOffsetPts, DEFAULT_CONFIG.breakevenOffsetPts, 0, 10),
-    targetPts: num(input.targetPts, DEFAULT_CONFIG.targetPts, 0, 200),
+    stopLossPts: num(input.stopLossPts, preset.stopLossPts, 1, 50),
+    breakevenPts: num(input.breakevenPts, preset.breakevenPts, 1, 50),
+    breakevenOffsetPts: num(input.breakevenOffsetPts, preset.breakevenOffsetPts, 0, 10),
+    targetPts: num(input.targetPts, preset.targetPts, 0, 200),
     givebackMinBufferPts: num(input.givebackMinBufferPts, DEFAULT_CONFIG.givebackMinBufferPts, 1, 30),
-    adverseFlipPts: num(input.adverseFlipPts, DEFAULT_CONFIG.adverseFlipPts, 0.5, 30),
-    timeStopMinutes: num(input.timeStopMinutes, DEFAULT_CONFIG.timeStopMinutes, 0, 60),
+    adverseFlipPts: num(input.adverseFlipPts, preset.adverseFlipPts, 0.5, 30),
+    timeStopMinutes: num(input.timeStopMinutes, preset.timeStopMinutes, 0, 60),
     timeStopMinGainPts: num(input.timeStopMinGainPts, DEFAULT_CONFIG.timeStopMinGainPts, 0, 20),
     breakoutLookback: Math.round(num(input.breakoutLookback, DEFAULT_CONFIG.breakoutLookback, 2, 15)),
-    minVolRatio: num(input.minVolRatio, DEFAULT_CONFIG.minVolRatio, 0.5, 5),
+    minVolRatio: num(input.minVolRatio, preset.minVolRatio, 0.5, 5),
     maxSpreadPts: num(input.maxSpreadPts, DEFAULT_CONFIG.maxSpreadPts, 0.1, 10),
     minBodyRatio: num(input.minBodyRatio, DEFAULT_CONFIG.minBodyRatio, 0.1, 0.95),
     maxUpperWickRatio: num(input.maxUpperWickRatio, DEFAULT_CONFIG.maxUpperWickRatio, 0.05, 0.9),
     rsiMin: num(input.rsiMin, DEFAULT_CONFIG.rsiMin, 20, 80),
     rsiMax: num(input.rsiMax, DEFAULT_CONFIG.rsiMax, 55, 95),
     skipLunchChop: input.skipLunchChop !== false,
-    maxTradesPerDay: Math.round(num(input.maxTradesPerDay, DEFAULT_CONFIG.maxTradesPerDay, 1, 50)),
+    maxTradesPerDay: Math.round(num(input.maxTradesPerDay, preset.maxTradesPerDay, 1, 50)),
     maxConsecutiveLosses: Math.round(num(input.maxConsecutiveLosses, DEFAULT_CONFIG.maxConsecutiveLosses, 1, 10)),
     lossPauseAfter: Math.round(num(input.lossPauseAfter, DEFAULT_CONFIG.lossPauseAfter, 1, 10)),
     lossPauseMinutes: num(input.lossPauseMinutes, DEFAULT_CONFIG.lossPauseMinutes, 0, 120),
@@ -96,11 +129,11 @@ function normalizeConfig(input = {}) {
     maxDailyLossInr,
     profitFloorActivationInr,
     profitFloorPct: num(input.profitFloorPct, DEFAULT_CONFIG.profitFloorPct, 0.1, 0.95),
-    roundTripChargesPerTradeInr: num(input.roundTripChargesPerTradeInr, DEFAULT_CONFIG.roundTripChargesPerTradeInr, 0, 2000),
+    roundTripChargesPerTradeInr,
     spikeExhaustPeakPts: num(input.spikeExhaustPeakPts, DEFAULT_CONFIG.spikeExhaustPeakPts, 3, 100),
     spikeExhaustDropPts: num(input.spikeExhaustDropPts, DEFAULT_CONFIG.spikeExhaustDropPts, 1, 30),
     useParentIndex: input.useParentIndex !== false,
-    parentFlipPts: num(input.parentFlipPts, DEFAULT_CONFIG.parentFlipPts, 5, 100),
+    parentFlipPts: num(input.parentFlipPts, preset.parentFlipPts, 5, 100),
     minEntryScore: Math.round(num(input.minEntryScore, DEFAULT_CONFIG.minEntryScore, 40, 100)),
     autoTune: input.autoTune !== false,
   };
@@ -749,6 +782,8 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
 
 module.exports = {
   DEFAULT_CONFIG,
+  TIMEFRAME_PRESETS,
+  estimatedChargesInr,
   normalizeConfig,
   computeAdaptiveScalpParams,
   normalizeBars,

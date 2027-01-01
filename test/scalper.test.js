@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   normalizeConfig,
+  estimatedChargesInr,
   computeAdaptiveScalpParams,
   isAllowedSessionTime,
   checkScalpLocks,
@@ -84,13 +85,26 @@ test('scalper exits trigger on adverse flip, spike exhaustion and 3-min time sto
 });
 
 test('scalper locks enforce daily loss, profit floor, consecutive losses and trade cap', () => {
-  const cfg = normalizeConfig({ lots: 2, maxTradesPerDay: 5, maxConsecutiveLosses: 3 }); // maxLoss=4000, floorAct=4000
-  assert.equal(checkScalpLocks({ dayNetPnlInr: -4000 }, cfg, 1000).code, 'DAILY_LOSS_LOCK');
+  const cfg = normalizeConfig({ lots: 2, maxTradesPerDay: 5, maxConsecutiveLosses: 3 }); // maxLoss=2400 (2*1200), floorAct=3000 (2*1500)
+  assert.equal(checkScalpLocks({ dayNetPnlInr: -2400 }, cfg, 1000).code, 'DAILY_LOSS_LOCK');
   assert.equal(checkScalpLocks({ dayPeakNetPnlInr: 6000, dayNetPnlInr: 2900 }, cfg, 1000).code, 'PROFIT_FLOOR_LOCK');
   assert.equal(checkScalpLocks({ consecutiveLosses: 3 }, cfg, 1000).code, 'CONSECUTIVE_LOSS_LOCK');
   assert.equal(checkScalpLocks({ tradesCount: 5 }, cfg, 1000).code, 'MAX_TRADES_LOCK');
   assert.equal(checkScalpLocks({ pausedUntil: 5000 }, cfg, 1000).code, 'COOLDOWN');
   assert.equal(checkScalpLocks({ dayNetPnlInr: 500, tradesCount: 1 }, cfg, 1000).allowed, true);
+  // Pro presets & lot-scaled charges
+  const p5 = normalizeConfig({ candleSize: '5m', lots: 10 });
+  assert.equal(p5.stopLossPts, 7);
+  assert.equal(p5.breakevenPts, 8);
+  assert.equal(p5.adverseFlipPts, 5);
+  assert.equal(p5.timeStopMinutes, 10);
+  assert.equal(p5.maxTradesPerDay, 5);
+  assert.equal(p5.maxDailyLossInr, 12000);
+  assert.equal(p5.roundTripChargesPerTradeInr, estimatedChargesInr(10));
+  const p1 = normalizeConfig({ candleSize: '1m', lots: 1 });
+  assert.equal(p1.stopLossPts, 6);
+  assert.equal(p1.timeStopMinutes, 5);
+  assert.equal(p1.maxTradesPerDay, 6);
 });
 
 test('runScalperBacktest computes trades, charges, equity curve and mutual exclusion against V1', () => {
