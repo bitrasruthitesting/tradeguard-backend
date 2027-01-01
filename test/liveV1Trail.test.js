@@ -746,3 +746,26 @@ test('evaluateLiveNearTargetWickRejection catches the 207.90 wick before T2=211 
     lastWickBarTs:0,
   }),null);
 });
+
+test('confirmActiveStop retries across SAHI propagation lag and rate limits before confirming',async t=>{
+  const {confirmActiveStop}=require('../src/liveExecution');
+  let call=0;
+  t.mock.method(orders,'orders',async()=>{
+    call+=1;
+    if(call===1) throw Object.assign(new Error('SAHI rate limit reached'),{status:429});
+    if(call===2) return {orders:[{order_id:'stop-lag-1',status:'Open',qty:195,filled_qty:0,trigger_price:18500}]};
+    return {orders:[{order_id:'stop-lag-1',status:'Trigger Pending',qty:195,filled_qty:0,trigger_price:19800}]};
+  });
+  const ok=await confirmActiveStop('stop-lag-1',19800,195);
+  assert.equal(ok.ok,true);
+  assert.equal(ok.confirmedTriggerPaise,19800);
+  assert.equal(call,3);
+  // Failure returns human-readable details (status, qty, trig, rejection_reason)
+  t.mock.method(orders,'orders',async()=>({
+    orders:[{order_id:'stop-rej-1',status:'Rejected',qty:195,filled_qty:0,trigger_price:19800,rejection_reason:'Trigger above LTP'}],
+  }));
+  const bad=await confirmActiveStop('stop-rej-1',19800,195);
+  assert.equal(bad.ok,false);
+  assert.match(bad.details,/status=Rejected/);
+  assert.match(bad.details,/rej=Trigger above LTP/);
+});

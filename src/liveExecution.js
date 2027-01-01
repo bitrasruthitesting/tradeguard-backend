@@ -1309,27 +1309,16 @@ async function protectFilled(
     }
     stopOrderId = ids[0];
   }
-  const confirmedOrders = extractOrders(await sahiOrders.orders());
-  const confirmedStop = confirmedOrders?.find(
-    (item) => String(item.order_id) === stopOrderId,
-  );
-  const confirmedStopFilledQty = Number(
-    confirmedStop?.filled_qty ?? confirmedStop?.filled_quantity ?? 0,
-  );
-  if (
-    !confirmedStop ||
-    !isActive(confirmedStop) ||
-    Number(confirmedStop.trigger_price ?? confirmedStop.triggerPrice) <
-      stop.trigger ||
-    Number(confirmedStop.qty ?? confirmedStop.quantity ?? 0) !==
-      confirmedStopFilledQty + filledQty
-  ) {
+  plan.stopOrderId = stopOrderId;
+  const confirm = await confirmActiveStop(stopOrderId, stop.trigger, filledQty);
+  if (!confirm.ok) {
     await persist(plan, {
       state: "PROTECTION_FAILED",
-      message: `Entry filled, but SAHI did not confirm protective stop ${stopOrderId} active for the remaining ${filledQty} units at or above the required trigger. Check SAHI immediately.`,
+      stopOrderId,
+      message: `Entry filled, but SAHI did not confirm protective stop ${stopOrderId} active for the remaining ${filledQty} units at or above ₹${paiseToRupees(stop.trigger).toFixed(2)} (${confirm.details}). Check SAHI immediately.`,
     });
     throw new Error(
-      "SAHI did not confirm the protective stop and quantity after synchronization.",
+      `SAHI did not confirm protective stop ${stopOrderId} (${confirm.details}).`,
     );
   }
   let targetOrderId =
@@ -1993,6 +1982,52 @@ function effectiveTargetsFor(
     .filter((value) => Number.isSafeInteger(value) && value > entryPricePaise);
 }
 
+async function confirmActiveStop(
+  orderId,
+  requiredTriggerPaise,
+  requiredRemainingQty = null,
+) {
+  const delays = process.env.NODE_TEST_CONTEXT
+    ? [0, 10, 20, 30]
+    : [0, 250, 500, 900];
+  let lastStop = null;
+  let lastTrigger = 0;
+  let lastErr = null;
+  for (let i = 0; i < delays.length; i += 1) {
+    if (delays[i] > 0) await new Promise((resolve) => setTimeout(resolve, delays[i]));
+    try {
+      const book = extractOrders(await sahiOrders.orders());
+      const row = book?.find(
+        (item) => String(item.order_id) === String(orderId),
+      );
+      lastStop = row || null;
+      lastErr = null;
+      if (row) {
+        const trig = Number(row.trigger_price ?? row.triggerPrice ?? 0);
+        const filled = Number(row.filled_qty ?? row.filled_quantity ?? 0);
+        const qty = Number(row.qty ?? row.quantity ?? 0);
+        lastTrigger = trig;
+        const qtyOk =
+          requiredRemainingQty == null || qty === filled + Number(requiredRemainingQty);
+        if (isActive(row) && trig >= Number(requiredTriggerPaise || 0) && qtyOk) {
+          return { ok: true, confirmedStop: row, confirmedTriggerPaise: trig, details: "" };
+        }
+      }
+    } catch (err) {
+      lastErr = err;
+      const transient =
+        err?.status === 429 || /rate limit/i.test(String(err?.message || ""));
+      if (!transient && i === delays.length - 1) throw err;
+    }
+  }
+  const details = lastStop
+    ? `status=${lastStop.status || lastStop.order_status || "?"}, qty=${lastStop.filled_qty ?? 0}/${lastStop.qty ?? 0}, trig=₹${paiseToRupees(lastTrigger).toFixed(2)}${lastStop.rejection_reason ? `, rej=${lastStop.rejection_reason}` : ""}`
+    : lastErr
+      ? `order check error: ${lastErr.message}`
+      : "order not yet visible in SAHI order book";
+  return { ok: false, confirmedStop: lastStop, confirmedTriggerPaise: lastTrigger, details };
+}
+
 async function modifyStopSafe(
   plan,
   orderId,
@@ -2127,19 +2162,10 @@ async function trailStopOnLiveTick(plan, tick) {
     });
     const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
     plan.stopOrderId = updatedStopId;
-    const confirmedOrders = extractOrders(await sahiOrders.orders());
-    const confirmedStop = confirmedOrders?.find(
-      (item) => String(item.order_id) === String(updatedStopId),
-    );
-    const confirmedTriggerPaise = Number(
-      confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
-    );
-    if (
-      !confirmedStop ||
-      !isActive(confirmedStop) ||
-      confirmedTriggerPaise < prices.trigger
-    )
-      throw new Error("SAHI did not confirm the tick-trailed protective stop.");
+    const confirm = await confirmActiveStop(updatedStopId, prices.trigger);
+    if (!confirm.ok)
+      throw new Error(`SAHI did not confirm the tick-trailed protective stop ${updatedStopId} (${confirm.details}).`);
+    const confirmedTriggerPaise = confirm.confirmedTriggerPaise;
     await persist(plan, {
       state: "POSITION_PROTECTED",
       pendingStopPaise: null,
@@ -3108,19 +3134,10 @@ async function pollPlan(plan, check) {
     const prices = stopPrices(requestedTriggerPaise, plan.config.tickSizePaise);
     const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
     plan.stopOrderId = updatedStopId;
-    const confirmedOrders = extractOrders(await sahiOrders.orders());
-    const confirmedStop = confirmedOrders?.find(
-      (item) => String(item.order_id) === String(updatedStopId),
-    );
-    const confirmedTriggerPaise = Number(
-      confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
-    );
-    if (
-      !confirmedStop ||
-      !isActive(confirmedStop) ||
-      confirmedTriggerPaise < prices.trigger
-    )
-      throw new Error("SAHI did not confirm the pending trailing-stop update.");
+    const confirm = await confirmActiveStop(updatedStopId, prices.trigger);
+    if (!confirm.ok)
+      throw new Error(`SAHI did not confirm the pending trailing-stop update ${updatedStopId} (${confirm.details}).`);
+    const confirmedTriggerPaise = confirm.confirmedTriggerPaise;
     await persist(plan, {
       state: "POSITION_PROTECTED",
       pendingStopPaise: null,
@@ -3526,19 +3543,10 @@ async function pollPlan(plan, check) {
         });
         const updatedStopId = await modifyStopSafe(plan, plan.stopOrderId, prices);
         plan.stopOrderId = updatedStopId;
-        const confirmedOrders = extractOrders(await sahiOrders.orders());
-        const confirmedStop = confirmedOrders?.find(
-          (row) => String(row.order_id) === String(updatedStopId),
-        );
-        const confirmedTriggerPaise = Number(
-          confirmedStop?.trigger_price ?? confirmedStop?.triggerPrice ?? 0,
-        );
-        if (
-          !confirmedStop ||
-          !isActive(confirmedStop) ||
-          confirmedTriggerPaise < prices.trigger
-        )
-          throw new Error("SAHI did not confirm the trailed protective stop.");
+        const confirm = await confirmActiveStop(updatedStopId, prices.trigger);
+        if (!confirm.ok)
+          throw new Error(`SAHI did not confirm the trailed protective stop ${updatedStopId} (${confirm.details}).`);
+        const confirmedTriggerPaise = confirm.confirmedTriggerPaise;
         await persist(plan, {
           state: "POSITION_PROTECTED",
           pendingStopPaise: null,
@@ -4475,4 +4483,5 @@ if (process.env.NODE_TEST_CONTEXT)
     modifyPendingEntrySafe,
     midStepTrailStop,
     evaluateLiveNearTargetWickRejection,
+    confirmActiveStop,
   });
