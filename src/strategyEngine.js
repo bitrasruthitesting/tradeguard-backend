@@ -43,7 +43,7 @@ const candleSize = String(config.candleSize || DEFAULTS.candleSize);
 if (!['1m', '3m', '5m', '15m', '30m', '1h'].includes(candleSize)) throw new Error('Unsupported candle interval.');
 return { version: STRATEGY_VERSION, market: risk.market, candleSize, risk, levels, state: 'WAITING_FOR_BREAK', pending: null, position: null,
 trades: [], events: [], dayRealizedPnlInr: 0, dayPeakRealizedPnlInr: 0, consecutiveLosses: 0, dailyLossSoFarInr: risk.dailyLossSoFarInr, tradesStarted: 0, executedOrders: risk.executedOrdersToday,
-capitalProtection: config.capitalProtection && config.capitalProtection.enabled ? { enabled: true, maxDailyLossInr: Math.max(100, Number(config.capitalProtection.maxDailyLossInr || 0)), profitFloorActivationInr: Math.max(100, Number(config.capitalProtection.profitFloorActivationInr || 0)), profitFloorPct: Math.max(0.1, Math.min(0.95, Number(config.capitalProtection.profitFloorPct || 0.5))), maxConsecutiveLosses: Math.max(0, Math.round(Number(config.capitalProtection.maxConsecutiveLosses ?? 3))) } : null,
+capitalProtection: config.capitalProtection && config.capitalProtection.enabled ? { enabled: true, maxDailyLossInr: Math.max(100, Number(config.capitalProtection.maxDailyLossInr || 0)), profitFloorActivationInr: Math.max(100, Number(config.capitalProtection.profitFloorActivationInr || 0)), profitFloorPct: Math.max(0.1, Math.min(0.95, Number(config.capitalProtection.profitFloorPct || 0.5))), maxConsecutiveLosses: Math.max(0, Math.round(Number(config.capitalProtection.maxConsecutiveLosses ?? 3))), maxTradesPerDay: Math.max(0, Math.round(Number(config.capitalProtection.maxTradesPerDay ?? 0))) } : null,
 capitalLockReason: null,
 maxTradesPerDay: Math.max(1, Math.min(100, Math.floor(Number(config.maxTradesPerDay || 20)))),
 minNetRewardRisk: Math.max(0.5, Number(config.minNetRewardRisk ?? DEFAULTS.minNetRewardRisk)),
@@ -180,6 +180,7 @@ if (cp?.enabled) {
   if (session.dayRealizedPnlInr <= -cp.maxDailyLossInr) cpLock = { code: 'DAILY_LOSS_LOCK', msg: `Daily max loss reached (₹${session.dayRealizedPnlInr.toFixed(0)} ≤ −₹${cp.maxDailyLossInr.toFixed(0)}). Locked for today.` };
   else if (floor !== null && session.dayRealizedPnlInr <= floor) cpLock = { code: 'PROFIT_FLOOR_LOCK', msg: `Profit floor hit (peak +₹${session.dayPeakRealizedPnlInr.toFixed(0)} → net ₹${session.dayRealizedPnlInr.toFixed(0)} ≤ floor +₹${floor.toFixed(0)}). Green day protected.` };
   else if (cp.maxConsecutiveLosses > 0 && session.consecutiveLosses >= cp.maxConsecutiveLosses) cpLock = { code: 'CONSECUTIVE_LOSS_LOCK', msg: `Consecutive-loss lock (${session.consecutiveLosses}/${cp.maxConsecutiveLosses}). Locked for today.` };
+  else if (cp.maxTradesPerDay > 0 && session.tradesStarted >= cp.maxTradesPerDay) cpLock = { code: 'MAX_TRADES_LOCK', msg: `V1 max trades/day reached (${session.tradesStarted}/${cp.maxTradesPerDay}). Locked for today.` };
 }
 // A trade exit does not consume future valid breaks in the same direction.
 // Re-entry still needs a completed candle fully below Low and the opposing

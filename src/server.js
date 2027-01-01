@@ -229,6 +229,7 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
       profitFloorActivationInr: Math.max(defaults.v1ProfitFloorPerLotInr, lots * defaults.v1ProfitFloorPerLotInr),
       profitFloorPct: defaults.v1ProfitFloorPct,
       maxConsecutiveLosses: defaults.v1MaxConsecutiveLosses,
+      maxTradesPerDay: defaults.v1MaxTradesPerDay,
     } : null;
     const cacheParams = { date: keyDate, market, config: requestBody.config || {}, capitalProtection, source: requestBody.source || '' };
     const paramsHash = mongoStore.hashReportParams(kind, cacheParams);

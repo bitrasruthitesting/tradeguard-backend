@@ -107,6 +107,38 @@ test('capitalProtection dynamically locks NIFTY V1 backtest on daily max loss or
   });
   assert.equal(streakLocked.events.filter(event => event.type === 'ENTRY').length, 1);
   assert.equal(streakLocked.capitalProtection.lockedBy, 'CONSECUTIVE_LOSS_LOCK');
+
+  const tradesLocked = runBacktest({
+    config: config({
+      lots: 1,
+      maxTradesPerDay: 5,
+      cooldownBarsAfterLoss: 0,
+      capitalProtection: {
+        enabled: true,
+        maxDailyLossInr: 100000,
+        profitFloorActivationInr: 50000,
+        profitFloorPct: 0.5,
+        maxConsecutiveLosses: 0,
+        maxTradesPerDay: 1,
+      },
+    }),
+    ceCandles: [
+      bar(T0, 11000, 11500, 10800, 11300),
+      bar(T0 + 300000, 11900, 12100, 11800, 12000),
+      bar(T0 + 600000, 10000, 10500, 9000, 9500),
+      bar(T0 + 900000, 11000, 11500, 10800, 11300),
+      bar(T0 + 1200000, 11900, 12100, 11800, 12000),
+    ],
+    peCandles: [
+      bar(T0, 8800, 8900, 8500, 8600),
+      bar(T0 + 300000, 8600, 8900, 8400, 8800),
+      bar(T0 + 600000, 8800, 8900, 8000, 8500),
+      bar(T0 + 900000, 8800, 8900, 8500, 8600),
+      bar(T0 + 1200000, 8600, 8900, 8400, 8800),
+    ],
+  });
+  assert.equal(tradesLocked.events.filter(event => event.type === 'ENTRY').length, 1);
+  assert.equal(tradesLocked.capitalProtection.lockedBy, 'MAX_TRADES_LOCK');
 });
 
 test('exits a pre-T1 reversal at High minus ₹10 and can re-enter on a fresh below-Low signal', () => {

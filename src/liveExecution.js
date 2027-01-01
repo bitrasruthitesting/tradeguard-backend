@@ -40,6 +40,7 @@ function checkLiveCapitalProtection(plan) {
           v1ProfitFloorPerLotInr: 2000,
           v1ProfitFloorPct: 0.5,
           v1MaxConsecutiveLosses: 3,
+          v1MaxTradesPerDay: 5,
         };
   const envLoss = Number(process.env.LIVE_MAX_DAILY_LOSS_INR || 0);
   const maxDailyLossInr =
@@ -74,6 +75,17 @@ function checkLiveCapitalProtection(plan) {
     Number(plan?.dayPeakRealizedPnlInr || 0),
     dayPnlInr,
   );
+  const maxTradesPerDay = Math.max(
+    0,
+    Math.round(
+      Number(
+        process.env.LIVE_MAX_TRADES_PER_DAY ??
+          defaults.v1MaxTradesPerDay ??
+          0,
+      ),
+    ),
+  );
+  const tradesCount = Number(plan?.liveClosedTradesCount || 0);
   const consecutiveLosses = Number(plan?.consecutiveLosses || 0);
   const profitFloorInr =
     peakDayPnlInr >= floorActivationInr
@@ -85,6 +97,8 @@ function checkLiveCapitalProtection(plan) {
     maxDailyLossInr,
     profitFloorInr,
     consecutiveLosses,
+    tradesCount,
+    maxTradesPerDay,
   };
   if (!capitalProtectionEnabled()) return { allowed: true, ...summary };
   if (dayPnlInr <= -maxDailyLossInr) {
@@ -108,6 +122,14 @@ function checkLiveCapitalProtection(plan) {
       allowed: false,
       code: "CONSECUTIVE_LOSS_LOCK",
       reason: `Consecutive-loss lock reached (${consecutiveLosses}/${maxConsecLosses} losses in a row). New entries paused for today.`,
+      ...summary,
+    };
+  }
+  if (maxTradesPerDay > 0 && tradesCount >= maxTradesPerDay) {
+    return {
+      allowed: false,
+      code: "MAX_TRADES_LOCK",
+      reason: `V1 max trades/day reached (${tradesCount}/${maxTradesPerDay} trades). New entries paused for today.`,
       ...summary,
     };
   }
