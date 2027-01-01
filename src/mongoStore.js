@@ -7,6 +7,38 @@ let db = null;
 let available = false;
 let inputCleanupTimer = null;
 
+const DEFAULT_RISK_DEFAULTS = Object.freeze({
+  v1MaxLossPerLotInr: 2000,
+  v1ProfitFloorPerLotInr: 2000,
+  v1ProfitFloorPct: 0.5,
+  v1MaxConsecutiveLosses: 3,
+  scalperMaxLossPerLotInr: 1200,
+  scalperProfitFloorPerLotInr: 1500,
+  scalperProfitFloorPct: 0.5,
+  scalperMaxConsecutiveLosses: 3,
+  scalperMinAutoMaxLossInr: 2000,
+});
+let cachedRiskDefaults = { ...DEFAULT_RISK_DEFAULTS };
+
+function sanitizeRiskDefaults(input = {}) {
+  const num = (v, fallback, min, max) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
+  return {
+    v1MaxLossPerLotInr: Math.round(num(input.v1MaxLossPerLotInr, DEFAULT_RISK_DEFAULTS.v1MaxLossPerLotInr, 500, 500000)),
+    v1ProfitFloorPerLotInr: Math.round(num(input.v1ProfitFloorPerLotInr, DEFAULT_RISK_DEFAULTS.v1ProfitFloorPerLotInr, 500, 500000)),
+    v1ProfitFloorPct: Number(num(input.v1ProfitFloorPct, DEFAULT_RISK_DEFAULTS.v1ProfitFloorPct, 0.1, 0.95).toFixed(2)),
+    v1MaxConsecutiveLosses: Math.round(num(input.v1MaxConsecutiveLosses, DEFAULT_RISK_DEFAULTS.v1MaxConsecutiveLosses, 0, 20)),
+    scalperMaxLossPerLotInr: Math.round(num(input.scalperMaxLossPerLotInr, DEFAULT_RISK_DEFAULTS.scalperMaxLossPerLotInr, 300, 500000)),
+    scalperProfitFloorPerLotInr: Math.round(num(input.scalperProfitFloorPerLotInr, DEFAULT_RISK_DEFAULTS.scalperProfitFloorPerLotInr, 300, 500000)),
+    scalperProfitFloorPct: Number(num(input.scalperProfitFloorPct, DEFAULT_RISK_DEFAULTS.scalperProfitFloorPct, 0.1, 0.95).toFixed(2)),
+    scalperMaxConsecutiveLosses: Math.round(num(input.scalperMaxConsecutiveLosses, DEFAULT_RISK_DEFAULTS.scalperMaxConsecutiveLosses, 0, 20)),
+    scalperMinAutoMaxLossInr: Math.round(num(input.scalperMinAutoMaxLossInr, DEFAULT_RISK_DEFAULTS.scalperMinAutoMaxLossInr, 500, 500000)),
+  };
+}
+
 const todayIST = () => new Intl.DateTimeFormat('en-CA', {
   timeZone: IST, year: 'numeric', month: '2-digit', day: '2-digit'
 }).format(new Date());
@@ -42,6 +74,8 @@ async function initialize() {
   await strategyInputs.deleteMany({ scope: { $ne: 'paper' }, expiresAt: { $lte: new Date() } });
   await strategyInputs.updateMany({ scope: { $ne: 'paper' }, expiresAt: { $exists: false } }, { $set: { expiresAt: nextMidnightIST() } });
   await db.collection('temporary_data').deleteMany({ expiresAt: { $lte: new Date() } });
+  const savedRisk = await db.collection('app_settings').findOne({ _id: 'risk_defaults' });
+  if (savedRisk) cachedRiskDefaults = sanitizeRiskDefaults(savedRisk);
   available = true;
   scheduleInputCleanup();
   return true;
@@ -204,11 +238,39 @@ async function getBacktestReportById(id) {
   return c.findOne({ id: String(id) }, { projection: { _id: 0 } });
 }
 
+function getRiskDefaultsSync() {
+  return { ...cachedRiskDefaults };
+}
+
+async function getRiskDefaults() {
+  const c = collection('app_settings');
+  if (c) {
+    const doc = await c.findOne({ _id: 'risk_defaults' });
+    if (doc) cachedRiskDefaults = sanitizeRiskDefaults(doc);
+  }
+  return { ...cachedRiskDefaults };
+}
+
+async function saveRiskDefaults(patch = {}) {
+  const merged = sanitizeRiskDefaults({ ...cachedRiskDefaults, ...patch });
+  cachedRiskDefaults = merged;
+  const c = collection('app_settings');
+  if (c) {
+    await c.updateOne(
+      { _id: 'risk_defaults' },
+      { $set: { ...merged, updatedAt: new Date() } },
+      { upsert: true },
+    );
+  }
+  return { ...merged, persisted: Boolean(c) };
+}
+
 async function close() { clearTimeout(inputCleanupTimer); if (client) await client.close(); available = false; db = null; client = null; }
 
 module.exports = {
   initialize, status, todayIST, getInput, putInput, importInputIfMissing, deleteInput,
   savePaperRun, recentPaperRuns, latestPaperRunForDateMarket, saveLivePlan, getLivePlan, activeLivePlans, disableLivePlans,
   hashReportParams, findBacktestReport, saveBacktestReport, listBacktestReports, getBacktestReportById,
+  DEFAULT_RISK_DEFAULTS, sanitizeRiskDefaults, getRiskDefaultsSync, getRiskDefaults, saveRiskDefaults,
   close
 };

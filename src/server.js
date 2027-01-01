@@ -10,6 +10,7 @@ const sahiOrders = require('./sahiOrders');
 const liveArm = require('./liveArm');
 const liveExecution = require('./liveExecution');
 const scalperLive = require('./scalperLive');
+const { normalizeConfig: normalizeScalperConfig } = require('./scalperEngine');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -119,6 +120,20 @@ app.post('/api/paper/runs', appAuth.requireOwnerSession, async (req, res) => {
     await mongoStore.savePaperRun({ ...run, id: String(run.id || crypto.randomUUID()) });
     res.json({ ok: true });
   } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.get('/api/settings/risk', appAuth.requireOwnerSession, async (_req, res) => {
+  try {
+    const defaults = await mongoStore.getRiskDefaults();
+    res.json({ defaults, persisted: mongoStore.status().connected });
+  } catch (error) { res.status(503).json({ error: error.message }); }
+});
+
+app.put('/api/settings/risk', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    const saved = await mongoStore.saveRiskDefaults(req.body || {});
+    res.json({ defaults: saved, persisted: saved.persisted });
+  } catch (error) { res.status(400).json({ error: error.message }); }
 });
 
 app.get('/api/reports', appAuth.requireOwnerSession, async (req, res) => {
@@ -342,7 +357,8 @@ app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) 
     const keyDate = String(payload.date || mongoStore.todayIST());
     const strike = payload.contract?.strike ?? payload.contract?.CE?.strike ?? '';
     const expiry = payload.contract?.expiry ?? payload.contract?.CE?.expiry ?? '';
-    const cacheParams = { date: keyDate, expiry, strike, config: payload.config || {} };
+    const effectiveCfg = normalizeScalperConfig(payload.config || {});
+    const cacheParams = { date: keyDate, expiry, strike, config: effectiveCfg };
     const paramsHash = mongoStore.hashReportParams('SCALPER', cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport('SCALPER', paramsHash);
@@ -350,11 +366,13 @@ app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) 
         return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
       }
     }
-    const result = await scalperLive.backtest(payload);
+    const result = await scalperLive.backtest({ ...payload, config: effectiveCfg });
+    const mlTag = payload.config?.maxDailyLossInr > 0 ? `ML ₹${Math.round(effectiveCfg.maxDailyLossInr / 1000 * 10) / 10}k` : `ML auto ₹${effectiveCfg.maxDailyLossInr}`;
+    const lunchTag = effectiveCfg.skipLunchChop ? 'Lunch skip' : 'Lunch ON';
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER',
       keyDate,
-      label: `Scalper ${keyDate} · ${strike || '—'} · ${result.candleSize} · ${result.config?.lots || 1}L`,
+      label: `Scalper ${keyDate} · ${strike || '—'} · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${lunchTag}`,
       paramsHash,
       params: cacheParams,
       metrics: result.metrics || null,
@@ -370,7 +388,8 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
     const keyDate = mongoStore.todayIST();
     const expiry = String(payload.expiry || '');
     const days = Number(payload.days || 5);
-    const cacheParams = { asOfDate: keyDate, expiry, days, config: payload.config || {} };
+    const effectiveCfg = normalizeScalperConfig(payload.config || {});
+    const cacheParams = { asOfDate: keyDate, expiry, days, config: effectiveCfg };
     const paramsHash = mongoStore.hashReportParams('SCALPER_EXPIRY', cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport('SCALPER_EXPIRY', paramsHash);
@@ -378,11 +397,13 @@ app.post('/api/scalper/backtest-expiry', appAuth.requireOwnerSession, async (req
         return res.json({ ...cached.result, cached: true, reportId: cached.id, savedAt: cached.createdAt });
       }
     }
-    const result = await scalperLive.backtestExpiryDays(payload);
+    const result = await scalperLive.backtestExpiryDays({ ...payload, config: effectiveCfg });
+    const mlTag = payload.config?.maxDailyLossInr > 0 ? `ML ₹${Math.round(effectiveCfg.maxDailyLossInr / 1000 * 10) / 10}k` : `ML auto ₹${effectiveCfg.maxDailyLossInr}`;
+    const lunchTag = effectiveCfg.skipLunchChop ? 'Lunch skip' : 'Lunch ON';
     const saved = await mongoStore.saveBacktestReport({
       kind: 'SCALPER_EXPIRY',
       keyDate,
-      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${result.config?.lots || 1}L`,
+      label: `Expiry ${result.expiry} · ${days}d · ${result.candleSize} · ${effectiveCfg.lots}L · ${mlTag} · ${lunchTag}`,
       paramsHash,
       params: cacheParams,
       metrics: result.summary || null,

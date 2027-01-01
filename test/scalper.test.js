@@ -312,3 +312,35 @@ test('hashReportParams matches identical inputs regardless of key order and spli
   assert.notEqual(h1, hChanged);
   assert.notEqual(h1, hKind);
 });
+
+test('risk defaults override scalper auto max loss and maxConsecutiveLosses=0 disables streak lock', () => {
+  const { normalizeConfig, checkScalpLocks, runScalperBacktest } = require('../src/scalperEngine');
+  const cfg = normalizeConfig({ lots: 3, maxLossPerLotInr: 2500, maxDailyLossInr: 0, maxConsecutiveLosses: 0 });
+  assert.equal(cfg.maxDailyLossInr, 7500);
+  assert.equal(cfg.maxConsecutiveLosses, 0);
+
+  // 5 consecutive losses should NOT trigger CONSECUTIVE_LOSS_LOCK when cap is 0
+  const unlocked = checkScalpLocks({ dayNetPnlInr: -3000, tradesCount: 2, consecutiveLosses: 5 }, cfg, Date.now());
+  assert.equal(unlocked.allowed, true);
+
+  // With default cap 3, CONSECUTIVE_LOSS_LOCK triggers even when Max Loss is ₹20,000
+  const cappedCfg = normalizeConfig({ lots: 3, maxDailyLossInr: 20000, maxConsecutiveLosses: 3 });
+  const locked = checkScalpLocks({ dayNetPnlInr: -4500, tradesCount: 3, consecutiveLosses: 3 }, cappedCfg, Date.now());
+  assert.equal(locked.allowed, false);
+  assert.equal(locked.code, 'CONSECUTIVE_LOSS_LOCK');
+
+  // Verify backtest returns diagnostics block including lunch counts & stoppedBy
+  const base = Date.parse('2027-01-01T09:15:00+05:30');
+  const ce = [];
+  const pe = [];
+  for (let i = 0; i < 15; i += 1) {
+    const ts = base + i * 300000;
+    ce.push([ts, 10000, 10100, 9950, 10050, 1000, 50000]);
+    pe.push([ts, 10000, 10100, 9950, 10000, 1000, 50000]);
+  }
+  const bt = runScalperBacktest({ ceCandles: ce, peCandles: pe, config: { candleSize: '5m', lots: 1, skipLunchChop: true, autoTune: false }, date: '2027-01-01' });
+  assert.ok(bt.diagnostics);
+  assert.equal(bt.diagnostics.skipLunchChop, true);
+  assert.equal(typeof bt.diagnostics.lunchSignalsBlocked, 'number');
+  assert.equal(typeof bt.diagnostics.stoppedBy, 'string');
+});

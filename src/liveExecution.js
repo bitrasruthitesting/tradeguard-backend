@@ -32,18 +32,42 @@ const capitalProtectionEnabled = () =>
 //   - Consecutive-loss lock (default 3 losses in a row)
 function checkLiveCapitalProtection(plan) {
   const lots = Math.max(1, Number(plan?.config?.lots || 1));
+  const defaults =
+    typeof mongoStore.getRiskDefaultsSync === "function"
+      ? mongoStore.getRiskDefaultsSync()
+      : {
+          v1MaxLossPerLotInr: 2000,
+          v1ProfitFloorPerLotInr: 2000,
+          v1ProfitFloorPct: 0.5,
+          v1MaxConsecutiveLosses: 3,
+        };
   const envLoss = Number(process.env.LIVE_MAX_DAILY_LOSS_INR || 0);
-  const maxDailyLossInr = envLoss > 0 ? envLoss : Math.max(2000, lots * 2000);
+  const maxDailyLossInr =
+    envLoss > 0
+      ? envLoss
+      : Math.max(defaults.v1MaxLossPerLotInr, lots * defaults.v1MaxLossPerLotInr);
   const envFloorAct = Number(process.env.LIVE_PROFIT_FLOOR_ACTIVATION_INR || 0);
   const floorActivationInr =
-    envFloorAct > 0 ? envFloorAct : Math.max(2000, lots * 2000);
+    envFloorAct > 0
+      ? envFloorAct
+      : Math.max(
+          defaults.v1ProfitFloorPerLotInr,
+          lots * defaults.v1ProfitFloorPerLotInr,
+        );
   const floorPct = Math.max(
     0.1,
-    Math.min(0.95, Number(process.env.LIVE_PROFIT_FLOOR_PCT || 0.5)),
+    Math.min(
+      0.95,
+      Number(process.env.LIVE_PROFIT_FLOOR_PCT || defaults.v1ProfitFloorPct || 0.5),
+    ),
   );
   const maxConsecLosses = Math.max(
     0,
-    Number(process.env.LIVE_MAX_CONSECUTIVE_LOSSES ?? 3),
+    Number(
+      process.env.LIVE_MAX_CONSECUTIVE_LOSSES ??
+        defaults.v1MaxConsecutiveLosses ??
+        3,
+    ),
   );
   const dayPnlInr = Number(plan?.dayRealizedPnlInr || 0);
   const peakDayPnlInr = Math.max(

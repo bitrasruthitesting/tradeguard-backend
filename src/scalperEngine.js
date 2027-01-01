@@ -5,6 +5,7 @@ const {
   sessionVwap,
   hasBearishDivergence,
 } = require('./midRangeReentry');
+const mongoStore = require('./mongoStore');
 
 const TIMEFRAME_PRESETS = Object.freeze({
   '5m': Object.freeze({
@@ -79,18 +80,24 @@ function normalizeConfig(input = {}) {
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, n));
   };
+  const defaults = typeof mongoStore.getRiskDefaultsSync === 'function'
+    ? mongoStore.getRiskDefaultsSync()
+    : { scalperMaxLossPerLotInr: 1200, scalperProfitFloorPerLotInr: 1500, scalperProfitFloorPct: 0.5, scalperMaxConsecutiveLosses: 3, scalperMinAutoMaxLossInr: 2000 };
   const lots = Math.round(num(input.lots, DEFAULT_CONFIG.lots, 1, 100));
   const lotSize = Math.round(num(input.lotSize, DEFAULT_CONFIG.lotSize, 1, 10000));
   const candleSize = input.candleSize === '1m' ? '1m' : '5m';
   const preset = TIMEFRAME_PRESETS[candleSize];
+  const maxLossPerLotInr = num(input.maxLossPerLotInr, defaults.scalperMaxLossPerLotInr, 300, 500000);
+  const profitFloorPerLotInr = num(input.profitFloorPerLotInr, defaults.scalperProfitFloorPerLotInr, 300, 500000);
+  const minAutoMaxLossInr = num(defaults.scalperMinAutoMaxLossInr, 2000, 500, 500000);
   const maxDailyLossInr =
     num(input.maxDailyLossInr, 0, 0, 1e8) > 0
       ? num(input.maxDailyLossInr, 0, 0, 1e8)
-      : Math.max(2000, lots * 1200);
+      : Math.max(minAutoMaxLossInr, lots * maxLossPerLotInr);
   const profitFloorActivationInr =
     num(input.profitFloorActivationInr, 0, 0, 1e8) > 0
       ? num(input.profitFloorActivationInr, 0, 0, 1e8)
-      : Math.max(2000, lots * 1500);
+      : Math.max(minAutoMaxLossInr, lots * profitFloorPerLotInr);
   const roundTripChargesPerTradeInr =
     num(input.roundTripChargesPerTradeInr, 0, 0, 5000) > 0
       ? num(input.roundTripChargesPerTradeInr, 0, 0, 5000)
@@ -121,14 +128,16 @@ function normalizeConfig(input = {}) {
     rsiMax: num(input.rsiMax, DEFAULT_CONFIG.rsiMax, 55, 95),
     skipLunchChop: input.skipLunchChop !== false,
     maxTradesPerDay: Math.round(num(input.maxTradesPerDay, preset.maxTradesPerDay, 1, 50)),
-    maxConsecutiveLosses: Math.round(num(input.maxConsecutiveLosses, DEFAULT_CONFIG.maxConsecutiveLosses, 1, 10)),
+    maxConsecutiveLosses: Math.round(num(input.maxConsecutiveLosses, defaults.scalperMaxConsecutiveLosses, 0, 20)),
     lossPauseAfter: Math.round(num(input.lossPauseAfter, DEFAULT_CONFIG.lossPauseAfter, 1, 10)),
     lossPauseMinutes: num(input.lossPauseMinutes, DEFAULT_CONFIG.lossPauseMinutes, 0, 120),
     winCooldownSeconds: num(input.winCooldownSeconds, DEFAULT_CONFIG.winCooldownSeconds, 0, 1800),
     lossCooldownSeconds: num(input.lossCooldownSeconds, DEFAULT_CONFIG.lossCooldownSeconds, 0, 3600),
+    maxLossPerLotInr,
+    profitFloorPerLotInr,
     maxDailyLossInr,
     profitFloorActivationInr,
-    profitFloorPct: num(input.profitFloorPct, DEFAULT_CONFIG.profitFloorPct, 0.1, 0.95),
+    profitFloorPct: num(input.profitFloorPct, defaults.scalperProfitFloorPct, 0.1, 0.95),
     roundTripChargesPerTradeInr,
     spikeExhaustPeakPts: num(input.spikeExhaustPeakPts, DEFAULT_CONFIG.spikeExhaustPeakPts, 3, 100),
     spikeExhaustDropPts: num(input.spikeExhaustDropPts, DEFAULT_CONFIG.spikeExhaustDropPts, 1, 30),
@@ -278,7 +287,7 @@ function checkScalpLocks(state, cfg, now) {
   if (floor !== null && dayNet <= floor) {
     return { allowed: false, code: 'PROFIT_FLOOR_LOCK', reason: `Profit floor hit (peak +₹${dayPeak.toFixed(0)} → net ₹${dayNet.toFixed(0)} ≤ floor +₹${floor.toFixed(0)}). Green day protected.`, ...base };
   }
-  if (consecLosses >= cfg.maxConsecutiveLosses) {
+  if (cfg.maxConsecutiveLosses > 0 && consecLosses >= cfg.maxConsecutiveLosses) {
     return { allowed: false, code: 'CONSECUTIVE_LOSS_LOCK', reason: `Consecutive-loss lock (${consecLosses}/${cfg.maxConsecutiveLosses} losses). Scalper locked for today.`, ...base };
   }
   if (trades >= cfg.maxTradesPerDay) {
@@ -616,6 +625,10 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
   };
   let pos = null;
   let lastTuning = null;
+  let stoppedBy = null;
+  let stoppedReason = '';
+  let lunchSignalsBlocked = 0;
+  let lunchTradesTaken = 0;
   const trades = [];
   const equityCurve = [];
   const exitReasons = {};
@@ -716,15 +729,34 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
     if (activeTune.applied && activeTune.deadChop) continue;
     const stepCfg = activeTune.applied ? activeTune.config : cfg;
     const lock = checkScalpLocks(state, stepCfg, ts);
-    if (!lock.allowed) continue;
+    if (!lock.allowed) {
+      if (lock.code !== 'COOLDOWN' && !stoppedBy) {
+        stoppedBy = lock.code;
+        stoppedReason = lock.reason;
+      }
+      continue;
+    }
 
+    const mins = istMinutesOfDay(ts);
+    const inLunch = mins >= 12 * 60 + 15 && mins < 13 * 60 + 15;
     const signal = evaluateScalpEntry(ceHistory, peHistory, stepCfg, { now: ts, parentInfo });
+    if (!signal.side && inLunch && stepCfg.skipLunchChop) {
+      const noLunchSignal = evaluateScalpEntry(ceHistory, peHistory, { ...stepCfg, skipLunchChop: false }, { now: ts, parentInfo });
+      if (noLunchSignal.side) lunchSignalsBlocked += 1;
+    }
     if (signal.side) {
       const entryBar = signal.side === 'CE' ? row.ce : row.pe;
       const tradeTune = signal.side === 'CE' ? ceTune : peTune;
       const baseTradeCfg = tradeTune.applied ? tradeTune.config : stepCfg;
       const tradeCfg = capTradeConfigToBudget(baseTradeCfg, state);
-      if (!tradeCfg) continue;
+      if (!tradeCfg) {
+        if (!stoppedBy) {
+          stoppedBy = 'DAILY_LOSS_LOCK';
+          stoppedReason = `Remaining daily risk budget too small for a safe stop (cap −₹${cfg.maxDailyLossInr.toFixed(0)}).`;
+        }
+        continue;
+      }
+      if (inLunch) lunchTradesTaken += 1;
       const tick = Math.max(1, tradeCfg.tickSizePaise || 5);
       const entryPaise = Math.ceil(entryBar.close / tick) * tick;
       const stopPaise = Math.floor((entryPaise - Math.round(tradeCfg.stopLossPts * 100)) / tick) * tick;
@@ -803,6 +835,15 @@ function runScalperBacktest({ ceCandles = [], peCandles = [], indexCandles = [],
       avgHoldSeconds: trades.length ? Math.round(trades.reduce((s, t) => s + t.holdSeconds, 0) / trades.length) : 0,
     },
     exitReasons,
+    diagnostics: {
+      maxDailyLossInr: cfg.maxDailyLossInr,
+      maxConsecutiveLosses: cfg.maxConsecutiveLosses,
+      skipLunchChop: cfg.skipLunchChop,
+      stoppedBy: stoppedBy || 'NONE',
+      stoppedReason,
+      lunchSignalsBlocked,
+      lunchTradesTaken,
+    },
     equityCurve,
     trades,
   };
