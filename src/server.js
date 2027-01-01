@@ -221,7 +221,16 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
     const market = String(requestBody.config?.market || '').toUpperCase();
     const kind = market === 'GOLDM' ? 'GOLDM_V1' : 'NIFTY_V1';
     const keyDate = String(requestBody.date || mongoStore.todayIST());
-    const cacheParams = { date: keyDate, market, config: requestBody.config || {}, source: requestBody.source || '' };
+    const lots = Math.max(1, Number(requestBody.config?.lots || 1));
+    const defaults = mongoStore.getRiskDefaultsSync();
+    const capitalProtection = market === 'NIFTY' ? {
+      enabled: true,
+      maxDailyLossInr: Math.max(defaults.v1MaxLossPerLotInr, lots * defaults.v1MaxLossPerLotInr),
+      profitFloorActivationInr: Math.max(defaults.v1ProfitFloorPerLotInr, lots * defaults.v1ProfitFloorPerLotInr),
+      profitFloorPct: defaults.v1ProfitFloorPct,
+      maxConsecutiveLosses: defaults.v1MaxConsecutiveLosses,
+    } : null;
+    const cacheParams = { date: keyDate, market, config: requestBody.config || {}, capitalProtection, source: requestBody.source || '' };
     const paramsHash = mongoStore.hashReportParams(kind, cacheParams);
     if (!forceRefresh) {
       const cached = await mongoStore.findBacktestReport(kind, paramsHash);
@@ -232,7 +241,14 @@ app.post('/api/paper/backtest', appAuth.requireOwnerSession, async (req, res) =>
     const otherMarket = market === 'NIFTY' ? 'GOLDM' : market === 'GOLDM' ? 'NIFTY' : null;
     const otherRun = otherMarket ? await mongoStore.latestPaperRunForDateMarket(requestBody.date, otherMarket) : null;
     const otherLossInr = Math.max(0, -Number(otherRun?.metrics?.netPnlInr || 0));
-    const effectiveRequest = { ...requestBody, config: { ...(requestBody.config || {}), dailyLossSoFarInr: otherLossInr } };
+    const effectiveRequest = {
+      ...requestBody,
+      config: {
+        ...(requestBody.config || {}),
+        dailyLossSoFarInr: otherLossInr,
+        ...(capitalProtection ? { capitalProtection } : {}),
+      },
+    };
     const result = runBacktest(effectiveRequest);
     result.dailyRiskContext = { combinedDailyLossCapInr: 5000, otherMarketLossCountedInr: otherLossInr, otherMarket: otherRun ? otherMarket : null };
     if (otherLossInr > 0) result.assumptions.push(`Combined NIFTY/GOLDM daily loss budget counts ₹${otherLossInr.toFixed(2)} net loss from the latest ${otherMarket} replay saved for this date.`);

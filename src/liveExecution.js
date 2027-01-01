@@ -207,6 +207,7 @@ function recordLiveExitMeta(plan, exitPricePaise, now = Date.now()) {
     : isWin
       ? 0
       : Number(plan.consecutiveLosses || 0);
+  const liveClosedTradesCount = Number(plan.liveClosedTradesCount || 0) + 1;
   return {
     lastExitSide: side,
     lastExitAt: now,
@@ -217,6 +218,7 @@ function recordLiveExitMeta(plan, exitPricePaise, now = Date.now()) {
     dayRealizedPnlInr,
     dayPeakRealizedPnlInr,
     consecutiveLosses,
+    liveClosedTradesCount,
     positionOpenedAt: null,
   };
 }
@@ -737,9 +739,10 @@ function firstSignal(plan, pair, quotes, history, now) {
       prices[k] <
       session.levels[k].lowPaise - session.minimumBreakBelowLowPaise,
   );
+  const usedOrders = Number(plan.liveClosedTradesCount || 0) * 2;
   if (
     breaks.length !== 1 ||
-    session.executedOrders + 1 >= session.maxDailyOrderCount
+    usedOrders + 1 >= session.maxDailyOrderCount
   )
     return null;
   const breakSide = breaks[0],
@@ -799,9 +802,10 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
       prices[k] <
       session.levels[k].lowPaise - session.minimumBreakBelowLowPaise,
   );
+  const usedOrders = Number(plan.liveClosedTradesCount || 0) * 2;
   if (
     breaks.length !== 1 ||
-    session.executedOrders + 1 >= session.maxDailyOrderCount
+    usedOrders + 1 >= session.maxDailyOrderCount
   )
     return null;
   const breakSide = breaks[0],
@@ -831,13 +835,13 @@ function liveReentrySignal(plan, pair, quotes, history, now) {
     ? baseCooldownMs * 2
     : baseCooldownMs;
   const cleanBreakout =
-    lastExitPeak > 0 && ltp >= lastExitPeak + reclaimOffset;
+    !plan.lastExitWasLoss && lastExitPeak > 0 && ltp >= lastExitPeak + reclaimOffset;
   if (
     sameSideAsLastExit &&
     baseCooldownMs > 0 &&
     now - lastExitAt < requiredCooldownMs &&
     !cleanBreakout &&
-    !(nextTarget && ltp >= nextTarget)
+    !(nextTarget && ltp >= nextTarget && !plan.lastExitWasLoss)
   ) {
     const waitSec = Math.ceil((requiredCooldownMs - (now - lastExitAt)) / 1000);
     plan.reentryPauseReason = `Post-exit cooldown (${waitSec}s left) on ${entrySide}; resumes after breather or breakout above ₹${paiseToRupees(lastExitPeak + reclaimOffset).toFixed(2)}.`;
@@ -1001,6 +1005,11 @@ function canRoute(plan, signal) {
     !plan.exitOrderId &&
     (!plan.lastClosedAtSlot || signal.isReentry) &&
     (!signal.isReentry || !strategyEngine.isReentryCutoffReached("NIFTY", now)) &&
+    Number(plan.liveClosedTradesCount || 0) * 2 + 1 <
+      Number(
+        plan.config?.maxExecutedOrdersPerDay ||
+          strategyEngine.DEFAULTS.maxExecutedOrdersPerDay,
+      ) &&
     checkLiveCapitalProtection(plan).allowed
   );
 }
@@ -1343,7 +1352,21 @@ async function tryFastReentry(plan, tick = null) {
       quotes = quotesWithTick(plan, quotes, tick.instrument_id, tick);
     }
   }
-  let signal = intrabarReentryReady(context.runtime, bars);
+  let signal = null;
+  const tickNow = Date.now();
+  const capGuard = checkLiveCapitalProtection(plan);
+  if (!capGuard.allowed) {
+    plan.reentryPauseReason = capGuard.reason;
+    return false;
+  }
+  const baseCooldownMs = Number(process.env.LIVE_POST_EXIT_COOLDOWN_MS ?? 300000);
+  const lastExitAt = Number(plan.lastExitAt || 0);
+  const requiredCooldownMs = plan.lastExitWasLoss ? baseCooldownMs * 2 : baseCooldownMs;
+  const inStrictLossCooldown =
+    plan.lastExitWasLoss && lastExitAt > 0 && baseCooldownMs > 0 && tickNow - lastExitAt < requiredCooldownMs;
+  if (!inStrictLossCooldown) {
+    signal = intrabarReentryReady(context.runtime, bars);
+  }
   if (
     !signal &&
     (context.runtime?.session?.position ||
@@ -1355,7 +1378,7 @@ async function tryFastReentry(plan, tick = null) {
       plan.contract,
       quotes,
       context.runtime?.history || plan.latestStrategyHistory || { CE: [], PE: [] },
-      Date.now(),
+      tickNow,
     );
   }
   if (!signal) return false;
@@ -2179,7 +2202,7 @@ async function closePosition(plan, position, quote, reason, snapshot) {
       const exitNow = Date.now();
       const exitMeta = recordLiveExitMeta(
         plan,
-        Number(exitRow?.avg_price || exitRow?.average_price || limit * 100 || 0),
+        Number(exitRow?.avg_price || exitRow?.average_price || limit || 0),
         exitNow,
       );
       await persist(plan, {
@@ -3517,9 +3540,12 @@ async function pollPlan(plan, check) {
         if (target && isActive(target))
           await cancelAndVerify(plan.targetOrderId);
       }
+      const stopRow = plan.stopOrderId
+        ? snapshot.orders.find((row) => String(row.order_id) === String(plan.stopOrderId))
+        : null;
       const exitMeta = recordLiveExitMeta(
         plan,
-        Number(plan.activeStopPaise || quoteLtpPaise(quoteFor(quotes, plan.contract[plan.entrySide]?.id)) || 0),
+        Number(stopRow?.avg_price || stopRow?.average_price || plan.activeStopPaise || quoteLtpPaise(quoteFor(quotes, plan.contract[plan.entrySide]?.id)) || 0),
         Date.now(),
       );
       await persist(plan, {

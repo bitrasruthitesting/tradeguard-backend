@@ -113,6 +113,12 @@ function runBacktest(request) {
     trades: session.trades,
     equityCurve,
     metrics: stats(session.trades, equityCurve),
+    capitalProtection: session.capitalProtection ? {
+      ...session.capitalProtection,
+      lockedBy: session.capitalLockReason || null,
+      dayPeakRealizedPnlInr: Number((session.dayPeakRealizedPnlInr || 0).toFixed(2)),
+      consecutiveLosses: Number(session.consecutiveLosses || 0),
+    } : null,
     ...(liveMonitoring && request?.includeRuntime === true ? { runtime: { session, history } } : {}),
     assumptions: [
       'Only completed candles with matching timestamps were replayed.',

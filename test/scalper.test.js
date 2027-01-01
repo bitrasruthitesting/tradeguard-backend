@@ -715,3 +715,14 @@ test('runDonchian10Backtest enforces maxDailyLossInr and maxConsecutiveLosses pa
   assert.equal(lossLocked.days[0].metrics.trades, 1);
   assert.equal(lossLocked.days[0].metrics.lockedBy, 'DAILY_LOSS_LOCK');
 });
+
+test('resolvedFilledQty falls back to qty/quantity when SAHI marks COMPLETE without filled_qty', () => {
+  const { resolvedFilledQty } = require('../src/scalperLive');
+  assert.equal(resolvedFilledQty({ status: 'COMPLETE', filled_qty: 65, qty: 65 }), 65);
+  assert.equal(resolvedFilledQty({ status: 'COMPLETE', filled_quantity: 130 }), 130);
+  assert.equal(resolvedFilledQty({ status: 'COMPLETE', qty: 65 }), 65);
+  assert.equal(resolvedFilledQty({ status: 'FILLED', quantity: 195 }), 195);
+  assert.equal(resolvedFilledQty({ status: 'OPEN', filled_qty: 0, qty: 65 }), 0);
+  assert.equal(resolvedFilledQty({ status: 'REJECTED', qty: 65 }), 0);
+  assert.equal(resolvedFilledQty(null), 0);
+});

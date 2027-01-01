@@ -42,7 +42,9 @@ const levels = validateLevels(config);
 const candleSize = String(config.candleSize || DEFAULTS.candleSize);
 if (!['1m', '3m', '5m', '15m', '30m', '1h'].includes(candleSize)) throw new Error('Unsupported candle interval.');
 return { version: STRATEGY_VERSION, market: risk.market, candleSize, risk, levels, state: 'WAITING_FOR_BREAK', pending: null, position: null,
-trades: [], events: [], dayRealizedPnlInr: 0, dailyLossSoFarInr: risk.dailyLossSoFarInr, tradesStarted: 0, executedOrders: risk.executedOrdersToday,
+trades: [], events: [], dayRealizedPnlInr: 0, dayPeakRealizedPnlInr: 0, consecutiveLosses: 0, dailyLossSoFarInr: risk.dailyLossSoFarInr, tradesStarted: 0, executedOrders: risk.executedOrdersToday,
+capitalProtection: config.capitalProtection && config.capitalProtection.enabled ? { enabled: true, maxDailyLossInr: Math.max(100, Number(config.capitalProtection.maxDailyLossInr || 0)), profitFloorActivationInr: Math.max(100, Number(config.capitalProtection.profitFloorActivationInr || 0)), profitFloorPct: Math.max(0.1, Math.min(0.95, Number(config.capitalProtection.profitFloorPct || 0.5))), maxConsecutiveLosses: Math.max(0, Math.round(Number(config.capitalProtection.maxConsecutiveLosses ?? 3))) } : null,
+capitalLockReason: null,
 maxTradesPerDay: Math.max(1, Math.min(100, Math.floor(Number(config.maxTradesPerDay || 20)))),
 minNetRewardRisk: Math.max(0.5, Number(config.minNetRewardRisk ?? DEFAULTS.minNetRewardRisk)),
 cooldownBarsAfterLoss: Math.max(0, Math.min(100, Math.floor(Number(config.cooldownBarsAfterLoss ?? DEFAULTS.cooldownBarsAfterLoss)))),
@@ -164,17 +166,35 @@ const netPnlInr = grossPnlInr - estimatedTradeCostsInr;
 const trade = { side: pos.side, breakSide: pos.breakSide, entryTimestamp: pos.entryTimestamp, entryPaise: pos.entryPaise, exitTimestamp: timestamp, exitPaise, quantity: pos.quantity, lots: pos.lots, grossPnlInr, estimatedCostsInr: estimatedTradeCostsInr, netPnlInr, exitReason: reason, targetHits: pos.targetHits, originalTargetsPaise: pos.originalTargetsPaise, effectiveTargetsPaise: pos.effectiveTargetsPaise, skippedTargetsPaise: pos.skippedTargetsPaise, estimatedRiskInr: pos.estimatedRiskInr, maxFavorableExcursionPaise: pos.maxFavorableExcursionPaise, maxAdverseExcursionPaise: pos.maxAdverseExcursionPaise };
 session.trades.push(trade);
 session.dayRealizedPnlInr += netPnlInr;
+session.dayPeakRealizedPnlInr = Math.max(Number(session.dayPeakRealizedPnlInr || 0), session.dayRealizedPnlInr);
+if (netPnlInr < 0) session.consecutiveLosses = Number(session.consecutiveLosses || 0) + 1;
+else if (netPnlInr > 0) session.consecutiveLosses = 0;
 session.executedOrders += 1;
 addEvent(session, timestamp, 'EXIT', `${reason}; estimated net P&L ₹${netPnlInr.toFixed(2)}.`, { tradeIndex: session.trades.length - 1, exitPaise });
 if (session.executedOrders >= session.orderWarningThreshold) addEvent(session, timestamp, 'ORDER_COUNT_WARNING', `${session.executedOrders} simulated executed orders reached the warning threshold of ${session.orderWarningThreshold}. This is a warning, not a daily target.`);
 if (netPnlInr < 0) session.cooldownUntilTimestamp = timestamp + session.cooldownBarsAfterLoss * 5 * 60 * 1000;
+const cp = session.capitalProtection;
+let cpLock = null;
+if (cp?.enabled) {
+  const floor = session.dayPeakRealizedPnlInr >= cp.profitFloorActivationInr ? Math.round(session.dayPeakRealizedPnlInr * cp.profitFloorPct) : null;
+  if (session.dayRealizedPnlInr <= -cp.maxDailyLossInr) cpLock = { code: 'DAILY_LOSS_LOCK', msg: `Daily max loss reached (₹${session.dayRealizedPnlInr.toFixed(0)} ≤ −₹${cp.maxDailyLossInr.toFixed(0)}). Locked for today.` };
+  else if (floor !== null && session.dayRealizedPnlInr <= floor) cpLock = { code: 'PROFIT_FLOOR_LOCK', msg: `Profit floor hit (peak +₹${session.dayPeakRealizedPnlInr.toFixed(0)} → net ₹${session.dayRealizedPnlInr.toFixed(0)} ≤ floor +₹${floor.toFixed(0)}). Green day protected.` };
+  else if (cp.maxConsecutiveLosses > 0 && session.consecutiveLosses >= cp.maxConsecutiveLosses) cpLock = { code: 'CONSECUTIVE_LOSS_LOCK', msg: `Consecutive-loss lock (${session.consecutiveLosses}/${cp.maxConsecutiveLosses}). Locked for today.` };
+}
 // A trade exit does not consume future valid breaks in the same direction.
 // Re-entry still needs a completed candle fully below Low and the opposing
 // leg's configured High trigger; loss cooldown remains in force if enabled.
 session.consumedBreaks[pos.breakSide] = false;
 session.position = null;
-session.state = session.tradesStarted >= session.maxTradesPerDay ? 'LOCKED' : 'WAITING_FOR_BREAK';
-session.reentryEligible = session.state === 'WAITING_FOR_BREAK';
+if (cpLock) {
+  session.capitalLockReason = cpLock.code;
+  session.state = 'LOCKED';
+  session.reentryEligible = false;
+  addEvent(session, timestamp, 'CAPITAL_LOCK', cpLock.msg, { lockCode: cpLock.code });
+} else {
+  session.state = session.tradesStarted >= session.maxTradesPerDay ? 'LOCKED' : 'WAITING_FOR_BREAK';
+  session.reentryEligible = session.state === 'WAITING_FOR_BREAK';
+}
 if (session.state === 'WAITING_FOR_BREAK') {
 const cooldownBars = netPnlInr < 0 ? session.cooldownBarsAfterLoss : 0;
 addEvent(session, timestamp, 'REENTRY_WATCH', cooldownBars
@@ -184,6 +204,7 @@ addEvent(session, timestamp, 'REENTRY_WATCH', cooldownBars
 }
 
 function canStartNewEntry(session, ts) {
+if (session.capitalProtection?.enabled && session.capitalLockReason) return { ok: false, reason: session.capitalLockReason };
 const ordersRemaining = session.executedOrders + 1 < session.maxDailyOrderCount;
 return { ok: ordersRemaining && session.tradesStarted < session.maxTradesPerDay && ts >= session.cooldownUntilTimestamp,
 reason: !ordersRemaining ? 'DAILY_ORDER_LIMIT' : session.tradesStarted >= session.maxTradesPerDay ? 'ENTRY_LIMIT' : ts < session.cooldownUntilTimestamp ? 'LOSS_COOLDOWN' : null };

@@ -98,18 +98,27 @@ function validateOrder(input) {
   if (['SL-LMT', 'SL-MKT'].includes(order.order_type) && (!Number.isSafeInteger(order.trigger_price) || order.trigger_price <= 0)) throw new Error('Stop orders require trigger_price in integer paise.');
   return order;
 }
+async function withAuthRetry(fn) {
+  let token = await accessToken();
+  try {
+    return await fn(token);
+  } catch (error) {
+    if (error.status !== 401) throw error;
+    token = await accessToken(true);
+    return fn(token);
+  }
+}
 async function placeOrder(input) {
   requireWritesEnabled();
   const cfg = config();
   const body = validateOrder(input);
-  const token = await accessToken();
-  return responseJson(`${cfg.apiBase}/v1/orders`, { method: 'POST', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  return withAuthRetry((token) => responseJson(`${cfg.apiBase}/v1/orders`, { method: 'POST', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) }));
 }
 async function cancelOrder(orderId) {
   requireWritesEnabled();
   if (!/^\d{8,32}$/.test(String(orderId || ''))) throw new Error('Invalid SAHI order ID.');
-  const cfg = config(); const token = await accessToken();
-  return responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}`, accept: 'application/json' } });
+  const cfg = config();
+  return withAuthRetry((token) => responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}`, accept: 'application/json' } }));
 }
 async function modifyOrder(orderId, input) {
   requireWritesEnabled();
@@ -117,8 +126,8 @@ async function modifyOrder(orderId, input) {
   const body = input || {};
   const allowed = ['qty', 'price', 'order_type', 'validity', 'trigger_price', 'disclosed_qty', 'market_protection'];
   if (!Object.keys(body).length || Object.keys(body).some(key => !allowed.includes(key))) throw new Error('Supply one or more supported SAHI order changes.');
-  const cfg = config(); const token = await accessToken();
-  return responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'PUT', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const cfg = config();
+  return withAuthRetry((token) => responseJson(`${cfg.apiBase}/v1/orders/${encodeURIComponent(orderId)}`, { method: 'PUT', headers: { authorization: `Bearer ${token}`, accept: 'application/json', 'content-type': 'application/json' }, body: JSON.stringify(body) }));
 }
 
 function status() {

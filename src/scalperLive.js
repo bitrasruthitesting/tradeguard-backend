@@ -36,6 +36,12 @@ const toRs = (p) => Number(p || 0) / 100;
 const normStatus = (o) => String(o?.status || o?.order_status || '').toUpperCase().replaceAll('_', '').replaceAll(' ', '');
 const isActiveOrder = (o) => ['OPEN', 'OPENPARTIAL', 'PARTIAL', 'PARTIALFILLED', 'TRIGGERPENDING', 'TRIGGERWAIT', 'PENDING', 'CANCELPENDING', 'MODIFYPENDING'].includes(normStatus(o));
 const isFilledOrder = (o) => ['COMPLETE', 'COMPLETED', 'FILLED', 'TRADED'].includes(normStatus(o)) || Number(o?.filled_qty ?? 0) >= Number(o?.qty ?? Infinity);
+const resolvedFilledQty = (o) => {
+  const explicit = Number(o?.filled_qty ?? o?.filled_quantity ?? 0);
+  if (explicit > 0) return explicit;
+  if (o && isFilledOrder(o)) return Number(o.qty ?? o.quantity ?? 0);
+  return 0;
+};
 const extractOrders = (r) => Array.isArray(r) ? r : Array.isArray(r?.orders) ? r.orders : Array.isArray(r?.data?.orders) ? r.data.orders : [];
 const extractPositions = (r) => Array.isArray(r) ? r : Array.isArray(r?.positions) ? r.positions : Array.isArray(r?.data?.positions) ? r.data.positions : [];
 const quoteFor = (quotes, id) => {
@@ -260,8 +266,22 @@ async function closeLivePosition(state, exitReason, entryQuote) {
   const pos = state.position;
   if (!pos) return null;
   if (pos.stopOrderId) {
-    await cancelSafe(pos.stopOrderId);
+    const oldStopId = pos.stopOrderId;
+    await cancelSafe(oldStopId);
     pos.stopOrderId = null;
+    // Guard against race where the SL-LMT filled while we were cancelling it (never send a duplicate short sell).
+    try {
+      const posBook = extractPositions(await sahiOrders.positions());
+      const openRow = posBook.find((p) => String(p.symbol || p.trading_symbol || '').toUpperCase() === pos.symbol.toUpperCase());
+      const netQty = Number(openRow?.net_qty ?? openRow?.quantity ?? openRow?.qty ?? 0);
+      if (netQty === 0) {
+        const ordBook = extractOrders(await sahiOrders.orders());
+        const stopRow = ordBook.find((o) => String(o.order_id) === String(oldStopId));
+        const stopPx = Number(stopRow?.avg_price || stopRow?.average_price || pos.stopPaise || pos.entryPaise);
+        recordClosedTrade(state, pos, stopPx, stopPx > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS');
+        return state.trades[0];
+      }
+    } catch { /* proceed cautiously with limit exit below */ }
   }
   const tickRs = toRs(state.config.tickSizePaise || 5);
   const limitRs = sellExitLimitPrice(entryQuote, tickRs);
@@ -276,8 +296,25 @@ async function closeLivePosition(state, exitReason, entryQuote) {
     price: paise(limitRs),
   });
   const exitId = Array.isArray(res?.order_ids) ? String(res.order_ids[0]) : res?.order_id ? String(res.order_id) : null;
-  if (!exitId) throw new Error(`Failed to place IOC exit for ${pos.symbol}. Check SAHI immediately.`);
-  const verified = await confirmOrderState(exitId, (o) => !isActiveOrder(o));
+  if (!exitId) throw new Error(`Failed to place exit for ${pos.symbol}. Check SAHI immediately.`);
+  const verified = await confirmOrderState(exitId, (o) => isFilledOrder(o) || !isActiveOrder(o));
+  let isConfirmedFlat = Boolean(verified.ok && isFilledOrder(verified.order));
+  if (!isConfirmedFlat) {
+    try {
+      const posBook = extractPositions(await sahiOrders.positions());
+      const openRow = posBook.find((p) => String(p.symbol || p.trading_symbol || '').toUpperCase() === pos.symbol.toUpperCase());
+      const netQty = Number(openRow?.net_qty ?? openRow?.quantity ?? openRow?.qty ?? 0);
+      if (netQty === 0) isConfirmedFlat = true;
+    } catch { /* stay in ACTION_NEEDED if broker state is unconfirmed */ }
+  }
+  if (!isConfirmedFlat) {
+    pos.pendingExitOrderId = exitId;
+    pos.pendingExitReason = exitReason;
+    state.phase = 'ACTION_NEEDED';
+    state.lastError = `CRITICAL: Exit LMT ${exitId} for ${pos.symbol} x${pos.qty} @ ₹${limitRs.toFixed(2)} is still unfilled/unconfirmed in SAHI. Verify immediately.`;
+    logEvent(state, 'ERROR', state.lastError);
+    return null;
+  }
   const exitPx = Number(verified.order?.avg_price || verified.order?.average_price || paise(limitRs));
   recordClosedTrade(state, pos, exitPx, exitReason);
   return state.trades[0];
@@ -352,7 +389,7 @@ async function openLivePosition(state, side, triggerType, quote, tradeCfgOverrid
   if (!buyId) throw new Error('Scalper BUY order did not return an order ID.');
   logEvent(state, 'ENTRY', `Sent LIVE BUY ${inst.symbol} x${tradeCfg.quantity} @ ₹${toRs(limitPaise).toFixed(2)} (${triggerType})`);
   const filledCheck = await confirmOrderState(buyId, (o) => isFilledOrder(o) || !isActiveOrder(o));
-  const filledQty = Number(filledCheck.order?.filled_qty ?? filledCheck.order?.filled_quantity ?? 0);
+  const filledQty = resolvedFilledQty(filledCheck.order);
   if (filledQty <= 0) {
     if (isActiveOrder(filledCheck.order)) await cancelSafe(buyId);
     logEvent(state, 'SKIP', `BUY ${buyId} did not fill; cancelled cleanly.`);
@@ -469,9 +506,16 @@ async function pollTick() {
       const netQty = Number(openRow?.net_qty ?? openRow?.quantity ?? openRow?.qty ?? 0);
       if (netQty === 0) {
         const ordBook = extractOrders(await sahiOrders.orders());
-        const stopRow = ordBook.find((o) => String(o.order_id) === String(pos.stopOrderId));
-        const exitPx = Number(stopRow?.avg_price || stopRow?.average_price || pos.stopPaise || ltp);
-        recordClosedTrade(state, pos, exitPx, exitPx > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS');
+        const exitOrdId = pos.pendingExitOrderId || pos.stopOrderId;
+        const exitRow = ordBook.find((o) => String(o.order_id) === String(exitOrdId));
+        const exitPx = Number(exitRow?.avg_price || exitRow?.average_price || pos.stopPaise || ltp);
+        const reason = pos.pendingExitOrderId ? (pos.pendingExitReason || 'LIMIT_EXIT_FILLED') : (exitPx > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS');
+        recordClosedTrade(state, pos, exitPx, reason);
+        state.lastPollAt = now;
+        return;
+      }
+      if (pos.pendingExitOrderId) {
+        state.phase = 'ACTION_NEEDED';
         state.lastPollAt = now;
         return;
       }
@@ -1373,6 +1417,7 @@ module.exports = {
   pickDayAtmStrike,
   aggregateExpiryDays,
   hasV1Conflict,
+  resolvedFilledQty,
   scoreStrikeForScalp,
   rankStrikesForScalp,
   recommendDynamicStrike,
