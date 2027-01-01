@@ -885,3 +885,21 @@ test('deadTradeTightenStop tightens stalled pre-T1 trades toward breakeven after
   // Already hit T1: untouched
   assert.equal(deadTradeTightenStop({...stalled,targetHits:1},18150,now),16000);
 });
+
+test('buildLiveTracking shows High instead of stale replay T2 when live LTP drops below High',()=>{
+  const {buildLiveTracking}=require('../src/liveExecution');
+  const now=Date.parse('2027-01-01T13:47:42+05:30');
+  const plan={
+    market:'NIFTY',state:'POSITION_CLOSED',lastClosedAtSlot:now-120000,
+    contract:{CE:{id:1,symbol:'NIFTY05JAN27C25200'},PE:{id:2,symbol:'NIFTY05JAN27P25200'}},
+    config:{market:'NIFTY',candleSize:'5m',lots:3,lotSize:65,tickSizePaise:5,
+      highPaise:15900,lowPaise:10690,targetsPaise:[18500,21100,23700,26300,28900,30000,33000]},
+  };
+  const quotes={data:{1:{last_trade_price:14985,last_trade_time:now},2:{last_trade_price:8100,last_trade_time:now}}};
+  const session={pending:{entrySide:'CE',breakSide:'PE',triggerPaise:21100,limitPaise:21150,isReentry:true,waitingForHighRetest:false}};
+  const snap=buildLiveTracking(plan,quotes,session,now);
+  assert.equal(snap.mode,'REENTRY_WATCH');
+  assert.equal(snap.pendingTriggerPaise,15900);
+  assert.match(snap.nextMove,/dropped below High/);
+  assert.match(snap.nextMove,/High ₹159\.00/);
+});

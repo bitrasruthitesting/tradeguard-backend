@@ -2683,12 +2683,29 @@ function computeNextMove(plan, snap, session, now) {
     if (session?.pending) {
       const side = session.pending.entrySide;
       const other = session.pending.breakSide;
+      const sideSnap = side === "CE" ? snap.ce : snap.pe;
+      const sideLevels = legLevelsFor(plan, side);
+      const otherRec = legLevelsFor(plan, other).recoveryPaise;
+      const liveBelowHigh =
+        sideSnap?.ltpPaise > 0 &&
+        sideLevels.highPaise > 0 &&
+        sideSnap.ltpPaise < sideLevels.highPaise &&
+        session.pending.triggerPaise > sideLevels.highPaise;
+      if (liveBelowHigh) {
+        const highTrigger = sideLevels.highPaise;
+        const highLimit = highTrigger + Number(plan.config?.stopLimitOffsetPaise || 50);
+        return {
+          mode: "REENTRY_WATCH",
+          effectivePendingTriggerPaise: highTrigger,
+          effectivePendingLimitPaise: highLimit,
+          nextMove: `${side} dropped below High (${fmtRs(sideSnap.ltpPaise)} < ${fmtRs(highTrigger)}). Re-entry resets to High ${fmtRs(highTrigger)} (limit ${fmtRs(highLimit)}) while ${other} stays below ${fmtRs(otherRec)}.`,
+        };
+      }
       const trigger = session.pending.triggerPaise;
       const label =
-        trigger <= legLevelsFor(plan, side).highPaise
+        trigger <= sideLevels.highPaise
           ? "High"
           : targetLabelFor(plan, side, trigger);
-      const otherRec = legLevelsFor(plan, other).recoveryPaise;
       return {
         mode: "REENTRY_WATCH",
         nextMove: `${side} re-entry staged at ${label} ${fmtRs(trigger)} (limit ${fmtRs(session.pending.limitPaise)}). Waiting for ${side} to reach ${fmtRs(trigger)} while ${other} stays below ${fmtRs(otherRec)}.`,
@@ -2836,6 +2853,10 @@ function buildLiveTracking(plan, quotes, session = null, now = Date.now()) {
   const move = computeNextMove(plan, snap, session, now);
   snap.mode = move.mode;
   snap.nextMove = move.nextMove;
+  if (!plan.entryOrderId && move.effectivePendingTriggerPaise) {
+    snap.pendingTriggerPaise = move.effectivePendingTriggerPaise;
+    snap.pendingLimitPaise = move.effectivePendingLimitPaise;
+  }
   tracking.set(plan, snap);
   return snap;
 }
