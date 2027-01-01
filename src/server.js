@@ -9,6 +9,7 @@ const marketData = require('./sahiMarketData');
 const sahiOrders = require('./sahiOrders');
 const liveArm = require('./liveArm');
 const liveExecution = require('./liveExecution');
+const scalperLive = require('./scalperLive');
 
 const app = express();
 const allowedOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
@@ -213,6 +214,45 @@ app.post('/api/live/arm', appAuth.requireOwnerSession, async (req, res) => {
 app.delete('/api/live/arm', appAuth.requireOwnerSession, async (_req, res) => {
   try { const execution = await liveExecution.disarm(); res.json({ ...liveArm.disarm(), execution }); }
   catch (error) { res.status(error.status || 503).json({ error: error.message }); }
+});
+
+// === Live NIFTY Scalping Machine & Backtest (isolated from V1) ===
+app.get('/api/scalper/status', appAuth.requireOwnerSession, (_req, res) => {
+  res.json({
+    ...scalperLive.status(),
+    orderWriteApiEnabled: sahiOrders.status().writeEnabled,
+    globalArmed: liveArm.status(mongoStore.todayIST()).armed,
+  });
+});
+app.post('/api/scalper/arm', appAuth.requireOwnerSession, async (req, res) => {
+  try {
+    if (!sahiOrders.status().writeEnabled) {
+      return res.status(503).json({ error: 'Configure SAHI order credentials and LIVE_ORDER_ARM_KEY in backend env before arming Live Scalper.' });
+    }
+    if (!liveArm.status(mongoStore.todayIST()).armed) {
+      liveArm.arm(mongoStore.todayIST(), req.body?.key);
+    }
+    const status = await scalperLive.arm({
+      contract: req.body?.contract,
+      config: req.body?.config || {},
+      v1Plans: liveExecution.status(),
+    });
+    res.json({ ...status, orderWriteApiEnabled: true, globalArmed: true });
+  } catch (error) {
+    res.status(Number(error.status) || 400).json({ error: error.message });
+  }
+});
+app.delete('/api/scalper/arm', appAuth.requireOwnerSession, async (_req, res) => {
+  try { res.json(await scalperLive.disarm()); }
+  catch (error) { res.status(Number(error.status) || 503).json({ error: error.message }); }
+});
+app.post('/api/scalper/exit', appAuth.requireOwnerSession, async (_req, res) => {
+  try { res.json(await scalperLive.exitNow()); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
+});
+app.post('/api/scalper/backtest', appAuth.requireOwnerSession, async (req, res) => {
+  try { res.json(await scalperLive.backtest(req.body || {})); }
+  catch (error) { res.status(Number(error.status) || 400).json({ error: error.message }); }
 });
 
 app.post('/api/live/orders', appAuth.requireOwnerSession, async (req, res) => {

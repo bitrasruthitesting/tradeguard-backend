@@ -1,0 +1,561 @@
+'use strict';
+
+const {
+  computeIndicators,
+  sessionVwap,
+  hasBearishDivergence,
+} = require('./midRangeReentry');
+
+const DEFAULT_CONFIG = Object.freeze({
+  market: 'NIFTY',
+  candleSize: '1m', // '1m' | '5m'
+  lots: 1,
+  lotSize: 65,
+  tickSizePaise: 5,
+  stopLossPts: 5,
+  breakevenPts: 5,
+  breakevenOffsetPts: 1, // covers charges once breakeven triggers
+  targetPts: 0, // 0 = uncapped runner using giveback trail
+  givebackMinBufferPts: 3,
+  adverseFlipPts: 3,
+  timeStopMinutes: 3,
+  timeStopMinGainPts: 3,
+  breakoutLookback: 3,
+  minVolRatio: 1.25,
+  maxSpreadPts: 1.0,
+  minBodyRatio: 0.45,
+  maxUpperWickRatio: 0.35,
+  rsiMin: 52,
+  rsiMax: 82,
+  skipLunchChop: true,
+  maxTradesPerDay: 12,
+  maxConsecutiveLosses: 3,
+  lossPauseAfter: 2,
+  lossPauseMinutes: 15,
+  winCooldownSeconds: 60,
+  lossCooldownSeconds: 180,
+  maxDailyLossInr: 0, // 0 = auto (lots * 2000)
+  profitFloorActivationInr: 0, // 0 = auto (lots * 2000)
+  profitFloorPct: 0.5,
+  roundTripChargesPerTradeInr: 75,
+  spikeExhaustPeakPts: 12,
+  spikeExhaustDropPts: 3,
+});
+
+function normalizeConfig(input = {}) {
+  const num = (v, fallback, min = -Infinity, max = Infinity) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
+  const lots = Math.round(num(input.lots, DEFAULT_CONFIG.lots, 1, 100));
+  const lotSize = Math.round(num(input.lotSize, DEFAULT_CONFIG.lotSize, 1, 10000));
+  const candleSize = input.candleSize === '5m' ? '5m' : '1m';
+  const maxDailyLossInr =
+    num(input.maxDailyLossInr, 0, 0, 1e8) > 0
+      ? num(input.maxDailyLossInr, 0, 0, 1e8)
+      : Math.max(2000, lots * 2000);
+  const profitFloorActivationInr =
+    num(input.profitFloorActivationInr, 0, 0, 1e8) > 0
+      ? num(input.profitFloorActivationInr, 0, 0, 1e8)
+      : Math.max(2000, lots * 2000);
+  return {
+    ...DEFAULT_CONFIG,
+    market: 'NIFTY',
+    candleSize,
+    lots,
+    lotSize,
+    quantity: lots * lotSize,
+    tickSizePaise: Math.round(num(input.tickSizePaise, DEFAULT_CONFIG.tickSizePaise, 1, 100)),
+    stopLossPts: num(input.stopLossPts, DEFAULT_CONFIG.stopLossPts, 1, 50),
+    breakevenPts: num(input.breakevenPts, DEFAULT_CONFIG.breakevenPts, 1, 50),
+    breakevenOffsetPts: num(input.breakevenOffsetPts, DEFAULT_CONFIG.breakevenOffsetPts, 0, 10),
+    targetPts: num(input.targetPts, DEFAULT_CONFIG.targetPts, 0, 200),
+    givebackMinBufferPts: num(input.givebackMinBufferPts, DEFAULT_CONFIG.givebackMinBufferPts, 1, 30),
+    adverseFlipPts: num(input.adverseFlipPts, DEFAULT_CONFIG.adverseFlipPts, 0.5, 30),
+    timeStopMinutes: num(input.timeStopMinutes, DEFAULT_CONFIG.timeStopMinutes, 0, 60),
+    timeStopMinGainPts: num(input.timeStopMinGainPts, DEFAULT_CONFIG.timeStopMinGainPts, 0, 20),
+    breakoutLookback: Math.round(num(input.breakoutLookback, DEFAULT_CONFIG.breakoutLookback, 2, 15)),
+    minVolRatio: num(input.minVolRatio, DEFAULT_CONFIG.minVolRatio, 0.5, 5),
+    maxSpreadPts: num(input.maxSpreadPts, DEFAULT_CONFIG.maxSpreadPts, 0.1, 10),
+    minBodyRatio: num(input.minBodyRatio, DEFAULT_CONFIG.minBodyRatio, 0.1, 0.95),
+    maxUpperWickRatio: num(input.maxUpperWickRatio, DEFAULT_CONFIG.maxUpperWickRatio, 0.05, 0.9),
+    rsiMin: num(input.rsiMin, DEFAULT_CONFIG.rsiMin, 20, 80),
+    rsiMax: num(input.rsiMax, DEFAULT_CONFIG.rsiMax, 55, 95),
+    skipLunchChop: input.skipLunchChop !== false,
+    maxTradesPerDay: Math.round(num(input.maxTradesPerDay, DEFAULT_CONFIG.maxTradesPerDay, 1, 50)),
+    maxConsecutiveLosses: Math.round(num(input.maxConsecutiveLosses, DEFAULT_CONFIG.maxConsecutiveLosses, 1, 10)),
+    lossPauseAfter: Math.round(num(input.lossPauseAfter, DEFAULT_CONFIG.lossPauseAfter, 1, 10)),
+    lossPauseMinutes: num(input.lossPauseMinutes, DEFAULT_CONFIG.lossPauseMinutes, 0, 120),
+    winCooldownSeconds: num(input.winCooldownSeconds, DEFAULT_CONFIG.winCooldownSeconds, 0, 1800),
+    lossCooldownSeconds: num(input.lossCooldownSeconds, DEFAULT_CONFIG.lossCooldownSeconds, 0, 3600),
+    maxDailyLossInr,
+    profitFloorActivationInr,
+    profitFloorPct: num(input.profitFloorPct, DEFAULT_CONFIG.profitFloorPct, 0.1, 0.95),
+    roundTripChargesPerTradeInr: num(input.roundTripChargesPerTradeInr, DEFAULT_CONFIG.roundTripChargesPerTradeInr, 0, 2000),
+    spikeExhaustPeakPts: num(input.spikeExhaustPeakPts, DEFAULT_CONFIG.spikeExhaustPeakPts, 3, 100),
+    spikeExhaustDropPts: num(input.spikeExhaustDropPts, DEFAULT_CONFIG.spikeExhaustDropPts, 1, 30),
+  };
+}
+
+function normalizeBars(raw = []) {
+  const out = [];
+  for (const row of raw) {
+    if (Array.isArray(row)) {
+      const timestamp = Number(row[0]);
+      const open = Number(row[1]);
+      const high = Number(row[2]);
+      const low = Number(row[3]);
+      const close = Number(row[4]);
+      const volume = Number(row[5] || 0);
+      const openInterest = row[6] != null ? Number(row[6]) : null;
+      if (Number.isFinite(timestamp) && high > 0 && low > 0 && close > 0) {
+        out.push({ timestamp, open, high, low, close, volume, openInterest });
+      }
+    } else if (row && typeof row === 'object') {
+      const timestamp = Number(row.timestamp ?? row.time ?? 0);
+      const open = Number(row.open);
+      const high = Number(row.high);
+      const low = Number(row.low);
+      const close = Number(row.close);
+      const volume = Number(row.volume || 0);
+      const openInterest = row.openInterest != null ? Number(row.openInterest) : null;
+      if (Number.isFinite(timestamp) && high > 0 && low > 0 && close > 0) {
+        out.push({ timestamp, open, high, low, close, volume, openInterest });
+      }
+    }
+  }
+  out.sort((a, b) => a.timestamp - b.timestamp);
+  const deduped = [];
+  for (const bar of out) {
+    if (deduped.length && deduped[deduped.length - 1].timestamp === bar.timestamp) {
+      deduped[deduped.length - 1] = bar;
+    } else {
+      deduped.push(bar);
+    }
+  }
+  return deduped;
+}
+
+function istMinutesOfDay(timestampMs) {
+  const d = new Date(timestampMs + 5.5 * 60 * 60 * 1000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+function isAllowedSessionTime(timestampMs, cfg) {
+  const mins = istMinutesOfDay(timestampMs);
+  // Skip opening 5 min noise (09:15 - 09:20) and cutoff >= 15:05 IST
+  if (mins < 9 * 60 + 20 || mins >= 15 * 60 + 5) return { ok: false, reason: 'Outside scalping session window (09:20–15:05 IST)' };
+  if (cfg.skipLunchChop && mins >= 12 * 60 + 15 && mins < 13 * 60 + 15) {
+    return { ok: false, reason: 'Lunch chop filter active (12:15–13:15 IST)' };
+  }
+  return { ok: true, reason: '' };
+}
+
+function checkScalpLocks(state, cfg, now) {
+  const dayNet = Number(state.dayNetPnlInr || 0);
+  const dayPeak = Math.max(Number(state.dayPeakNetPnlInr || 0), dayNet);
+  const floor = dayPeak >= cfg.profitFloorActivationInr
+    ? Math.round(dayPeak * cfg.profitFloorPct)
+    : null;
+  const trades = Number(state.tradesCount || 0);
+  const consecLosses = Number(state.consecutiveLosses || 0);
+  const base = { dayNetPnlInr: dayNet, dayPeakNetPnlInr: dayPeak, profitFloorInr: floor, maxDailyLossInr: cfg.maxDailyLossInr, tradesCount: trades, consecutiveLosses: consecLosses };
+
+  if (dayNet <= -cfg.maxDailyLossInr) {
+    return { allowed: false, code: 'DAILY_LOSS_LOCK', reason: `Daily max loss reached (₹${dayNet.toFixed(0)} ≤ −₹${cfg.maxDailyLossInr.toFixed(0)}). Scalper locked for today.`, ...base };
+  }
+  if (floor !== null && dayNet <= floor) {
+    return { allowed: false, code: 'PROFIT_FLOOR_LOCK', reason: `Profit floor hit (peak +₹${dayPeak.toFixed(0)} → net ₹${dayNet.toFixed(0)} ≤ floor +₹${floor.toFixed(0)}). Green day protected.`, ...base };
+  }
+  if (consecLosses >= cfg.maxConsecutiveLosses) {
+    return { allowed: false, code: 'CONSECUTIVE_LOSS_LOCK', reason: `Consecutive-loss lock (${consecLosses}/${cfg.maxConsecutiveLosses} losses). Scalper locked for today.`, ...base };
+  }
+  if (trades >= cfg.maxTradesPerDay) {
+    return { allowed: false, code: 'MAX_TRADES_LOCK', reason: `Daily trade cap reached (${trades}/${cfg.maxTradesPerDay} scalps).`, ...base };
+  }
+  if (state.pausedUntil && now < state.pausedUntil) {
+    const secs = Math.ceil((state.pausedUntil - now) / 1000);
+    return { allowed: false, code: 'COOLDOWN', reason: `Cooldown active (${secs}s remaining).`, ...base };
+  }
+  return { allowed: true, code: 'READY', reason: '', ...base };
+}
+
+function scoreSide(bars, cfg, spreadPaise = null) {
+  const minBars = Math.max(cfg.breakoutLookback + 2, 6);
+  if (!Array.isArray(bars) || bars.length < minBars) {
+    return { qualified: false, score: 0, reason: `Warming up bars (${bars?.length || 0}/${minBars})`, checks: {} };
+  }
+  const bar = bars[bars.length - 1];
+  const prev = bars[bars.length - 2];
+  const prior = bars.slice(-(cfg.breakoutLookback + 1), -1);
+  const priorHigh = Math.max(...prior.map((b) => b.high));
+  const range = bar.high - bar.low;
+  const body = bar.close - bar.open;
+  const upperWick = bar.high - Math.max(bar.open, bar.close);
+  const bodyRatio = range > 0 ? body / range : 0;
+  const upperWickRatio = range > 0 ? upperWick / range : 1;
+
+  const vwap = sessionVwap(bars);
+  const ind = computeIndicators(bars);
+  const bearDiv = hasBearishDivergence(bars);
+
+  const recentVols = bars.slice(-6, -1).map((b) => b.volume).filter((v) => Number.isFinite(v) && v > 0);
+  const avgVol = recentVols.length >= 3 ? recentVols.reduce((s, v) => s + v, 0) / recentVols.length : 0;
+  const volRatio = avgVol > 0 ? bar.volume / avgVol : null;
+  const volOk = volRatio === null ? true : volRatio >= cfg.minVolRatio;
+
+  const microBreakout = bar.close > priorHigh;
+  const vwapReclaim = vwap !== null && prev.close <= vwap && bar.close > vwap;
+  const aboveVwap = vwap === null ? true : bar.close >= vwap;
+  const candleOk = body > 0 && bodyRatio >= cfg.minBodyRatio && upperWickRatio <= cfg.maxUpperWickRatio;
+  const rsiOk = ind.rsi === null ? true : ind.rsi >= cfg.rsiMin && ind.rsi <= cfg.rsiMax && !bearDiv;
+  const diOk = ind.plus === null || ind.minus === null ? true : ind.plus > ind.minus;
+  const spreadOk = spreadPaise === null ? true : spreadPaise <= Math.round(cfg.maxSpreadPts * 100);
+
+  let score = 0;
+  if (microBreakout) score += 30;
+  else if (vwapReclaim) score += 25;
+  if (aboveVwap) score += 10;
+  if (candleOk) score += 20;
+  if (volOk) score += volRatio !== null && volRatio >= cfg.minVolRatio * 1.2 ? 20 : 15;
+  if (rsiOk) score += 10;
+  if (diOk) score += 10;
+
+  const qualified =
+    (microBreakout || vwapReclaim) &&
+    aboveVwap &&
+    candleOk &&
+    volOk &&
+    rsiOk &&
+    diOk &&
+    spreadOk;
+
+  const reasons = [];
+  if (!(microBreakout || vwapReclaim)) reasons.push(`No break > ₹${(priorHigh / 100).toFixed(2)}`);
+  if (!aboveVwap) reasons.push('Below VWAP');
+  if (!candleOk) reasons.push(body <= 0 ? 'Red bar' : `Weak body/wick`);
+  if (!volOk) reasons.push(`Vol ${volRatio?.toFixed(2)}x < ${cfg.minVolRatio}x`);
+  if (!rsiOk) reasons.push(bearDiv ? 'RSI bear div' : `RSI ${ind.rsi?.toFixed(0)}`);
+  if (!diOk) reasons.push('DI- ≥ DI+');
+  if (!spreadOk) reasons.push(`Spread ₹${(spreadPaise / 100).toFixed(2)} > ₹${cfg.maxSpreadPts.toFixed(2)}`);
+
+  return {
+    qualified,
+    score,
+    triggerType: microBreakout ? 'MICRO_BREAKOUT' : vwapReclaim ? 'VWAP_RECLAIM' : 'NONE',
+    barClosePaise: bar.close,
+    priorHighPaise: priorHigh,
+    vwapPaise: vwap ? Math.round(vwap) : null,
+    rsi: ind.rsi != null ? Number(ind.rsi.toFixed(1)) : null,
+    plusDi: ind.plus != null ? Number(ind.plus.toFixed(1)) : null,
+    minusDi: ind.minus != null ? Number(ind.minus.toFixed(1)) : null,
+    adx: ind.adx != null ? Number(ind.adx.toFixed(1)) : null,
+    volRatio: volRatio != null ? Number(volRatio.toFixed(2)) : null,
+    bodyRatio: Number(bodyRatio.toFixed(2)),
+    upperWickRatio: Number(upperWickRatio.toFixed(2)),
+    spreadPaise,
+    reason: qualified ? `${microBreakout ? 'Micro-breakout' : 'VWAP reclaim'} (score ${score})` : reasons.join(' · '),
+    checks: { microBreakout, vwapReclaim, aboveVwap, candleOk, volOk, rsiOk, diOk, spreadOk },
+  };
+}
+
+function evaluateScalpEntry(ceBars, peBars, cfg, opts = {}) {
+  const now = opts.now ?? (ceBars?.at(-1)?.timestamp || peBars?.at(-1)?.timestamp || Date.now());
+  const timeOk = isAllowedSessionTime(now, cfg);
+  const ce = scoreSide(ceBars, cfg, opts.ceSpreadPaise ?? null);
+  const pe = scoreSide(peBars, cfg, opts.peSpreadPaise ?? null);
+  if (!timeOk.ok) {
+    return { side: null, reason: timeOk.reason, ce, pe };
+  }
+  // Never enter when both CE and PE surge simultaneously (volatility/IV chop spike)
+  if (ce.qualified && pe.qualified) {
+    return { side: null, reason: 'Both CE and PE surged together (IV chop spike); skipping.', ce, pe };
+  }
+  if (ce.qualified) return { side: 'CE', score: ce.score, triggerType: ce.triggerType, reason: ce.reason, ce, pe };
+  if (pe.qualified) return { side: 'PE', score: pe.score, triggerType: pe.triggerType, reason: pe.reason, ce, pe };
+  return {
+    side: null,
+    reason: ce.score >= pe.score ? `CE: ${ce.reason}` : `PE: ${pe.reason}`,
+    ce,
+    pe,
+  };
+}
+
+function computeScalpStopPaise(currentStopPaise, entryPaise, highWatermarkPaise, cfg) {
+  const tick = Math.max(1, cfg.tickSizePaise || 5);
+  const floorTick = (p) => Math.floor(p / tick) * tick;
+  const initialStop = floorTick(entryPaise - Math.round(cfg.stopLossPts * 100));
+  let best = Math.max(Number(currentStopPaise || 0), initialStop);
+  const peakGainPaise = Math.max(0, Number(highWatermarkPaise || entryPaise) - entryPaise);
+
+  // Fast breakeven lock (+1 pt above entry to cover charges)
+  const beActivation = Math.round(cfg.breakevenPts * 100);
+  if (peakGainPaise >= beActivation) {
+    const beLock = floorTick(entryPaise + Math.round(cfg.breakevenOffsetPts * 100));
+    if (beLock > best) best = beLock;
+  }
+
+  // Tiered peak-profit giveback trail:
+  //   +6 to <+12 pts: 35% giveback (locks 65%)
+  //   +12 to <+20 pts: 25% giveback (locks 75%)
+  //   >= +20 pts: 20% giveback (locks 80%)
+  const minActivation = Math.round(Math.max(cfg.breakevenPts + 1, 6) * 100);
+  if (peakGainPaise >= minActivation) {
+    const pct = peakGainPaise >= 2000 ? 0.2 : peakGainPaise >= 1200 ? 0.25 : 0.35;
+    const minBuf = Math.round(cfg.givebackMinBufferPts * 100);
+    const giveback = Math.max(minBuf, Math.round(peakGainPaise * pct));
+    const lock = floorTick(highWatermarkPaise - giveback);
+    if (lock > best) best = lock;
+  }
+  return best;
+}
+
+function evaluateScalpExit(position, barOrPrice, cfg, now, oppBreakout = false) {
+  const entry = Number(position.entryPaise);
+  const high = Math.max(Number(position.highWatermarkPaise || entry), Number(barOrPrice.high ?? barOrPrice.price ?? entry));
+  const ltp = Number(barOrPrice.close ?? barOrPrice.price ?? entry);
+  const stop = Number(position.stopPaise);
+  const peakGainPts = (high - entry) / 100;
+  const currentGainPts = (ltp - entry) / 100;
+
+  if (cfg.targetPts > 0 && currentGainPts >= cfg.targetPts) {
+    return { exit: true, reason: 'TARGET_HIT', exitPaise: ltp };
+  }
+  // Instant exhaustion spike bank: spiked >= spikeExhaustPeakPts and snapped back >= spikeExhaustDropPts
+  if (peakGainPts >= cfg.spikeExhaustPeakPts && (high - ltp) / 100 >= cfg.spikeExhaustDropPts) {
+    return { exit: true, reason: 'SPIKE_EXHAUST_BANK', exitPaise: ltp };
+  }
+  // Instant adverse flip exit (sharp red reversal >= adverseFlipPts below entry or opposite leg surged)
+  if (currentGainPts <= -cfg.adverseFlipPts) {
+    return { exit: true, reason: 'ADVERSE_FLIP_EXIT', exitPaise: ltp };
+  }
+  if (oppBreakout && currentGainPts < 2) {
+    return { exit: true, reason: 'OPPOSITE_SURGE_EXIT', exitPaise: ltp };
+  }
+  // Hard stop hit (in live mode broker SL-LMT handles this first; in backtest check low)
+  if (barOrPrice.low != null && barOrPrice.low <= stop) {
+    return { exit: true, reason: stop > entry ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', exitPaise: Math.min(stop, barOrPrice.open || stop) };
+  }
+  if (ltp <= stop) {
+    return { exit: true, reason: stop > entry ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', exitPaise: ltp };
+  }
+  // Time-stop: stalled trade bleeding theta
+  if (cfg.timeStopMinutes > 0 && now - Number(position.openedAt) >= cfg.timeStopMinutes * 60 * 1000) {
+    if (peakGainPts < cfg.timeStopMinGainPts) {
+      return { exit: true, reason: 'TIME_STOP', exitPaise: ltp };
+    }
+  }
+  return { exit: false, highWatermarkPaise: high, nextStopPaise: computeScalpStopPaise(stop, entry, high, cfg) };
+}
+
+function runScalperBacktest({ ceCandles = [], peCandles = [], config = {}, date = '' }) {
+  const cfg = normalizeConfig(config);
+  const ceAll = normalizeBars(ceCandles);
+  const peAll = normalizeBars(peCandles);
+  const peMap = new Map(peAll.map((b) => [b.timestamp, b]));
+  const paired = ceAll
+    .filter((b) => peMap.has(b.timestamp))
+    .map((ce) => ({ timestamp: ce.timestamp, ce, pe: peMap.get(ce.timestamp) }));
+
+  if (!paired.length) {
+    throw new Error('No overlapping CE and PE candles found for the selected date/timeframe.');
+  }
+
+  const state = {
+    dayNetPnlInr: 0,
+    dayGrossPnlInr: 0,
+    dayChargesInr: 0,
+    dayPeakNetPnlInr: 0,
+    tradesCount: 0,
+    consecutiveLosses: 0,
+    pausedUntil: 0,
+    peakEquityInr: 0,
+    maxDrawdownInr: 0,
+  };
+  let pos = null;
+  const trades = [];
+  const equityCurve = [];
+  const exitReasons = {};
+  const ceHistory = [];
+  const peHistory = [];
+
+  for (const row of paired) {
+    ceHistory.push(row.ce);
+    peHistory.push(row.pe);
+    const ts = row.timestamp;
+    const barCloseMs = ts + (cfg.candleSize === '5m' ? 300000 : 60000);
+
+    if (pos) {
+      const heldBar = pos.side === 'CE' ? row.ce : row.pe;
+      const oppBar = pos.side === 'CE' ? row.pe : row.ce;
+      const oppPrior = (pos.side === 'CE' ? peHistory : ceHistory).slice(-(cfg.breakoutLookback + 1), -1);
+      const oppBreakout =
+        oppPrior.length >= 2 &&
+        oppBar.close > oppBar.open &&
+        oppBar.close > Math.max(...oppPrior.map((b) => b.high));
+
+      // Check protective stop first (conservative intra-bar assumption)
+      const beforeHigh = pos.highWatermarkPaise;
+      let exitRes = null;
+      if (heldBar.low <= pos.stopPaise) {
+        const fillPx = Math.min(pos.stopPaise, heldBar.open > 0 ? heldBar.open : pos.stopPaise);
+        exitRes = { exit: true, reason: pos.stopPaise > pos.entryPaise ? 'TRAIL_PROFIT_STOP' : 'STOP_LOSS', exitPaise: fillPx };
+      } else {
+        // Check target hit intra-bar
+        if (cfg.targetPts > 0 && heldBar.high >= pos.entryPaise + Math.round(cfg.targetPts * 100)) {
+          exitRes = { exit: true, reason: 'TARGET_HIT', exitPaise: pos.entryPaise + Math.round(cfg.targetPts * 100) };
+        } else {
+          exitRes = evaluateScalpExit(pos, heldBar, cfg, barCloseMs, oppBreakout);
+        }
+      }
+
+      if (exitRes.exit) {
+        const gross = ((exitRes.exitPaise - pos.entryPaise) / 100) * cfg.quantity;
+        const charges = cfg.roundTripChargesPerTradeInr;
+        const net = gross - charges;
+        state.dayGrossPnlInr = Number((state.dayGrossPnlInr + gross).toFixed(2));
+        state.dayChargesInr = Number((state.dayChargesInr + charges).toFixed(2));
+        state.dayNetPnlInr = Number((state.dayNetPnlInr + net).toFixed(2));
+        state.dayPeakNetPnlInr = Math.max(state.dayPeakNetPnlInr, state.dayNetPnlInr);
+        state.peakEquityInr = Math.max(state.peakEquityInr, state.dayNetPnlInr);
+        state.maxDrawdownInr = Math.max(state.maxDrawdownInr, state.peakEquityInr - state.dayNetPnlInr);
+        state.tradesCount += 1;
+        if (net < 0) {
+          state.consecutiveLosses += 1;
+          const pauseMs = state.consecutiveLosses >= cfg.lossPauseAfter
+            ? Math.max(cfg.lossCooldownSeconds * 1000, cfg.lossPauseMinutes * 60 * 1000)
+            : cfg.lossCooldownSeconds * 1000;
+          state.pausedUntil = barCloseMs + pauseMs;
+        } else {
+          state.consecutiveLosses = 0;
+          state.pausedUntil = barCloseMs + cfg.winCooldownSeconds * 1000;
+        }
+        exitReasons[exitRes.reason] = (exitReasons[exitRes.reason] || 0) + 1;
+        trades.push({
+          index: trades.length + 1,
+          side: pos.side,
+          triggerType: pos.triggerType,
+          entryTime: pos.openedAt,
+          exitTime: barCloseMs,
+          holdSeconds: Math.round((barCloseMs - pos.openedAt) / 1000),
+          qty: cfg.quantity,
+          entryPrice: Number((pos.entryPaise / 100).toFixed(2)),
+          peakPrice: Number((Math.max(beforeHigh, heldBar.high) / 100).toFixed(2)),
+          exitPrice: Number((exitRes.exitPaise / 100).toFixed(2)),
+          points: Number(((exitRes.exitPaise - pos.entryPaise) / 100).toFixed(2)),
+          grossPnlInr: Number(gross.toFixed(2)),
+          chargesInr: Number(charges.toFixed(2)),
+          netPnlInr: Number(net.toFixed(2)),
+          exitReason: exitRes.reason,
+        });
+        equityCurve.push({ timestamp: barCloseMs, netPnlInr: state.dayNetPnlInr });
+        pos = null;
+      } else {
+        pos.highWatermarkPaise = exitRes.highWatermarkPaise;
+        pos.stopPaise = Math.max(pos.stopPaise, exitRes.nextStopPaise);
+      }
+      continue;
+    }
+
+    // End-of-day cutoff check for flat state
+    if (istMinutesOfDay(ts) >= 15 * 60 + 5) continue;
+    const lock = checkScalpLocks(state, cfg, ts);
+    if (!lock.allowed) continue;
+
+    const signal = evaluateScalpEntry(ceHistory, peHistory, cfg, { now: ts });
+    if (signal.side) {
+      const entryBar = signal.side === 'CE' ? row.ce : row.pe;
+      const tick = Math.max(1, cfg.tickSizePaise || 5);
+      const entryPaise = Math.ceil(entryBar.close / tick) * tick;
+      const stopPaise = Math.floor((entryPaise - Math.round(cfg.stopLossPts * 100)) / tick) * tick;
+      pos = {
+        side: signal.side,
+        triggerType: signal.triggerType,
+        openedAt: barCloseMs,
+        entryPaise,
+        highWatermarkPaise: entryPaise,
+        stopPaise,
+      };
+    }
+  }
+
+  // Force close any trade open at end of replay data
+  if (pos) {
+    const last = paired[paired.length - 1];
+    const lastBar = pos.side === 'CE' ? last.ce : last.pe;
+    const gross = ((lastBar.close - pos.entryPaise) / 100) * cfg.quantity;
+    const charges = cfg.roundTripChargesPerTradeInr;
+    const net = gross - charges;
+    state.dayGrossPnlInr = Number((state.dayGrossPnlInr + gross).toFixed(2));
+    state.dayChargesInr = Number((state.dayChargesInr + charges).toFixed(2));
+    state.dayNetPnlInr = Number((state.dayNetPnlInr + net).toFixed(2));
+    state.peakEquityInr = Math.max(state.peakEquityInr, state.dayNetPnlInr);
+    state.maxDrawdownInr = Math.max(state.maxDrawdownInr, state.peakEquityInr - state.dayNetPnlInr);
+    exitReasons.EOD_CLOSE = (exitReasons.EOD_CLOSE || 0) + 1;
+    trades.push({
+      index: trades.length + 1,
+      side: pos.side,
+      triggerType: pos.triggerType,
+      entryTime: pos.openedAt,
+      exitTime: last.timestamp,
+      holdSeconds: Math.max(0, Math.round((last.timestamp - pos.openedAt) / 1000)),
+      qty: cfg.quantity,
+      entryPrice: Number((pos.entryPaise / 100).toFixed(2)),
+      peakPrice: Number((pos.highWatermarkPaise / 100).toFixed(2)),
+      exitPrice: Number((lastBar.close / 100).toFixed(2)),
+      points: Number(((lastBar.close - pos.entryPaise) / 100).toFixed(2)),
+      grossPnlInr: Number(gross.toFixed(2)),
+      chargesInr: Number(charges.toFixed(2)),
+      netPnlInr: Number(net.toFixed(2)),
+      exitReason: 'EOD_CLOSE',
+    });
+    equityCurve.push({ timestamp: last.timestamp, netPnlInr: state.dayNetPnlInr });
+  }
+
+  const wins = trades.filter((t) => t.netPnlInr > 0);
+  const losses = trades.filter((t) => t.netPnlInr < 0);
+  const sumWin = wins.reduce((s, t) => s + t.netPnlInr, 0);
+  const sumLoss = Math.abs(losses.reduce((s, t) => s + t.netPnlInr, 0));
+  const profitFactor = sumLoss > 0 ? Number((sumWin / sumLoss).toFixed(2)) : sumWin > 0 ? 99 : 0;
+
+  return {
+    date,
+    candleSize: cfg.candleSize,
+    barsProcessed: paired.length,
+    config: cfg,
+    metrics: {
+      trades: trades.length,
+      wins: wins.length,
+      losses: losses.length,
+      winRatePct: trades.length ? Number(((wins.length / trades.length) * 100).toFixed(1)) : 0,
+      grossPnlInr: state.dayGrossPnlInr,
+      chargesInr: state.dayChargesInr,
+      netPnlInr: state.dayNetPnlInr,
+      maxDrawdownInr: Number(state.maxDrawdownInr.toFixed(2)),
+      profitFactor,
+      avgWinInr: wins.length ? Number((sumWin / wins.length).toFixed(2)) : 0,
+      avgLossInr: losses.length ? Number((-sumLoss / losses.length).toFixed(2)) : 0,
+      bestTradeInr: trades.length ? Math.max(...trades.map((t) => t.netPnlInr)) : 0,
+      worstTradeInr: trades.length ? Math.min(...trades.map((t) => t.netPnlInr)) : 0,
+      avgHoldSeconds: trades.length ? Math.round(trades.reduce((s, t) => s + t.holdSeconds, 0) / trades.length) : 0,
+    },
+    exitReasons,
+    equityCurve,
+    trades,
+  };
+}
+
+module.exports = {
+  DEFAULT_CONFIG,
+  normalizeConfig,
+  normalizeBars,
+  istMinutesOfDay,
+  isAllowedSessionTime,
+  checkScalpLocks,
+  scoreSide,
+  evaluateScalpEntry,
+  computeScalpStopPaise,
+  evaluateScalpExit,
+  runScalperBacktest,
+};
