@@ -1075,6 +1075,24 @@ async function protectFilled(
   });
 }
 
+// SAHI attaches server-side OCO trigger legs (SL/Target) ~14ms after a fill.
+// While resting on SAHI's server, /v1/orders reports them with order_type "MKT",
+// status "Open", exchange_order_id null, placed_at null, price 0, trigger_price 0.
+function isSahiUnplacedOcoLeg(row) {
+  return (
+    ["MKT", "MARKET"].includes(
+      String(row?.order_type || row?.type || "").toUpperCase(),
+    ) &&
+    normStatus(row) === "OPEN" &&
+    row?.exchange_order_id === null &&
+    row?.placed_at === null &&
+    Number(row?.filled_qty ?? row?.filled_quantity ?? row?.filledQty ?? 0) ===
+      0 &&
+    Number(row?.price ?? 0) === 0 &&
+    Number(row?.trigger_price ?? row?.triggerPrice ?? 0) === 0
+  );
+}
+
 // Market exits are not protective brackets. Unknown statuses fail closed.
 function pendingMarketExits(plan, snapshot) {
   const symbols = new Set(
@@ -1113,9 +1131,7 @@ function pendingMarketExits(plan, snapshot) {
       row.filled_qty ?? row.filled_quantity ?? row.filledQty ?? 0,
     );
     if (qty > 0 && filled >= qty) return false;
-    // SAHI can report resting conditional SL-MKT / priced orders with
-    // order_type "MKT" and status "Open". Only unconditional market sells
-    // (no trigger_price and no limit price) should trigger the market-exit pause.
+    if (isSahiUnplacedOcoLeg(row)) return false;
     const triggerPrice = Number(row.trigger_price ?? row.triggerPrice ?? 0);
     const limitPrice = Number(row.price ?? 0);
     if (triggerPrice > 0 || limitPrice > 0) return false;
@@ -1264,6 +1280,27 @@ async function syncSelectedBrokerPosition(
         "S" &&
       isActive(row),
   );
+  const sahiOcoLegs = activeSells.filter(isSahiUnplacedOcoLeg);
+  if (sahiOcoLegs.length) {
+    const ocoIds = sahiOcoLegs.map((row) => String(row.order_id ?? row.id ?? ""));
+    const ocoMsg = `SAHI has ${sahiOcoLegs.length} resting server-side OCO leg(s) on ${symbol} (${ocoIds.join(", ")}, qty ${quantity}) with hidden trigger/target prices (exchange_order_id: null). Trade Guardian will NOT place duplicate SL/Target orders on top of them (to avoid double-exit). Cancel those OCO legs in SAHI or disable SAHI auto-SL/Target, then click Sync SAHI orders to enable auto-trailing.`;
+    await persist(plan, {
+      state: "BROKER_RECONCILIATION_REQUIRED",
+      pendingMarketExitIds: [],
+      syncConflictOrders: sahiOcoLegs.map((row) => ({
+        orderId: String(row.order_id ?? row.id ?? ""),
+        symbol,
+        orderType: "SAHI_OCO_HIDDEN",
+        status: String(row.status || row.order_status || "Open"),
+        quantity: Number(row.qty ?? row.quantity ?? 0),
+        filledQuantity: 0,
+        pricePaise: 0,
+        triggerPricePaise: 0,
+      })),
+      message: ocoMsg,
+    });
+    return "blocked";
+  }
   const orderType = (row) =>
     String(row.order_type || row.type || "")
       .toUpperCase()
@@ -3740,4 +3777,5 @@ if (process.env.NODE_TEST_CONTEXT)
     closePosition,
     protectFilled,
     orderProduct,
+    isSahiUnplacedOcoLeg,
   });

@@ -355,6 +355,15 @@ test('pauseForMarketExits ignores filled MKT sells, reports details and auto-cle
     {order_id:'2002',symbol,txn_type:'S',order_type:'MKT',status:'Open',qty:195,filled_qty:0,price:33000},
   ]};
   assert.equal(await pauseForMarketExits(plan,bracketSnapshot),false);
+  // SAHI unplaced server-side OCO legs (exchange_order_id: null, placed_at: null) must not trigger market-exit pause.
+  const {isSahiUnplacedOcoLeg}=require('../src/liveExecution');
+  const ocoRow={order_id:'27010105900607514472',exchange_order_id:null,placed_at:null,symbol,txn_type:'S',order_type:'MKT',product:'I',validity:'DAY',qty:195,filled_qty:0,price:0,trigger_price:0,status:'Open'};
+  assert.equal(isSahiUnplacedOcoLeg(ocoRow),true);
+  assert.equal(await pauseForMarketExits(plan,{orders:[ocoRow,{...ocoRow,order_id:'27010105900607514473'}]}),false);
+  // Real exchange-sent market sell (non-null exchange_order_id or placed_at) MUST still pause.
+  const realMkt={...ocoRow,order_id:'3001',exchange_order_id:'1100000000099',placed_at:Date.now()};
+  assert.equal(isSahiUnplacedOcoLeg(realMkt),false);
+  assert.equal(await pauseForMarketExits(plan,{orders:[realMkt]}),true);
   // Open unconditional market sell pauses and includes status + qty details.
   const openSnapshot={orders:[{order_id:'1001',symbol,txn_type:'S',order_type:'MKT',status:'PENDING',qty:65,filled_qty:0}]};
   assert.equal(await pauseForMarketExits(plan,openSnapshot),true);
